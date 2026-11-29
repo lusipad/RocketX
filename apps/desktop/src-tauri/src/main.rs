@@ -14,7 +14,9 @@ mod butler_policy;
 mod butler_worktree;
 mod credential_scope;
 mod diagnostics;
+mod dispatch_mailbox;
 mod dsh;
+mod execution_host;
 mod external_bridge;
 mod firewall;
 mod github_connector;
@@ -30,7 +32,9 @@ mod native_service;
 mod ocr;
 mod pi;
 mod proc;
+mod pty_daemon;
 mod pty_terminal;
+mod session_survival;
 mod winauth;
 mod workspace_setup;
 
@@ -47,14 +51,12 @@ use std::{
         Arc, Mutex,
     },
 };
-#[cfg(windows)]
-use tauri::Emitter;
 use tauri::{
     image::Image,
     ipc::CapabilityBuilder,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Manager, WindowEvent,
+    Emitter, Manager, WindowEvent,
 };
 use tauri_plugin_autostart::ManagerExt as AutostartManagerExt;
 use tauri_plugin_http::reqwest::{
@@ -68,6 +70,9 @@ use tokio::io::AsyncRead;
 
 const MAIN_TRAY_ID: &str = "main";
 static TRAY_AVAILABLE: AtomicBool = AtomicBool::new(false);
+static APP_EXIT_CONFIRMED: AtomicBool = AtomicBool::new(false);
+static LAST_EXIT_PROMPT_MS: AtomicU64 = AtomicU64::new(0);
+const EXIT_PROMPT_FORCE_WINDOW_MS: u64 = 15_000;
 const AUTOSTART_ARG: &str = "--autostart";
 const PACKAGE_PROFILE_FILE: &str = "rocketx-package-profile";
 const AUTOSTART_PREFERENCE_FILE: &str = "autostart-preference";
@@ -877,7 +882,11 @@ fn setup_system_tray(
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_main(app),
-            "quit" => app.exit(0),
+            "quit" => {
+                if !try_defer_app_exit(app) {
+                    app.exit(0);
+                }
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -1010,6 +1019,57 @@ fn show_main(app: &tauri::AppHandle) {
 #[tauri::command]
 fn show_main_window(app: tauri::AppHandle) {
     show_main(&app);
+}
+
+fn now_epoch_ms_u64() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[tauri::command]
+fn butler_confirm_app_exit(app: tauri::AppHandle) {
+    APP_EXIT_CONFIRMED.store(true, Ordering::SeqCst);
+    app.exit(0);
+}
+
+/// Defers real application exit to the frontend survival bridge when live PTY sessions exist.
+/// Returns `true` if exit was deferred and `butler-app-exit-requested` was emitted to `main`.
+/// Returns `false` if the app should exit immediately (already confirmed, no live PTYs, no
+/// `main` window, repeated quit/close click within 15s deadlock guard, or emit failure).
+fn try_defer_app_exit(app: &tauri::AppHandle) -> bool {
+    if APP_EXIT_CONFIRMED.load(Ordering::SeqCst) {
+        return false;
+    }
+    let has_live_ptys = app
+        .try_state::<pty_terminal::PtyManagerState>()
+        .map(|state| state.has_live_sessions())
+        .unwrap_or(false);
+    if !has_live_ptys {
+        return false;
+    }
+    let Some(main_win) = app.get_webview_window("main") else {
+        return false;
+    };
+    let now = now_epoch_ms_u64();
+    let prev = LAST_EXIT_PROMPT_MS.load(Ordering::SeqCst);
+    if prev > 0 && now.saturating_sub(prev) < EXIT_PROMPT_FORCE_WINDOW_MS {
+        APP_EXIT_CONFIRMED.store(true, Ordering::SeqCst);
+        return false;
+    }
+    LAST_EXIT_PROMPT_MS.store(now, Ordering::SeqCst);
+    show_main(app);
+    let _ = main_win.show();
+    let _ = main_win.set_focus();
+    if app
+        .emit_to("main", "butler-app-exit-requested", ())
+        .is_err()
+    {
+        APP_EXIT_CONFIRMED.store(true, Ordering::SeqCst);
+        return false;
+    }
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -1567,7 +1627,15 @@ mod tray_icon_tests {
 }
 
 fn main() {
-    let launch_args = std::env::args().collect::<Vec<_>>();
+    let cli_args: Vec<String> = std::env::args().collect();
+    if pty_daemon::is_pty_daemon_cli_mode(&cli_args) {
+        if let Err(err) = pty_daemon::run_pty_daemon_cli_mode(&cli_args) {
+            eprintln!("pty daemon error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let launch_args = cli_args;
     if proc::maybe_print_version(&launch_args) {
         return;
     }
@@ -1782,7 +1850,23 @@ fn main() {
             pty_terminal::butler_pty_write,
             pty_terminal::butler_pty_resize,
             pty_terminal::butler_pty_snapshot,
+            pty_terminal::butler_pty_list_active,
             pty_terminal::butler_pty_kill,
+            pty_daemon::butler_pty_daemon_status,
+            pty_daemon::butler_pty_daemon_ensure,
+            pty_daemon::butler_pty_daemon_detach_all,
+            execution_host::butler_execution_hosts_list,
+            execution_host::butler_execution_host_ssh_upsert,
+            execution_host::butler_execution_host_ssh_delete,
+            execution_host::butler_execution_host_probe,
+            dispatch_mailbox::butler_mailbox_register_dispatch,
+            dispatch_mailbox::butler_mailbox_send,
+            dispatch_mailbox::butler_mailbox_list,
+            dispatch_mailbox::butler_mailbox_reply,
+            session_survival::butler_sleeping_sessions_list,
+            session_survival::butler_sleeping_sessions_upsert,
+            session_survival::butler_sleeping_sessions_remove,
+            butler_confirm_app_exit,
             external_bridge::butler_external_tools_detect,
             external_bridge::butler_open_in_external_tool,
             external_bridge::butler_workspace_external_pulse,
@@ -1939,6 +2023,8 @@ fn main() {
                     let _ = window.hide();
                     #[cfg(windows)]
                     set_window_webview_memory_usage(window, WebviewMemoryUsage::Low);
+                } else if window.label() == "main" && try_defer_app_exit(window.app_handle()) {
+                    api.prevent_close();
                 }
             }
             WindowEvent::Resized(_) =>

@@ -1602,6 +1602,73 @@ pub async fn acp_agent_probe(
     .map_err(|error| format!("探测 ACP Agent 失败：{error}"))?
 }
 
+fn is_valid_env_key(key: &str) -> bool {
+    !key.is_empty() && !key.contains('=') && !key.contains('\0')
+}
+
+fn insert_env_case_insensitive(env_map: &mut HashMap<String, String>, key: &str, value: String) {
+    env_map.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
+    env_map.insert(key.to_string(), value);
+}
+
+fn collect_acp_process_env(
+    profile_env: &HashMap<String, String>,
+    codex_root: Option<&Path>,
+    is_native_resume: bool,
+    workspace_root: &str,
+    hook_env: Option<(String, String, String)>,
+    account_env: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let mut env_map: HashMap<String, String> = HashMap::new();
+
+    if let Some(root) = codex_root {
+        insert_env_case_insensitive(&mut env_map, "CODEX_HOME", host_path(root));
+    }
+
+    for (raw_key, value) in account_env {
+        let key = raw_key.trim();
+        if !is_valid_env_key(key) {
+            continue;
+        }
+        if is_native_resume && key.eq_ignore_ascii_case("CODEX_HOME") {
+            continue;
+        }
+        insert_env_case_insensitive(&mut env_map, key, value);
+    }
+
+    for (raw_key, value) in profile_env {
+        let key = raw_key.trim();
+        if !is_valid_env_key(key) {
+            continue;
+        }
+        insert_env_case_insensitive(&mut env_map, key, value.clone());
+    }
+
+    if is_native_resume {
+        if let Some(root) = codex_root {
+            insert_env_case_insensitive(&mut env_map, "CODEX_HOME", host_path(root));
+        }
+    }
+
+    if !workspace_root.trim().is_empty() {
+        insert_env_case_insensitive(
+            &mut env_map,
+            "ROCKETX_WORKSPACE_ROOT",
+            workspace_root.to_string(),
+        );
+    }
+
+    if let Some((hook_url, perm_url, hook_token)) = hook_env {
+        insert_env_case_insensitive(&mut env_map, "ROCKETX_HOOK_URL", hook_url);
+        insert_env_case_insensitive(&mut env_map, "ROCKETX_HOOK_PERMISSION_URL", perm_url);
+        insert_env_case_insensitive(&mut env_map, "ROCKETX_HOOK_TOKEN", hook_token);
+    }
+
+    let mut entries: Vec<(String, String)> = env_map.into_iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
 #[tauri::command]
 pub async fn acp_process_start(
     app: tauri::AppHandle,
@@ -1711,15 +1778,23 @@ pub async fn acp_process_start(
         } else {
             build_command_for_program(&resolved_program, &profile.args)
         };
+        let codex_root = codex_profile_root(&profile);
+        let hook_env = crate::agent_hooks::current_hook_env(&start_app);
+        let account_env = crate::agent_accounts::active_profile_env_for_pty(&start_app);
+        let process_env = collect_acp_process_env(
+            &profile.env,
+            codex_root.as_deref(),
+            native_resume.is_some(),
+            &workspace_host,
+            hook_env,
+            account_env,
+        );
         command
             .current_dir(&effective_cwd)
-            .envs(&profile.env)
+            .envs(process_env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(root) = codex_profile_root(&profile) {
-            command.env("CODEX_HOME", root);
-        }
 
         // Claim the native writer before spawning; two windows/profiles cannot resume it concurrently.
         let native_session_key = native_resume
@@ -3134,5 +3209,128 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_acp_process_env_injects_hook_and_account_env_with_safe_precedence() {
+        let mut profile_env = HashMap::new();
+        profile_env.insert("CUSTOM_FLAG".to_string(), "1".to_string());
+        let account_env = vec![
+            (
+                "CLAUDE_CONFIG_DIR".to_string(),
+                "/profiles/claude/work".to_string(),
+            ),
+            (
+                "CODEX_HOME".to_string(),
+                "/profiles/codex/active".to_string(),
+            ),
+            (
+                "ROCKETX_CLAUDE_PROFILE_POINTER".to_string(),
+                "/profiles/claude/selected-host".to_string(),
+            ),
+        ];
+        let hook_env = Some((
+            "http://127.0.0.1:41234/hook".to_string(),
+            "http://127.0.0.1:41234/hook/permission".to_string(),
+            "secret-hook-token".to_string(),
+        ));
+        let default_codex = PathBuf::from("/home/user/.codex");
+
+        // Normal launch: active account CODEX_HOME overrides default codex_root; hook & Claude vars injected.
+        let normal: HashMap<String, String> = collect_acp_process_env(
+            &profile_env,
+            Some(&default_codex),
+            false,
+            "/workspace/demo",
+            hook_env.clone(),
+            account_env.clone(),
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(
+            normal.get("ROCKETX_HOOK_URL").map(String::as_str),
+            Some("http://127.0.0.1:41234/hook")
+        );
+        assert_eq!(
+            normal
+                .get("ROCKETX_HOOK_PERMISSION_URL")
+                .map(String::as_str),
+            Some("http://127.0.0.1:41234/hook/permission")
+        );
+        assert_eq!(
+            normal.get("ROCKETX_HOOK_TOKEN").map(String::as_str),
+            Some("secret-hook-token")
+        );
+        assert_eq!(
+            normal.get("ROCKETX_WORKSPACE_ROOT").map(String::as_str),
+            Some("/workspace/demo")
+        );
+        assert_eq!(
+            normal.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/profiles/claude/work")
+        );
+        assert_eq!(
+            normal.get("CODEX_HOME").map(String::as_str),
+            Some("/profiles/codex/active")
+        );
+        assert_eq!(normal.get("CUSTOM_FLAG").map(String::as_str), Some("1"));
+
+        // Native resume launch: verified codex_root MUST NOT be overwritten by active account CODEX_HOME.
+        let resumed: HashMap<String, String> = collect_acp_process_env(
+            &profile_env,
+            Some(&default_codex),
+            true,
+            "/workspace/demo",
+            None,
+            account_env.clone(),
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(
+            resumed.get("CODEX_HOME").map(String::as_str),
+            Some(host_path(&default_codex).as_str())
+        );
+        assert_eq!(
+            resumed.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/profiles/claude/work")
+        );
+        assert!(!resumed.contains_key("ROCKETX_HOOK_URL"));
+        assert!(!resumed.contains_key("ROCKETX_HOOK_PERMISSION_URL"));
+
+        // Explicit per-profile env overrides active account env on normal launch,
+        // while RocketX runtime hook/workspace vars replace lowercase collisions case-insensitively.
+        profile_env.insert(
+            "CLAUDE_CONFIG_DIR".to_string(),
+            "/explicit/claude".to_string(),
+        );
+        profile_env.insert("rocketx_hook_token".to_string(), "stale-token".to_string());
+        profile_env.insert(
+            "rocketx_workspace_root".to_string(),
+            "/stale/workspace".to_string(),
+        );
+        let explicit: HashMap<String, String> = collect_acp_process_env(
+            &profile_env,
+            Some(&default_codex),
+            false,
+            "/workspace/demo",
+            hook_env,
+            account_env,
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(
+            explicit.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/explicit/claude")
+        );
+        assert!(!explicit.contains_key("rocketx_hook_token"));
+        assert!(!explicit.contains_key("rocketx_workspace_root"));
+        assert_eq!(
+            explicit.get("ROCKETX_HOOK_TOKEN").map(String::as_str),
+            Some("secret-hook-token")
+        );
+        assert_eq!(
+            explicit.get("ROCKETX_WORKSPACE_ROOT").map(String::as_str),
+            Some("/workspace/demo")
+        );
     }
 }

@@ -8,6 +8,7 @@ import {
   type RoundtableDecisionPayload,
 } from '../lib/hostedAgentAnswer';
 import { toSendableMessageChunks } from '../lib/messageChunks';
+import { GroupTurnLock } from '../lib/orchestrationFence';
 import { prepareNativeWorktree, sendAgentBotMessage } from '../platform/desktopCommands';
 import { useAcpAgents } from '../stores/acpAgents';
 import { useButlerRoomBindings } from '../stores/butlerRoomBindings';
@@ -80,6 +81,107 @@ let customButlerRunner: RoomAiButlerRunner | null = null;
 const roomQueues = new Map<string, SerialCommandQueue>();
 const processedMessageIds = new Set<string>();
 const MAX_PROCESSED_IDS = 1200;
+
+const ROOM_GROUP_TURN_TTL_MS = 90_000;
+const roomGroupTurnLock = new GroupTurnLock(ROOM_GROUP_TURN_TTL_MS);
+const roomTurnWaiters = new Map<string, Array<() => void>>();
+
+function wakeNextRoomTurnWaiter(roomId: string): void {
+  const room = roomId.trim();
+  const waiters = roomTurnWaiters.get(room);
+  if (!waiters || waiters.length === 0) return;
+  const next = waiters.shift();
+  if (waiters.length === 0) {
+    roomTurnWaiters.delete(room);
+  }
+  next?.();
+}
+
+export function getRoomGroupTurnLockForTests(): GroupTurnLock {
+  return roomGroupTurnLock;
+}
+
+export function resetRoomGroupTurnLock(): void {
+  roomGroupTurnLock.clear();
+  for (const waiters of [...roomTurnWaiters.values()]) {
+    for (const wake of [...waiters]) {
+      wake();
+    }
+  }
+  roomTurnWaiters.clear();
+}
+
+async function acquireRoomGroupTurn(
+  roomId: string,
+  seatId: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const room = roomId.trim();
+  if (!room) {
+    throw new Error('Room ID is required to acquire room turn lock');
+  }
+  const seat = seatId.trim() || 'participant';
+
+  for (;;) {
+    if (signal?.aborted) {
+      throw new SeatAbortError(String(signal.reason ?? 'aborted'));
+    }
+
+    const reservation = roomGroupTurnLock.reserve(room, seat, ROOM_GROUP_TURN_TTL_MS);
+    if (reservation.granted && reservation.token) {
+      return reservation.token;
+    }
+
+    const waitMs = Math.max(10, Math.min(250, reservation.expiresAt - Date.now()));
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const removeWaiter = () => {
+        const list = roomTurnWaiters.get(room);
+        if (!list) return;
+        const idx = list.indexOf(onWake);
+        if (idx >= 0) list.splice(idx, 1);
+        if (list.length === 0) roomTurnWaiters.delete(room);
+      };
+      const onWake = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        removeWaiter();
+        resolve();
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        removeWaiter();
+        reject(new SeatAbortError(String(signal?.reason ?? 'aborted')));
+      };
+      const timer = setTimeout(onWake, waitMs);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      const list = roomTurnWaiters.get(room) ?? [];
+      list.push(onWake);
+      roomTurnWaiters.set(room, list);
+    });
+  }
+}
+
+async function withRoomGroupTurnLock<T>(
+  roomId: string,
+  seatId: string,
+  task: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  const room = roomId.trim();
+  const token = await acquireRoomGroupTurn(room, seatId, signal);
+  try {
+    return await task();
+  } finally {
+    roomGroupTurnLock.release(room, token);
+    wakeNextRoomTurnWaiter(room);
+  }
+}
 
 function queueForRoom(rid: string): SerialCommandQueue {
   let queue = roomQueues.get(rid);
@@ -588,40 +690,42 @@ async function runSingleSeatTurn(
     acpSessionKey: seat.acpSessionKey,
   };
 
-  const reply = await runner({
-    participant: seatParticipant,
-    prompt,
-    instruction,
-    message,
-    roomName,
-    seat,
+  return withRoomGroupTurnLock(rid, seat.seatId, async () => {
+    const reply = await runner({
+      participant: seatParticipant,
+      prompt,
+      instruction,
+      message,
+      roomName,
+      seat,
+    });
+
+    if (reply.threadId || reply.acpSessionKey) {
+      useRoomAiParticipants.getState().upsertSeat(rid, {
+        ...seat,
+        ...(reply.threadId ? { threadId: reply.threadId } : {}),
+        ...(reply.acpSessionKey ? { acpSessionKey: reply.acpSessionKey } : {}),
+      });
+    }
+
+    const body = reply.text.trim();
+    if (!body) return false;
+
+    const parsedDecision = parseDecisionBlockFromBody(body);
+    if (parsedDecision.decision) {
+      useRoomAiParticipants.getState().updateParticipant(rid, {
+        latestDecisionSummary: summarizeDecisionForHandoff(parsedDecision.decision),
+      });
+    }
+
+    const formatted = formatHostedRoomAiReply(
+      seat.roleTitle,
+      body,
+      seat.agentName,
+    );
+    await postRoomAiReply(rid, message.tmid, formatted);
+    return true;
   });
-
-  if (reply.threadId || reply.acpSessionKey) {
-    useRoomAiParticipants.getState().upsertSeat(rid, {
-      ...seat,
-      ...(reply.threadId ? { threadId: reply.threadId } : {}),
-      ...(reply.acpSessionKey ? { acpSessionKey: reply.acpSessionKey } : {}),
-    });
-  }
-
-  const body = reply.text.trim();
-  if (!body) return false;
-
-  const parsedDecision = parseDecisionBlockFromBody(body);
-  if (parsedDecision.decision) {
-    useRoomAiParticipants.getState().updateParticipant(rid, {
-      latestDecisionSummary: summarizeDecisionForHandoff(parsedDecision.decision),
-    });
-  }
-
-  const formatted = formatHostedRoomAiReply(
-    seat.roleTitle,
-    body,
-    seat.agentName,
-  );
-  await postRoomAiReply(rid, message.tmid, formatted);
-  return true;
 }
 
 async function runRoundtableRelay(
@@ -703,41 +807,48 @@ async function runRoundtableRelay(
       };
 
       try {
-        const reply = await raceWithAbortSignals(
-          runner({
-            participant: seatParticipant,
-            prompt,
-            instruction,
-            message,
-            roomName,
-            seat,
-            signal: seatAbort.signal,
-          }),
+        await withRoomGroupTurnLock(
+          rid,
+          seat.seatId,
+          async () => {
+            const reply = await raceWithAbortSignals(
+              runner({
+                participant: seatParticipant,
+                prompt,
+                instruction,
+                message,
+                roomName,
+                seat,
+                signal: seatAbort.signal,
+              }),
+              runAbort.signal,
+              seatAbort.signal,
+            );
+
+            if (runAbort.signal.aborted) return;
+
+            if (reply.threadId || reply.acpSessionKey) {
+              useRoomAiParticipants.getState().upsertSeat(rid, {
+                ...seat,
+                ...(reply.threadId ? { threadId: reply.threadId } : {}),
+                ...(reply.acpSessionKey ? { acpSessionKey: reply.acpSessionKey } : {}),
+              });
+            }
+
+            const body = reply.text.trim();
+            if (body) {
+              roundNotes.push({
+                roleTitle: seat.roleTitle,
+                agentName: seat.agentName,
+                text: body,
+              });
+              const note = `${seat.agentName} · ${t('chat.aiParticipant.roundtableRoundNote', { round: 1 })}`;
+              await postRoomAiReply(rid, message.tmid, formatHostedRoomAiReply(seat.roleTitle, body, note));
+              postedCount += 1;
+            }
+          },
           runAbort.signal,
-          seatAbort.signal,
         );
-
-        if (runAbort.signal.aborted) break;
-
-        if (reply.threadId || reply.acpSessionKey) {
-          useRoomAiParticipants.getState().upsertSeat(rid, {
-            ...seat,
-            ...(reply.threadId ? { threadId: reply.threadId } : {}),
-            ...(reply.acpSessionKey ? { acpSessionKey: reply.acpSessionKey } : {}),
-          });
-        }
-
-        const body = reply.text.trim();
-        if (body) {
-          roundNotes.push({
-            roleTitle: seat.roleTitle,
-            agentName: seat.agentName,
-            text: body,
-          });
-          const note = `${seat.agentName} · ${t('chat.aiParticipant.roundtableRoundNote', { round: 1 })}`;
-          await postRoomAiReply(rid, message.tmid, formatHostedRoomAiReply(seat.roleTitle, body, note));
-          postedCount += 1;
-        }
       } catch (err) {
         if (err instanceof SeatAbortError) {
           if (runAbort.signal.aborted) break;
@@ -789,49 +900,56 @@ async function runRoundtableRelay(
         acpSessionKey: captainSeat.acpSessionKey,
       };
 
-      const reply = await raceWithAbortSignals(
-        runner({
-          participant: captainParticipant,
-          prompt,
-          instruction,
-          message,
-          roomName,
-          seat: captainSeat,
-          signal: seatAbort.signal,
-        }),
-        runAbort.signal,
-        seatAbort.signal,
-      );
-
-      if (!runAbort.signal.aborted) {
-        if (reply.threadId || reply.acpSessionKey) {
-          useRoomAiParticipants.getState().upsertSeat(rid, {
-            ...captainSeat,
-            ...(reply.threadId ? { threadId: reply.threadId } : {}),
-            ...(reply.acpSessionKey ? { acpSessionKey: reply.acpSessionKey } : {}),
-          });
-        }
-        const body = reply.text.trim();
-        if (body) {
-          const parsedDecision = parseDecisionBlockFromBody(body);
-          const summary = parsedDecision.decision
-            ? summarizeDecisionForHandoff(parsedDecision.decision)
-            : body.slice(0, 360);
-          useRoomAiParticipants.getState().updateParticipant(rid, {
-            latestDecisionSummary: summary,
-          });
-          await postRoomAiReply(
-            rid,
-            message.tmid,
-            formatHostedRoomAiReply(
-              captainSeat.roleTitle,
-              body,
-              t('chat.aiParticipant.decisionNote'),
-            ),
+      await withRoomGroupTurnLock(
+        rid,
+        captainSeat.seatId,
+        async () => {
+          const reply = await raceWithAbortSignals(
+            runner({
+              participant: captainParticipant,
+              prompt,
+              instruction,
+              message,
+              roomName,
+              seat: captainSeat,
+              signal: seatAbort.signal,
+            }),
+            runAbort.signal,
+            seatAbort.signal,
           );
-          postedCount += 1;
-        }
-      }
+
+          if (!runAbort.signal.aborted) {
+            if (reply.threadId || reply.acpSessionKey) {
+              useRoomAiParticipants.getState().upsertSeat(rid, {
+                ...captainSeat,
+                ...(reply.threadId ? { threadId: reply.threadId } : {}),
+                ...(reply.acpSessionKey ? { acpSessionKey: reply.acpSessionKey } : {}),
+              });
+            }
+            const body = reply.text.trim();
+            if (body) {
+              const parsedDecision = parseDecisionBlockFromBody(body);
+              const summary = parsedDecision.decision
+                ? summarizeDecisionForHandoff(parsedDecision.decision)
+                : body.slice(0, 360);
+              useRoomAiParticipants.getState().updateParticipant(rid, {
+                latestDecisionSummary: summary,
+              });
+              await postRoomAiReply(
+                rid,
+                message.tmid,
+                formatHostedRoomAiReply(
+                  captainSeat.roleTitle,
+                  body,
+                  t('chat.aiParticipant.decisionNote'),
+                ),
+              );
+              postedCount += 1;
+            }
+          }
+        },
+        runAbort.signal,
+      );
     }
 
     return postedCount > 0;
@@ -948,36 +1066,39 @@ export async function handleRoomAiParticipantMessage(
   });
 
   const runner = customButlerRunner ?? runDefaultParticipantTurn;
+  const soloSeatId = participant.agentId || participant.agentName || 'solo';
 
   try {
-    const reply = await runner({
-      participant,
-      prompt,
-      instruction,
-      message,
-      roomName,
+    return await withRoomGroupTurnLock(rid, soloSeatId, async () => {
+      const reply = await runner({
+        participant,
+        prompt,
+        instruction,
+        message,
+        roomName,
+      });
+
+      const patch: Partial<RoomAiParticipant> = {};
+      if (reply.threadId && reply.threadId !== participant.threadId) {
+        patch.threadId = reply.threadId;
+      }
+      if (reply.acpSessionKey && reply.acpSessionKey !== participant.acpSessionKey) {
+        patch.acpSessionKey = reply.acpSessionKey;
+      }
+      if (Object.keys(patch).length > 0) {
+        useRoomAiParticipants.getState().updateParticipant(rid, patch);
+      }
+
+      const body = reply.text.trim();
+      if (!body) return false;
+
+      const note = participant.isDiscussion
+        ? t('chat.aiParticipant.discussionReplyNote')
+        : t('chat.aiParticipant.groupReplyNote');
+      const formatted = formatHostedRoomAiReply(participant.agentName, body, note);
+      await postRoomAiReply(rid, message.tmid, formatted);
+      return true;
     });
-
-    const patch: Partial<RoomAiParticipant> = {};
-    if (reply.threadId && reply.threadId !== participant.threadId) {
-      patch.threadId = reply.threadId;
-    }
-    if (reply.acpSessionKey && reply.acpSessionKey !== participant.acpSessionKey) {
-      patch.acpSessionKey = reply.acpSessionKey;
-    }
-    if (Object.keys(patch).length > 0) {
-      useRoomAiParticipants.getState().updateParticipant(rid, patch);
-    }
-
-    const body = reply.text.trim();
-    if (!body) return false;
-
-    const note = participant.isDiscussion
-      ? t('chat.aiParticipant.discussionReplyNote')
-      : t('chat.aiParticipant.groupReplyNote');
-    const formatted = formatHostedRoomAiReply(participant.agentName, body, note);
-    await postRoomAiReply(rid, message.tmid, formatted);
-    return true;
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     const errorBody = t('chat.aiParticipant.replyFailedBody', { error: detail });

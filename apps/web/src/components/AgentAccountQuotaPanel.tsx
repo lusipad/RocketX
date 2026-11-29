@@ -12,6 +12,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { useT } from '../i18n';
 import {
   computeSoonestBoundaryDelayMs,
   formatQuotaCountdown,
@@ -33,26 +34,26 @@ export interface AgentAccountQuotaPanelProps {
   error?: string | null;
   onRefresh?: () => void | Promise<void>;
   onSelectProfile?: (provider: AgentAccountProvider, profileId: string) => void | Promise<void>;
-  onUpsertProfile?: (input: AgentProfileUpsertInput) => void | Promise<void>;
+  onUpsertProfile?: (input: AgentProfileUpsertInput) => Promise<boolean> | boolean;
   onDeleteProfile?: (provider: AgentAccountProvider, profileId: string) => void | Promise<void>;
 }
 
 const PROVIDERS: readonly {
   id: AgentAccountProvider;
   title: string;
-  badgeText: string;
+  badgeKey: 'agent.accountsQuota.claudePointerBadge' | 'agent.accountsQuota.codexHomeBadge';
   description: string;
 }[] = [
   {
     id: 'claude',
     title: 'Claude Code',
-    badgeText: '无需重启终端',
+    badgeKey: 'agent.accountsQuota.claudePointerBadge',
     description: '通过独立目录与原子指针文件切换账号，已打开的终端自动生效。',
   },
   {
     id: 'codex',
     title: 'Codex CLI',
-    badgeText: '独立 CODEX_HOME',
+    badgeKey: 'agent.accountsQuota.codexHomeBadge',
     description: '每个账号拥有隔离的 CODEX_HOME，仅同步非敏感配置，凭据完全隔离。',
   },
 ];
@@ -166,6 +167,7 @@ export function AgentAccountQuotaPanel({
   onUpsertProfile,
   onDeleteProfile,
 }: AgentAccountQuotaPanelProps) {
+  const t = useT();
   const [addingProvider, setAddingProvider] = useState<AgentAccountProvider | null>(null);
   const [labelInput, setLabelInput] = useState('');
   const [idInput, setIdInput] = useState('');
@@ -273,17 +275,19 @@ export function AgentAccountQuotaPanel({
     setBusyKey(`upsert:${provider}`);
     setFormError(null);
     try {
-      await onUpsertProfile({
+      const saved = await onUpsertProfile({
         provider,
         id: trimmedId || undefined,
         label: trimmedLabel,
         accountHint: trimmedHint || undefined,
         selectAfterSave: true,
       });
-      setAddingProvider(null);
-      setLabelInput('');
-      setIdInput('');
-      setHintInput('');
+      if (saved) {
+        setAddingProvider(null);
+        setLabelInput('');
+        setIdInput('');
+        setHintInput('');
+      }
     } finally {
       setBusyKey(null);
     }
@@ -303,10 +307,10 @@ export function AgentAccountQuotaPanel({
         <div className="min-w-0">
           <h3 className="flex items-center gap-1.5 text-sm font-semibold text-ink">
             <Gauge size={15} className="text-primary" aria-hidden="true" />
-            <span>多账号热切换与实时配额</span>
+            <span>{t('agent.accountsQuota.title')}</span>
           </h3>
           <p className="mt-0.5 text-xs text-ink-3">
-            管理 Claude 与 Codex 的本地隔离账号配置，并按边界时钟展示各周期配额重置倒计时。
+            {t('agent.accountsQuota.subtitle')}
           </p>
         </div>
 
@@ -321,7 +325,7 @@ export function AgentAccountQuotaPanel({
             className={loading || busyKey === 'refresh' ? 'animate-spin' : undefined}
             aria-hidden="true"
           />
-          <span>刷新状态</span>
+          <span>{t('agent.accountsQuota.refreshBtn')}</span>
         </button>
       </div>
 
@@ -361,7 +365,7 @@ export function AgentAccountQuotaPanel({
                         ) : (
                           <ShieldCheck size={10} aria-hidden="true" />
                         )}
-                        <span>{providerMeta.badgeText}</span>
+                        <span>{t(providerMeta.badgeKey)}</span>
                       </span>
                     </div>
                     <p className="mt-1 text-xs text-ink-3">{providerMeta.description}</p>
@@ -374,7 +378,7 @@ export function AgentAccountQuotaPanel({
                     className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-line bg-surface-4 px-2 text-xs font-medium text-ink-2 transition hover:border-line-hover hover:text-ink disabled:opacity-50"
                   >
                     {isAdding ? <X size={12} /> : <Plus size={12} />}
-                    <span>{isAdding ? '取消' : '新增账号'}</span>
+                    <span>{isAdding ? t('common.cancel') : t('agent.accountsQuota.addProfileBtn')}</span>
                   </button>
                 </div>
 
@@ -432,7 +436,7 @@ export function AgentAccountQuotaPanel({
                         onClick={closeAddForm}
                         className="inline-flex h-7 items-center rounded-lg border border-line bg-surface-2 px-2.5 text-xs text-ink-2 transition hover:text-ink"
                       >
-                        取消
+                        {t('common.cancel')}
                       </button>
                       <button
                         type="button"
@@ -445,7 +449,7 @@ export function AgentAccountQuotaPanel({
                         ) : (
                           <Check size={12} />
                         )}
-                        <span>保存并切换</span>
+                        <span>{t('agent.accountsQuota.saveAndSwitchBtn')}</span>
                       </button>
                     </div>
                   </div>
@@ -480,7 +484,7 @@ export function AgentAccountQuotaPanel({
                               {isActive ? (
                                 <span className="inline-flex items-center gap-0.5 rounded-full bg-success/15 px-2 py-0.5 text-2xs font-medium text-success">
                                   <Check size={10} aria-hidden="true" />
-                                  <span>当前生效</span>
+                                  <span>{t('agent.accountsQuota.activeBadge')}</span>
                                 </span>
                               ) : null}
                               <span className="inline-flex items-center rounded-full border border-line bg-surface-2 px-1.5 py-0.5 text-2xs text-ink-3">
@@ -504,7 +508,7 @@ export function AgentAccountQuotaPanel({
                                 {busyKey === selectKey ? (
                                   <Loader2 size={11} className="animate-spin" />
                                 ) : null}
-                                <span>切换</span>
+                                <span>{t('agent.accountsQuota.switchBtn')}</span>
                               </button>
                             ) : null}
 
@@ -513,7 +517,7 @@ export function AgentAccountQuotaPanel({
                                 type="button"
                                 disabled={busyKey !== null}
                                 onClick={() => void handleDelete(provider, profile.id)}
-                                aria-label={`删除账号 ${profile.label}`}
+                                aria-label={`${t('common.delete')} ${profile.label}`}
                                 className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-xs transition disabled:opacity-50 ${
                                   isConfirmingDelete
                                     ? 'border-danger/40 bg-danger/10 font-medium text-danger'
@@ -525,7 +529,7 @@ export function AgentAccountQuotaPanel({
                                 ) : (
                                   <Trash2 size={12} />
                                 )}
-                                {isConfirmingDelete ? <span>确认删除</span> : null}
+                                {isConfirmingDelete ? <span>{t('agent.accountsQuota.confirmDeleteBtn')}</span> : null}
                               </button>
                             ) : null}
                           </div>
@@ -538,7 +542,7 @@ export function AgentAccountQuotaPanel({
 
               <div className="space-y-2 border-t border-line-soft pt-3">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-ink-2">实时配额窗口</span>
+                  <span className="text-xs font-semibold text-ink-2">{t('agent.accountsQuota.quotaSectionTitle')}</span>
                   {statusBadge ? (
                     <span
                       className={`inline-flex items-center rounded-full border px-2 py-0.5 text-2xs font-medium ${statusBadge.tone}`}

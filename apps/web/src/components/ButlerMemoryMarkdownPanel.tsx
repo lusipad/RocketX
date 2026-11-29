@@ -68,6 +68,7 @@ export default function ButlerMemoryMarkdownPanel({
   const t = useT();
   const memories = useButlerMemory((s) => s.memories);
   const upsertMemory = useButlerMemory((s) => s.upsertMemory);
+  const setMarkdownVaultSnapshot = useButlerMemory((s) => s.setMarkdownVaultSnapshot);
 
   const [expanded, setExpanded] = useState(false);
   const [activeDoc, setActiveDoc] = useState<'soul' | 'memory'>('memory');
@@ -80,7 +81,12 @@ export default function ButlerMemoryMarkdownPanel({
 
   const refreshFiles = useCallback(async () => {
     if (!isTauriRuntime()) {
-      setMemoryText((prev) => prev || renderMemoryMarkdown(memories));
+      const cached = useButlerMemory.getState().getMarkdownVault(accountScope);
+      const nextSoul = cached?.soulContent?.trim() ? cached.soulContent : DEFAULT_SOUL_MARKDOWN;
+      const nextMemory = cached?.memoryContent?.trim() ? cached.memoryContent : renderMemoryMarkdown(memories);
+      setSoulText(nextSoul);
+      setMemoryText(nextMemory);
+      setMarkdownVaultSnapshot(accountScope, nextSoul, nextMemory);
       return;
     }
     setLoading(true);
@@ -89,12 +95,13 @@ export default function ButlerMemoryMarkdownPanel({
       setSnapshot(snap);
       setSoulText(snap.soulContent.trim() ? snap.soulContent : DEFAULT_SOUL_MARKDOWN);
       setMemoryText(snap.memoryContent.trim() ? snap.memoryContent : renderMemoryMarkdown(memories));
+      setMarkdownVaultSnapshot(accountScope, snap.soulContent, snap.memoryContent);
     } catch (err) {
       toast.error(err);
     } finally {
       setLoading(false);
     }
-  }, [accountScope, memories]);
+  }, [accountScope, memories, setMarkdownVaultSnapshot]);
 
   useEffect(() => {
     if (!expanded) return;
@@ -114,6 +121,7 @@ export default function ButlerMemoryMarkdownPanel({
     }
     setSecretWarning(null);
     if (!isTauriRuntime()) {
+      setMarkdownVaultSnapshot(accountScope, soulText, memoryText);
       toast.success(t('agent.memoryMd.savedToast'));
       return;
     }
@@ -126,6 +134,7 @@ export default function ButlerMemoryMarkdownPanel({
         reason: 'manual_edit',
       });
       setSnapshot(updated);
+      setMarkdownVaultSnapshot(accountScope, updated.soulContent, updated.memoryContent);
       toast.success(t('agent.memoryMd.savedToast'));
     } catch (err) {
       toast.error(err);
@@ -137,7 +146,10 @@ export default function ButlerMemoryMarkdownPanel({
   const handleSyncFromDb = async () => {
     const rendered = renderMemoryMarkdown(memories);
     setMemoryText(rendered);
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime()) {
+      setMarkdownVaultSnapshot(accountScope, soulText, rendered);
+      return;
+    }
     setSaving(true);
     try {
       const updated = await writeButlerMemoryMarkdown({
@@ -147,6 +159,7 @@ export default function ButlerMemoryMarkdownPanel({
         reason: 'sync_from_db',
       });
       setSnapshot(updated);
+      setMarkdownVaultSnapshot(accountScope, updated.soulContent, updated.memoryContent);
       toast.success(t('agent.memoryMd.savedToast'));
     } catch (err) {
       toast.error(err);
@@ -210,6 +223,7 @@ export default function ButlerMemoryMarkdownPanel({
       setSnapshot(restored);
       setSoulText(restored.soulContent.trim() ? restored.soulContent : DEFAULT_SOUL_MARKDOWN);
       setMemoryText(restored.memoryContent);
+      setMarkdownVaultSnapshot(accountScope, restored.soulContent, restored.memoryContent);
       toast.success(t('agent.memoryMd.undoneToast'));
     } catch (err) {
       toast.error(err);

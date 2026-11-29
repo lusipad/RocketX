@@ -149,29 +149,209 @@ pub struct ManagedWorktreeInfo {
     pub reused: bool,
 }
 
-fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let output = hidden_command("git")
-        .current_dir(cwd)
-        .args(args)
-        .output()
-        .map_err(|error| format!("无法执行 git 命令：{error}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let detail = if !stderr.is_empty() { stderr } else { stdout };
-        return Err(if detail.is_empty() {
-            format!("git {:?} 退出码异常", args)
-        } else {
-            detail
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GitCommandRoute {
+    Local {
+        cwd: PathBuf,
+        args: Vec<String>,
+    },
+    Wsl {
+        distro: String,
+        posix_cwd: String,
+        program: String,
+        args: Vec<String>,
+    },
+}
+
+fn resolve_git_command_route(cwd: &Path, args: &[&str]) -> Result<GitCommandRoute, String> {
+    let cwd_raw = cwd.to_string_lossy();
+    if let Some((distro, posix_cwd)) = crate::execution_host::wsl_unc_to_posix_path(&cwd_raw) {
+        let valid_distro = crate::execution_host::validate_wsl_distro_name(&distro)?;
+        let valid_cwd = crate::execution_host::validate_posix_cwd(&posix_cwd)?;
+        if args.is_empty() {
+            return Err("WSL Git 命令参数不能为空".to_string());
+        }
+        let mut wsl_args = Vec::with_capacity(args.len() + 6);
+        wsl_args.push("-d".to_string());
+        wsl_args.push(valid_distro.to_string());
+        wsl_args.push("--cd".to_string());
+        wsl_args.push(valid_cwd.to_string());
+        wsl_args.push("--".to_string());
+        wsl_args.push("git".to_string());
+        for arg in args {
+            if arg.is_empty() {
+                return Err("WSL Git 命令参数不能包含空参数".to_string());
+            }
+            if arg
+                .chars()
+                .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+            {
+                return Err("WSL Git 命令参数包含非法控制字符，已拒绝执行".to_string());
+            }
+            wsl_args.push((*arg).to_string());
+        }
+        return Ok(GitCommandRoute::Wsl {
+            distro: valid_distro.to_string(),
+            posix_cwd: valid_cwd.to_string(),
+            program: "wsl.exe".to_string(),
+            args: wsl_args,
         });
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+
+    if crate::execution_host::is_wsl_unc_path(&cwd_raw) {
+        return Err(
+            "安全拦截：无效或包含非法路径穿越的 WSL 工作区路径，已拒绝回退到本机 Git".to_string(),
+        );
+    }
+
+    Ok(GitCommandRoute::Local {
+        cwd: cwd.to_path_buf(),
+        args: args.iter().map(|arg| (*arg).to_string()).collect(),
+    })
+}
+
+fn build_git_command(
+    cwd: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> Result<(std::process::Command, bool), String> {
+    match resolve_git_command_route(cwd, args)? {
+        GitCommandRoute::Local { cwd, args } => {
+            let mut command = hidden_command("git");
+            command
+                .current_dir(&cwd)
+                .args(&args)
+                .env("GIT_TERMINAL_PROMPT", "0");
+            for (k, v) in envs {
+                command.env(k, v);
+            }
+            Ok((command, false))
+        }
+        GitCommandRoute::Wsl {
+            distro,
+            args,
+            posix_cwd: _,
+            program: _,
+        } => {
+            #[cfg(not(windows))]
+            {
+                let _ = (args, envs);
+                Err(format!(
+                    "安全拦截：当前操作系统不支持通过 wsl.exe 执行 WSL 发行版「{distro}」Git 命令，已拒绝回退到本机 Git"
+                ))
+            }
+            #[cfg(windows)]
+            {
+                let _ = distro;
+                let wsl_exe = crate::execution_host::resolve_wsl_executable();
+                let mut extra_wslenv = Vec::with_capacity(envs.len());
+                for (k, v) in envs {
+                    if !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        if *k == "GIT_INDEX_FILE" && !v.starts_with('/') {
+                            extra_wslenv.push("GIT_INDEX_FILE/p".to_string());
+                        } else {
+                            extra_wslenv.push((*k).to_string());
+                        }
+                    }
+                }
+                let wslenv = crate::execution_host::build_wslenv_value_with_extra(
+                    std::env::var("WSLENV").ok().as_deref(),
+                    &extra_wslenv,
+                );
+                let mut command = hidden_command(&wsl_exe);
+                command
+                    .args(&args)
+                    .env("CI", "true")
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .env("DEBIAN_FRONTEND", "noninteractive")
+                    .env("GCM_INTERACTIVE", "never")
+                    .env("WSLENV", &wslenv);
+                for (k, v) in envs {
+                    command.env(k, v);
+                }
+                Ok((command, true))
+            }
+        }
+    }
+}
+
+fn decode_git_error_output(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes.contains(&0) {
+        let slice = bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(bytes);
+        let units: Vec<u16> = slice
+            .chunks_exact(2)
+            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+            .collect();
+        let cleaned = String::from_utf16_lossy(&units)
+            .replace('\0', "")
+            .trim()
+            .to_string();
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    String::from_utf8_lossy(bytes).trim().to_string()
+}
+
+fn wsl_posix_to_unc_path(
+    reference_ws: &Path,
+    reported_raw: &str,
+) -> Result<Option<PathBuf>, String> {
+    let trimmed = reported_raw.trim();
+    let ws_raw = reference_ws.to_string_lossy();
+    let Some((distro, _)) = crate::execution_host::wsl_unc_to_posix_path(&ws_raw) else {
+        return Ok(None);
+    };
+    let valid_posix = crate::execution_host::validate_posix_cwd(trimmed)?;
+    if valid_posix.contains('\\') {
+        return Err("安全拦截：WSL POSIX 路径包含非法反斜杠，已拒绝转换".to_string());
+    }
+    let normalized_ws = ws_raw.trim().replace('/', "\\").to_ascii_lowercase();
+    let stripped_ws = normalized_ws
+        .strip_prefix(r"\\?\unc\")
+        .or_else(|| normalized_ws.strip_prefix(r"\\.\unc\"))
+        .map(|rest| format!(r"\\{rest}"))
+        .unwrap_or(normalized_ws);
+    let unc_host = if stripped_ws.starts_with(r"\\wsl$\") {
+        r"\\wsl$"
+    } else {
+        r"\\wsl.localhost"
+    };
+    let segments: Vec<&str> = valid_posix
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    let unc = if segments.is_empty() {
+        format!(r"{unc_host}\{distro}\")
+    } else {
+        format!(r"{unc_host}\{distro}\{}", segments.join(r"\"))
+    };
+    let unc_path = PathBuf::from(unc);
+    if unc_path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err("安全拦截：转换后的 WSL UNC 路径包含非法目录穿越，已拒绝访问".to_string());
+    }
+    Ok(Some(unc_path))
+}
+
+fn resolve_git_reported_path(reference_ws: &Path, reported_raw: &str) -> Result<PathBuf, String> {
+    let pb = match wsl_posix_to_unc_path(reference_ws, reported_raw)? {
+        Some(unc_path) => unc_path,
+        None => PathBuf::from(reported_raw.trim()),
+    };
+    Ok(pb.canonicalize().unwrap_or(pb))
+}
+
+fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    run_git_env(cwd, args, &[])
 }
 
 fn hash_git_output(cwd: &Path, args: &[&str], hasher: &mut blake3::Hasher) -> Result<(), String> {
-    let mut child = hidden_command("git")
-        .current_dir(cwd)
-        .args(args)
+    let (mut command, _is_wsl) = build_git_command(cwd, args, &[])?;
+    let mut child = command
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -242,16 +422,13 @@ fn workspace_content_fingerprint(root: &Path, head_sha: Option<&str>) -> Result<
             &mut hasher,
         )?;
     }
-    let untracked = hidden_command("git")
-        .current_dir(root)
-        .args(["ls-files", "--others", "--exclude-standard", "-z"])
-        .output()
-        .map_err(|e| format!("无法读取未跟踪文件：{e}"))?;
-    if !untracked.status.success() {
-        return Err("无法核对未跟踪文件".into());
-    }
-    let mut names = untracked
-        .stdout
+    let untracked_stdout = run_git_env_bytes(
+        root,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        &[],
+    )
+    .map_err(|_| "无法核对未跟踪文件".to_string())?;
+    let mut names = untracked_stdout
         .split(|byte| *byte == 0)
         .filter(|name| !name.is_empty())
         .collect::<Vec<_>>();
@@ -453,8 +630,7 @@ pub(crate) fn inspect_workspace_git_sync(
         .canonicalize()
         .unwrap_or_else(|_| workspace_root.to_path_buf());
     let top_level_raw = run_git(&canonical_ws, &["rev-parse", "--show-toplevel"])?;
-    let top_level_path = PathBuf::from(&top_level_raw);
-    let canonical_top = top_level_path.canonicalize().unwrap_or(top_level_path);
+    let canonical_top = resolve_git_reported_path(&canonical_ws, &top_level_raw)?;
 
     let git_dir = run_git(&canonical_ws, &["rev-parse", "--git-dir"]).unwrap_or_default();
     let common_dir = run_git(&canonical_ws, &["rev-parse", "--git-common-dir"]).unwrap_or_default();
@@ -522,9 +698,7 @@ pub(crate) fn prepare_worktree_in_root(
         return Err("源仓库目录不存在".to_string());
     }
     let top_level_raw = run_git(&repo_path, &["rev-parse", "--show-toplevel"])?;
-    let top_level = PathBuf::from(&top_level_raw)
-        .canonicalize()
-        .unwrap_or_else(|_| PathBuf::from(&top_level_raw));
+    let top_level = resolve_git_reported_path(&repo_path, &top_level_raw)?;
 
     let branch = validate_branch_name(&input.branch_name)?;
     let slug = sanitize_slug(input.slug.as_deref().unwrap_or(&branch));
@@ -725,17 +899,25 @@ impl Drop for TempIndexGuard {
 }
 
 fn run_git_env_bytes(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<Vec<u8>, String> {
-    let mut command = hidden_command("git");
-    command.current_dir(cwd).args(args);
-    for (k, v) in envs {
-        command.env(k, v);
-    }
-    let output = command
-        .output()
-        .map_err(|error| format!("无法执行 git 命令：{error}"))?;
+    let (mut command, is_wsl) = build_git_command(cwd, args, envs)?;
+    let output = command.stdin(Stdio::null()).output().map_err(|error| {
+        if is_wsl {
+            format!("安全拦截：无法通过 wsl.exe 执行 Git 命令，已拒绝回退到本机 Git：{error}")
+        } else {
+            format!("无法执行 git 命令：{error}")
+        }
+    })?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stderr = if is_wsl {
+            decode_git_error_output(&output.stderr)
+        } else {
+            String::from_utf8_lossy(&output.stderr).trim().to_string()
+        };
+        let stdout = if is_wsl {
+            decode_git_error_output(&output.stdout)
+        } else {
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
         let detail = if !stderr.is_empty() { stderr } else { stdout };
         return Err(if detail.is_empty() {
             format!("git {:?} 退出码异常", args)
@@ -762,8 +944,7 @@ fn resolve_git_repo_context(workspace_root: &str) -> Result<(PathBuf, PathBuf), 
     }
     let canonical_ws = ws.canonicalize().unwrap_or(ws);
     let top_raw = run_git(&canonical_ws, &["rev-parse", "--show-toplevel"])?;
-    let top_path = PathBuf::from(&top_raw);
-    let canonical_top = top_path.canonicalize().unwrap_or(top_path);
+    let canonical_top = resolve_git_reported_path(&canonical_ws, &top_raw)?;
     Ok((canonical_ws, canonical_top))
 }
 
@@ -1919,8 +2100,7 @@ pub(crate) fn list_worktrees_sync(
             continue;
         }
         if let Some(path_raw) = trimmed.strip_prefix("worktree ") {
-            let pb = PathBuf::from(path_raw.trim());
-            let canon = pb.canonicalize().unwrap_or(pb);
+            let canon = resolve_git_reported_path(&canonical_top, path_raw.trim())?;
             let path_norm = host_path(&canon);
             let is_current = path_norm.to_lowercase() == current_norm;
             let is_managed = managed_canonical
@@ -2294,5 +2474,168 @@ mod tests {
         assert!(worktrees[0].is_current);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn routes_wsl_unc_git_commands_via_wsl_exe_and_rejects_malformed_wsl_paths() {
+        // Valid WSL UNC variants route directly to wsl.exe argv (ZERO shell interpolation).
+        let wsl_dollar = resolve_git_command_route(
+            Path::new(r"\\wsl$\Ubuntu-24.04\home\dev\repo"),
+            &["status", "--porcelain"],
+        )
+        .expect("route \\\\wsl$ path");
+        assert_eq!(
+            wsl_dollar,
+            GitCommandRoute::Wsl {
+                distro: "Ubuntu-24.04".to_string(),
+                posix_cwd: "/home/dev/repo".to_string(),
+                program: "wsl.exe".to_string(),
+                args: vec![
+                    "-d".to_string(),
+                    "Ubuntu-24.04".to_string(),
+                    "--cd".to_string(),
+                    "/home/dev/repo".to_string(),
+                    "--".to_string(),
+                    "git".to_string(),
+                    "status".to_string(),
+                    "--porcelain".to_string(),
+                ],
+            }
+        );
+
+        let wsl_localhost = resolve_git_command_route(
+            Path::new(r"\\wsl.localhost\Debian\srv\app\"),
+            &["rev-parse", "--show-toplevel"],
+        )
+        .expect("route \\\\wsl.localhost path");
+        assert_eq!(
+            wsl_localhost,
+            GitCommandRoute::Wsl {
+                distro: "Debian".to_string(),
+                posix_cwd: "/srv/app".to_string(),
+                program: "wsl.exe".to_string(),
+                args: vec![
+                    "-d".to_string(),
+                    "Debian".to_string(),
+                    "--cd".to_string(),
+                    "/srv/app".to_string(),
+                    "--".to_string(),
+                    "git".to_string(),
+                    "rev-parse".to_string(),
+                    "--show-toplevel".to_string(),
+                ],
+            }
+        );
+
+        let verbatim_unc = resolve_git_command_route(
+            Path::new(r"\\?\UNC\wsl.localhost\Ubuntu\work\proj"),
+            &["commit", "-m", "feat: title\n\nmultiline body"],
+        )
+        .expect("route verbatim UNC WSL path with multiline commit message");
+        assert_eq!(
+            verbatim_unc,
+            GitCommandRoute::Wsl {
+                distro: "Ubuntu".to_string(),
+                posix_cwd: "/work/proj".to_string(),
+                program: "wsl.exe".to_string(),
+                args: vec![
+                    "-d".to_string(),
+                    "Ubuntu".to_string(),
+                    "--cd".to_string(),
+                    "/work/proj".to_string(),
+                    "--".to_string(),
+                    "git".to_string(),
+                    "commit".to_string(),
+                    "-m".to_string(),
+                    "feat: title\n\nmultiline body".to_string(),
+                ],
+            }
+        );
+
+        // Malformed / traversal / injection WSL paths MUST fail-closed (NEVER fallback to Local!).
+        for bad_path in [
+            r"\\wsl$\-evil\home\repo",
+            r"\\wsl$\Ubuntu\home\dev\..\etc",
+            r"\\?\UNC\wsl.localhost\Ubuntu\a\b\..\c",
+            r"\\wsl.localhost\Ubuntu;whoami\repo",
+            r"\\wsl$\",
+            r"\\wsl.localhost\",
+            "\\\\wsl$\\Ubuntu\\home\nwhoami",
+            "\\\\wsl$\\Ubuntu\\home\0bad",
+            "\\\\wsl$\0\\Ubuntu\\home",
+            "\\\\wsl$\n\\Ubuntu",
+            "\\\\wsl$ \\Ubuntu\\home",
+            "\\\\wsl.localhost\0\\Ubuntu\\home",
+            "\\\\?\\UNC\\wsl$\0\\Ubuntu",
+            r"\\wsl.localhost.\Ubuntu\home",
+        ] {
+            let err = resolve_git_command_route(Path::new(bad_path), &["status"]).unwrap_err();
+            assert!(
+                err.contains("安全拦截"),
+                "expected fail-closed security error for `{bad_path}`, got `{err}`"
+            );
+            assert!(run_git(Path::new(bad_path), &["status"]).is_err());
+        }
+
+        // Empty or unsafe control-character git args on WSL routes MUST be rejected.
+        assert!(resolve_git_command_route(Path::new(r"\\wsl$\Ubuntu\home\dev"), &[]).is_err());
+        assert!(resolve_git_command_route(Path::new(r"\\wsl$\Ubuntu\home\dev"), &[""]).is_err());
+        assert!(
+            resolve_git_command_route(Path::new(r"\\wsl$\Ubuntu\home\dev"), &["status\0bad"],)
+                .is_err()
+        );
+        assert!(
+            resolve_git_command_route(Path::new(r"\\wsl$\Ubuntu\home\dev"), &["status\x1b"],)
+                .is_err()
+        );
+
+        // Local and non-WSL UNC paths continue routing to Local git cleanly.
+        let local_route =
+            resolve_git_command_route(Path::new(r"D:\Repos\rocketchatx"), &["status"]).unwrap();
+        assert_eq!(
+            local_route,
+            GitCommandRoute::Local {
+                cwd: PathBuf::from(r"D:\Repos\rocketchatx"),
+                args: vec!["status".to_string()],
+            }
+        );
+
+        // WSL POSIX paths returned by `git rev-parse --show-toplevel` translate back to WSL UNC.
+        let translated_dollar = wsl_posix_to_unc_path(
+            Path::new(r"\\wsl$\Ubuntu-24.04\home\dev\repo\sub"),
+            "/home/dev/repo",
+        )
+        .unwrap();
+        assert_eq!(
+            translated_dollar,
+            Some(PathBuf::from(r"\\wsl$\Ubuntu-24.04\home\dev\repo"))
+        );
+
+        let translated_localhost = wsl_posix_to_unc_path(
+            Path::new(r"\\?\UNC\wsl.localhost\Debian\srv\app\nested"),
+            "/srv/app",
+        )
+        .unwrap();
+        assert_eq!(
+            translated_localhost,
+            Some(PathBuf::from(r"\\wsl.localhost\Debian\srv\app"))
+        );
+
+        assert!(
+            wsl_posix_to_unc_path(Path::new(r"\\wsl$\Ubuntu\home\dev"), "/home/../etc").is_err()
+        );
+        // Backslash-smuggled Windows UNC traversal inside POSIX paths MUST be rejected.
+        assert!(
+            wsl_posix_to_unc_path(Path::new(r"\\wsl$\Ubuntu\home\dev"), r"/home/dev/..\etc")
+                .is_err()
+        );
+        assert!(wsl_posix_to_unc_path(
+            Path::new(r"\\wsl.localhost\Ubuntu\home\dev"),
+            r"/home/dev/a\..\..\etc",
+        )
+        .is_err());
+        assert!(
+            wsl_posix_to_unc_path(Path::new(r"\\wsl$\Ubuntu\home\dev"), r"/home/dev\bar").is_err()
+        );
     }
 }

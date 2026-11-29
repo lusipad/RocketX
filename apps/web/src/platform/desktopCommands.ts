@@ -13,11 +13,28 @@ import type {
   ProviderQuotaSnapshot,
 } from '../lib/agentQuota';
 import type {
+  DispatchAuthorityRecord,
+  MailboxListFilter,
+  MailboxMessageRecord,
+  MailboxReplyInput,
+  MailboxSendInput,
+  RegisterDispatchAuthorityInput,
+} from '../lib/dispatchMailbox';
+import type {
+  PtyDaemonDetachSummary,
+  PtyDaemonStatus,
+} from '../lib/ptyDaemon';
+import type {
+  ActivePtySessionSummary,
+  SleepingSessionRecord,
+  SleepingSessionUpsertInput,
+} from '../lib/sleepingSessions';
+import type {
   SetupScriptPhase,
   WorkspaceSetupInspection,
   WorkspaceSetupRunResult,
 } from '../lib/workspaceSetup';
-import { isTauri } from '../lib/http';
+import { isTauri, isTauriRuntime } from '../lib/http';
 import {
   beginButlerAccountSelection,
   captureButlerRuntimeAccountContext,
@@ -832,6 +849,55 @@ export async function snapshotButlerPty(terminalId: string): Promise<PtySnapshot
 
 export async function killButlerPty(terminalId: string): Promise<void> {
   await invoke('butler_pty_kill', { terminalId });
+}
+
+export async function listActivePtys(
+  workspaceRoot?: string | null,
+): Promise<ActivePtySessionSummary[]> {
+  const res = await invoke<ActivePtySessionSummary[] | null>('butler_pty_list_active', {
+    workspaceRoot: workspaceRoot ?? null,
+  });
+  return Array.isArray(res) ? res : [];
+}
+
+export async function listSleepingSessions(
+  workspaceRoot?: string | null,
+): Promise<SleepingSessionRecord[]> {
+  const res = await invoke<SleepingSessionRecord[] | null>('butler_sleeping_sessions_list', {
+    workspaceRoot: workspaceRoot ?? null,
+  });
+  return Array.isArray(res) ? res : [];
+}
+
+export async function upsertSleepingSession(
+  input: SleepingSessionUpsertInput,
+): Promise<SleepingSessionRecord[]> {
+  const res = await invoke<SleepingSessionRecord[] | null>('butler_sleeping_sessions_upsert', {
+    input: {
+      id: input.id ?? null,
+      workspaceRoot: input.workspaceRoot,
+      provider: input.provider,
+      nativeSessionId: input.nativeSessionId ?? null,
+      title: input.title,
+      command: input.command ?? null,
+      args: input.args ?? null,
+      cwd: input.cwd ?? null,
+      reason: input.reason ?? null,
+    },
+  });
+  return Array.isArray(res) ? res : [];
+}
+
+export async function removeSleepingSession(id: string): Promise<SleepingSessionRecord[]> {
+  const res = await invoke<SleepingSessionRecord[] | null>('butler_sleeping_sessions_remove', {
+    id,
+  });
+  return Array.isArray(res) ? res : [];
+}
+
+export async function confirmDesktopAppExit(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('butler_confirm_app_exit');
 }
 
 export async function detectExternalTools(): Promise<
@@ -1946,6 +2012,163 @@ export async function runWorkspaceSetup(
   return invoke<WorkspaceSetupRunResult>('butler_workspace_setup_run', {
     workspaceRoot,
     phase,
+  });
+}
+
+export async function getPtyDaemonStatus(): Promise<PtyDaemonStatus> {
+  return invoke<PtyDaemonStatus>('butler_pty_daemon_status');
+}
+
+export async function ensurePtyDaemon(): Promise<PtyDaemonStatus> {
+  return invoke<PtyDaemonStatus>('butler_pty_daemon_ensure');
+}
+
+export async function detachAllPtyDaemonSessions(): Promise<PtyDaemonDetachSummary> {
+  return invoke<PtyDaemonDetachSummary>('butler_pty_daemon_detach_all');
+}
+
+export type ExecutionHostKind = 'local' | 'wsl' | 'ssh';
+
+export interface SshHostProfile {
+  id: string;
+  label: string;
+  sshTarget: string;
+  port: number;
+  identityFile: string | null;
+  remoteWorkspaceRoot: string | null;
+  enabled: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SshHostUpsertInput {
+  id?: string;
+  label: string;
+  sshTarget: string;
+  port?: number;
+  identityFile?: string | null;
+  remoteWorkspaceRoot?: string | null;
+  enabled?: boolean;
+}
+
+export interface ExecutionHostDescriptor {
+  id: string;
+  kind: ExecutionHostKind;
+  label: string;
+  available: boolean;
+  enabled: boolean;
+  target: string | null;
+  port: number | null;
+  identityFile: string | null;
+  remoteWorkspaceRoot: string | null;
+}
+
+export interface ExecutionHostsSnapshot {
+  localHostId: string;
+  wslAvailable: boolean;
+  wslDistros: string[];
+  sshHosts: SshHostProfile[];
+  hosts: ExecutionHostDescriptor[];
+  updatedAt: number;
+}
+
+export interface ExecutionHostProbeResult {
+  hostId: string;
+  kind: ExecutionHostKind;
+  reachable: boolean;
+  latencyMs: number;
+  gitVersion: string | null;
+  remotePwd: string | null;
+  checkedAt: number;
+  error: string | null;
+}
+
+export async function listExecutionHosts(): Promise<ExecutionHostsSnapshot> {
+  return invoke<ExecutionHostsSnapshot>('butler_execution_hosts_list');
+}
+
+export async function upsertSshExecutionHost(
+  input: SshHostUpsertInput,
+): Promise<ExecutionHostsSnapshot> {
+  return invoke<ExecutionHostsSnapshot>('butler_execution_host_ssh_upsert', {
+    input: {
+      id: input.id ?? null,
+      label: input.label,
+      sshTarget: input.sshTarget,
+      port: input.port ?? null,
+      identityFile: input.identityFile ?? null,
+      remoteWorkspaceRoot: input.remoteWorkspaceRoot ?? null,
+      enabled: input.enabled ?? null,
+    },
+  });
+}
+
+export async function deleteSshExecutionHost(hostId: string): Promise<ExecutionHostsSnapshot> {
+  return invoke<ExecutionHostsSnapshot>('butler_execution_host_ssh_delete', { hostId });
+}
+
+export async function probeExecutionHost(hostId: string): Promise<ExecutionHostProbeResult> {
+  return invoke<ExecutionHostProbeResult>('butler_execution_host_probe', { hostId });
+}
+
+export async function registerDispatchMailboxAuthority(
+  input: RegisterDispatchAuthorityInput,
+): Promise<DispatchAuthorityRecord> {
+  return invoke<DispatchAuthorityRecord>('butler_mailbox_register_dispatch', {
+    input: {
+      dispatchId: input.dispatchId,
+      taskId: input.taskId,
+      expectedIncarnation: input.expectedIncarnation,
+      expectedSessionId: input.expectedSessionId ?? null,
+      expectedPaneKey: input.expectedPaneKey ?? null,
+      depth: input.depth,
+    },
+  });
+}
+
+export async function sendDispatchMailboxMessage(
+  input: MailboxSendInput,
+): Promise<MailboxMessageRecord> {
+  return invoke<MailboxMessageRecord>('butler_mailbox_send', {
+    input: {
+      id: input.id ?? null,
+      threadId: input.threadId ?? null,
+      taskId: input.taskId,
+      dispatchId: input.dispatchId,
+      kind: input.kind,
+      senderId: input.senderId,
+      recipientId: input.recipientId,
+      incarnation: input.incarnation ?? null,
+      sessionId: input.sessionId ?? null,
+      paneKey: input.paneKey ?? null,
+      bodyJson: input.bodyJson,
+      replyToId: input.replyToId ?? null,
+    },
+  });
+}
+
+export async function listDispatchMailboxMessages(
+  filter?: MailboxListFilter | null,
+): Promise<MailboxMessageRecord[]> {
+  const res = await invoke<MailboxMessageRecord[] | null>('butler_mailbox_list', {
+    filter: filter ?? null,
+  });
+  return Array.isArray(res) ? res : [];
+}
+
+export async function replyDispatchMailboxMessage(
+  input: MailboxReplyInput,
+): Promise<MailboxMessageRecord> {
+  return invoke<MailboxMessageRecord>('butler_mailbox_reply', {
+    input: {
+      replyToId: input.replyToId,
+      senderId: input.senderId,
+      recipientId: input.recipientId ?? null,
+      bodyJson: input.bodyJson,
+      incarnation: input.incarnation ?? null,
+      sessionId: input.sessionId ?? null,
+      paneKey: input.paneKey ?? null,
+    },
   });
 }
 

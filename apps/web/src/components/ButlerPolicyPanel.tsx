@@ -10,6 +10,7 @@ import {
   type ProjectPolicyDecision,
 } from '../platform/desktopCommands';
 import { toast } from '../stores/toast';
+import ExecutionHostDockSection from './ExecutionHostDockSection';
 import WorkspaceSetupDockSection from './WorkspaceSetupDockSection';
 
 function splitLines(raw: string): string[] {
@@ -115,6 +116,7 @@ export default function ButlerPolicyPanel({ workspaceRoot }: { workspaceRoot: st
   return (
     <div className="space-y-4">
       <WorkspaceSetupDockSection workspaceRoot={workspaceRoot} />
+      <ExecutionHostDockSection />
       <form
         onSubmit={(e) => void handleSave(e)}
         className="space-y-4 rounded-2xl border border-line bg-surface-3 p-4 shadow-card"

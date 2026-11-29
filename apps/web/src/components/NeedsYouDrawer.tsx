@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   Bell,
@@ -26,6 +26,7 @@ import { useCodexWorkspace } from '../stores/codexWorkspace';
 import { toast } from '../stores/toast';
 import { useUI } from '../stores/ui';
 import { useWorkLedger } from '../stores/workLedger';
+import DispatchMailboxDockSection from './DispatchMailboxDockSection';
 
 /**
  * Headless runtime listener installed once inside ButlerPage:
@@ -134,6 +135,8 @@ export function useGlobalAttentionBridge(): {
 
 export default function NeedsYouDrawer() {
   const t = useT();
+  const [drawerTab, setDrawerTab] = useState<'inbox' | 'mailbox'>('inbox');
+  const [mailboxPendingCount, setMailboxPendingCount] = useState(0);
   const open = useAgentAttention((s) => s.drawerOpen);
   const setDrawerOpen = useAgentAttention((s) => s.setDrawerOpen);
   const liveSignals = useAgentAttention((s) => s.liveSignals);
@@ -447,50 +450,103 @@ export default function NeedsYouDrawer() {
           </button>
         </header>
 
-        <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-4">
-          {aggregatedItems.length === 0 ? (
-            <div className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-line bg-surface-3/60 px-5 py-10 text-center text-xs text-ink-3">
-              <BellOff size={20} className="text-ink-3" />
-              <p>{t('agent.attention.emptyAll')}</p>
-            </div>
-          ) : (
-            <>
-              {needsYouItems.length > 0 ? (
-                <section className="space-y-2">
-                  <div className="flex items-center justify-between text-xs font-semibold text-warning">
-                    <span>{t('agent.attention.bucketNeedsYou')}</span>
-                    <span className="rounded-full bg-warning/15 px-2 py-0.5 text-2xs tabular-nums">{needsYouItems.length}</span>
-                  </div>
-                  <div className="space-y-2">{needsYouItems.map(renderCard)}</div>
-                </section>
-              ) : null}
-
-              {doneItems.length > 0 ? (
-                <section className="space-y-2">
-                  <div className="flex items-center justify-between text-xs font-semibold text-ink-2">
-                    <span>{t('agent.attention.bucketDone')}</span>
-                    <span className="rounded-full bg-fill-2 px-2 py-0.5 text-2xs tabular-nums text-ink-2">{doneItems.length}</span>
-                  </div>
-                  <div className="space-y-2">{doneItems.map(renderCard)}</div>
-                </section>
-              ) : null}
-
-              {workingItems.length > 0 ? (
-                <section className="space-y-2">
-                  <div className="flex items-center justify-between text-xs font-semibold text-ink-3">
-                    <span>{t('agent.attention.bucketWorking')}</span>
-                    <span className="rounded-full bg-fill-2 px-2 py-0.5 text-2xs tabular-nums text-ink-3">{workingItems.length}</span>
-                  </div>
-                  <div className="space-y-2">{workingItems.map(renderCard)}</div>
-                </section>
-              ) : null}
-            </>
-          )}
+        <div className="flex shrink-0 items-center gap-1.5 border-b border-line-soft px-4 py-2">
+          <button
+            type="button"
+            onClick={() => setDrawerTab('inbox')}
+            className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition ${
+              drawerTab === 'inbox'
+                ? 'bg-ink text-surface-1 shadow-raise'
+                : 'border border-line bg-surface-3/70 text-ink-2 hover:bg-surface-hover hover:text-ink'
+            }`}
+          >
+            <span>{t('agent.dispatchMailbox.needsYouTabInbox')}</span>
+            {needsYouItems.length > 0 ? (
+              <span
+                className={`rounded-full px-1.5 py-0.5 text-2xs tabular-nums ${
+                  drawerTab === 'inbox' ? 'bg-surface-1/20 text-surface-1' : 'bg-warning/15 text-warning'
+                }`}
+              >
+                {needsYouItems.length}
+              </span>
+            ) : null}
+          </button>
+          <button
+            type="button"
+            onClick={() => setDrawerTab('mailbox')}
+            className={`inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition ${
+              drawerTab === 'mailbox'
+                ? 'bg-ink text-surface-1 shadow-raise'
+                : 'border border-line bg-surface-3/70 text-ink-2 hover:bg-surface-hover hover:text-ink'
+            }`}
+          >
+            <span>{t('agent.dispatchMailbox.needsYouTabMailbox')}</span>
+            {mailboxPendingCount > 0 ? (
+              <span
+                className={`rounded-full px-1.5 py-0.5 text-2xs tabular-nums ${
+                  drawerTab === 'mailbox' ? 'bg-surface-1/20 text-surface-1' : 'bg-warning/15 text-warning'
+                }`}
+              >
+                {mailboxPendingCount}
+              </span>
+            ) : null}
+          </button>
         </div>
 
-        <footer className="shrink-0 border-t border-line-soft px-4 py-2.5 text-xs text-ink-3">
-          {t('agent.attention.presenceGuardHint')}
-        </footer>
+        <div className={drawerTab === 'inbox' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
+          <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-4">
+            {aggregatedItems.length === 0 ? (
+              <div className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-line bg-surface-3/60 px-5 py-10 text-center text-xs text-ink-3">
+                <BellOff size={20} className="text-ink-3" />
+                <p>{t('agent.attention.emptyAll')}</p>
+              </div>
+            ) : (
+              <>
+                {needsYouItems.length > 0 ? (
+                  <section className="space-y-2">
+                    <div className="flex items-center justify-between text-xs font-semibold text-warning">
+                      <span>{t('agent.attention.bucketNeedsYou')}</span>
+                      <span className="rounded-full bg-warning/15 px-2 py-0.5 text-2xs tabular-nums">{needsYouItems.length}</span>
+                    </div>
+                    <div className="space-y-2">{needsYouItems.map(renderCard)}</div>
+                  </section>
+                ) : null}
+
+                {doneItems.length > 0 ? (
+                  <section className="space-y-2">
+                    <div className="flex items-center justify-between text-xs font-semibold text-ink-2">
+                      <span>{t('agent.attention.bucketDone')}</span>
+                      <span className="rounded-full bg-fill-2 px-2 py-0.5 text-2xs tabular-nums text-ink-2">{doneItems.length}</span>
+                    </div>
+                    <div className="space-y-2">{doneItems.map(renderCard)}</div>
+                  </section>
+                ) : null}
+
+                {workingItems.length > 0 ? (
+                  <section className="space-y-2">
+                    <div className="flex items-center justify-between text-xs font-semibold text-ink-3">
+                      <span>{t('agent.attention.bucketWorking')}</span>
+                      <span className="rounded-full bg-fill-2 px-2 py-0.5 text-2xs tabular-nums text-ink-3">{workingItems.length}</span>
+                    </div>
+                    <div className="space-y-2">{workingItems.map(renderCard)}</div>
+                  </section>
+                ) : null}
+              </>
+            )}
+          </div>
+
+          <footer className="shrink-0 border-t border-line-soft px-4 py-2.5 text-xs text-ink-3">
+            {t('agent.attention.presenceGuardHint')}
+          </footer>
+        </div>
+
+        <div className={drawerTab === 'mailbox' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
+          <DispatchMailboxDockSection
+            open={open}
+            onPendingCountChange={setMailboxPendingCount}
+            className="min-h-0 flex-1"
+          />
+        </div>
       </aside>
     </div>
   );

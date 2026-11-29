@@ -43,6 +43,8 @@ import {
   butlerGithubListIssues,
   butlerGithubListPrs,
   butlerPolicyEvaluate,
+  listDispatchMailboxMessages,
+  sendDispatchMailboxMessage,
 } from '../platform/desktopCommands';
 import { isTauriRuntime } from '../lib/client';
 import { verifyWorkCiEvidence } from './workCiEvidence';
@@ -709,6 +711,49 @@ export const ROCKETX_DYNAMIC_TOOLS: DynamicToolSpec[] = [
         workspaceRoot: { type: 'string' },
       },
       required: ['op'],
+      additionalProperties: false,
+    },
+  },
+  {
+    type: 'function',
+    name: 'dispatch_mailbox_list',
+    get description() { return t('agent.hostTools.tool.dispatch_mailbox_list'); },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string' },
+        threadId: { type: 'string' },
+        dispatchId: { type: 'string' },
+        recipientId: { type: 'string' },
+        senderId: { type: 'string' },
+        kind: { type: 'string', enum: ['ask', 'reply', 'worker_done', 'escalation', 'gate'] },
+        status: { type: 'string', enum: ['pending', 'delivered', 'resolved', 'rejected_stale'] },
+        limit: { type: 'integer', minimum: 1, maximum: 200 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    type: 'function',
+    name: 'dispatch_mailbox_send',
+    get description() { return t('agent.hostTools.tool.dispatch_mailbox_send'); },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        threadId: { type: 'string' },
+        taskId: { type: 'string' },
+        dispatchId: { type: 'string' },
+        kind: { type: 'string', enum: ['ask', 'reply', 'worker_done', 'escalation', 'gate'] },
+        senderId: { type: 'string' },
+        recipientId: { type: 'string' },
+        incarnation: { type: 'string' },
+        sessionId: { type: 'string' },
+        paneKey: { type: 'string' },
+        bodyJson: { type: 'string' },
+        replyToId: { type: 'string' },
+      },
+      required: ['taskId', 'dispatchId', 'kind', 'senderId', 'recipientId', 'bodyJson'],
       additionalProperties: false,
     },
   },
@@ -1884,6 +1929,70 @@ export async function executeRocketxDynamicTool(params: unknown): Promise<Dynami
         });
       }
       throw new Error(t('agent.hostTools.unsupportedTool', { tool: `skill_evolve:${op}` }));
+    }
+    if (tool === 'dispatch_mailbox_list') {
+      if (!isTauriRuntime()) throw new Error(t('agent.hostTools.desktopOnly'));
+      const kindRaw = optionalString(args, 'kind');
+      const kind = (
+        kindRaw === 'ask'
+        || kindRaw === 'reply'
+        || kindRaw === 'worker_done'
+        || kindRaw === 'escalation'
+        || kindRaw === 'gate'
+      )
+        ? kindRaw
+        : undefined;
+      const statusRaw = optionalString(args, 'status');
+      const status = (
+        statusRaw === 'pending'
+        || statusRaw === 'delivered'
+        || statusRaw === 'resolved'
+        || statusRaw === 'rejected_stale'
+      )
+        ? statusRaw
+        : undefined;
+      const limit = typeof args.limit === 'number' && Number.isInteger(args.limit)
+        ? Math.min(200, Math.max(1, args.limit))
+        : 50;
+      const messages = await listDispatchMailboxMessages({
+        taskId: optionalString(args, 'taskId') ?? null,
+        threadId: optionalString(args, 'threadId') ?? null,
+        dispatchId: optionalString(args, 'dispatchId') ?? null,
+        recipientId: optionalString(args, 'recipientId') ?? null,
+        senderId: optionalString(args, 'senderId') ?? null,
+        kind: kind ?? null,
+        status: status ?? null,
+        limit,
+      });
+      return response({ count: messages.length, messages });
+    }
+    if (tool === 'dispatch_mailbox_send') {
+      if (!isTauriRuntime()) throw new Error(t('agent.hostTools.desktopOnly'));
+      const kindRaw = requiredString(args, 'kind');
+      if (
+        kindRaw !== 'ask'
+        && kindRaw !== 'reply'
+        && kindRaw !== 'worker_done'
+        && kindRaw !== 'escalation'
+        && kindRaw !== 'gate'
+      ) {
+        throw new Error(t('agent.hostTools.invalidValue', { key: 'kind' }));
+      }
+      const saved = await sendDispatchMailboxMessage({
+        id: optionalString(args, 'id') ?? null,
+        threadId: optionalString(args, 'threadId') ?? null,
+        taskId: requiredString(args, 'taskId'),
+        dispatchId: requiredString(args, 'dispatchId'),
+        kind: kindRaw,
+        senderId: requiredString(args, 'senderId'),
+        recipientId: requiredString(args, 'recipientId'),
+        incarnation: optionalString(args, 'incarnation') ?? null,
+        sessionId: optionalString(args, 'sessionId') ?? null,
+        paneKey: optionalString(args, 'paneKey') ?? null,
+        bodyJson: requiredString(args, 'bodyJson'),
+        replyToId: optionalString(args, 'replyToId') ?? null,
+      });
+      return response({ ok: true, message: saved });
     }
     throw new Error(t('agent.hostTools.unsupportedTool', { tool: tool || 'unknown' }));
   } catch (error) {

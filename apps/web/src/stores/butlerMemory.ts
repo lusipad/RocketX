@@ -13,6 +13,7 @@ import {
   butlerMemoryList,
   butlerMemoryMarkRecalled,
   butlerMemoryUpsert,
+  readButlerMemoryMarkdown,
   type ButlerAssistantDigest,
   type ButlerAssistantDigestInput,
   type ButlerAssistantDigestKind,
@@ -149,9 +150,17 @@ function tokenizeQuery(query: string): string[] {
     .filter((token) => token.length >= 2);
 }
 
+export interface ButlerMarkdownVaultEntry {
+  soulContent: string;
+  memoryContent: string;
+  loadedAt: number;
+}
+
 export interface MemoryRecallPromptOptions {
   soulMarkdown?: string | null;
   memoryMarkdown?: string | null;
+  accountScope?: string;
+  includeCachedVault?: boolean;
 }
 
 /**
@@ -165,13 +174,47 @@ export function buildButlerSoulMemoryPreamble(
   return formatSoulAndMemoryPreamble(soulMarkdown ?? '', memoryMarkdown ?? '');
 }
 
+/**
+ * Builds the active scope's cached `SOUL.md` + `MEMORY.md` preamble when memory
+ * injection is not paused and the vault cache has non-empty content.
+ */
+export function getActiveButlerSoulMemoryPreamble(scope?: string): string {
+  try {
+    const state = useButlerMemory.getState();
+    const activeScope = state.accountScope || resolveButlerAccountScope();
+    const targetScope = scope?.trim() || activeScope;
+    if (targetScope !== activeScope || state.memoryPaused) return '';
+    const cached = state.getMarkdownVault(activeScope);
+    if (!cached) return '';
+    return buildButlerSoulMemoryPreamble(cached.soulContent, cached.memoryContent);
+  } catch {
+    return '';
+  }
+}
+
 export function formatMemoryRecallPromptBlock(
   entries: readonly ButlerMemoryEntry[],
   options?: MemoryRecallPromptOptions,
 ): string {
-  const preamble = options
-    ? buildButlerSoulMemoryPreamble(options.soulMarkdown, options.memoryMarkdown)
-    : '';
+  let cachedVault: ButlerMarkdownVaultEntry | null = null;
+  const needsCachedSoul = options?.soulMarkdown === undefined;
+  const needsCachedMemory = options?.memoryMarkdown === undefined;
+  if (options?.includeCachedVault !== false && (needsCachedSoul || needsCachedMemory)) {
+    try {
+      const state = useButlerMemory.getState();
+      const activeScope = state.accountScope || resolveButlerAccountScope();
+      const targetScope = options?.accountScope?.trim() || activeScope;
+      if (targetScope === activeScope && !state.memoryPaused) {
+        cachedVault = state.getMarkdownVault(activeScope);
+      }
+    } catch {
+      cachedVault = null;
+    }
+  }
+
+  const resolvedSoul = needsCachedSoul ? cachedVault?.soulContent : options?.soulMarkdown;
+  const resolvedMemory = needsCachedMemory ? cachedVault?.memoryContent : options?.memoryMarkdown;
+  const preamble = buildButlerSoulMemoryPreamble(resolvedSoul, resolvedMemory);
   const currentEntries = entries.filter((entry) => isMemoryCurrent(entry));
   const memoryBlock = currentEntries.length === 0
     ? ''
@@ -214,6 +257,7 @@ export interface ButlerMemoryState {
   accountScope: string;
   memories: ButlerMemoryEntry[];
   digests: ButlerAssistantDigest[];
+  markdownVaultByScope: Record<string, ButlerMarkdownVaultEntry>;
   memoryPaused: boolean;
   hydrated: boolean;
   loading: boolean;
@@ -221,6 +265,9 @@ export interface ButlerMemoryState {
 
   setAccountScope: (accountScope: string) => void;
   setMemoryPaused: (paused: boolean) => void;
+  hydrateMarkdownVault: (scope?: string) => Promise<ButlerMarkdownVaultEntry | null>;
+  setMarkdownVaultSnapshot: (scope: string, soulContent: string, memoryContent: string) => void;
+  getMarkdownVault: (scope?: string) => ButlerMarkdownVaultEntry | null;
   hydrate: (options?: { accountScope?: string }) => Promise<void>;
   upsertMemory: (input: MemoryUpsertPayload) => Promise<ButlerMemoryEntry>;
   correctMemory: (id: string, correction: Partial<Pick<MemoryUpsertPayload, 'title' | 'content' | 'category' | 'tags' | 'workspaceRoot' | 'pinned'>>) => Promise<ButlerMemoryEntry>;
@@ -246,6 +293,7 @@ export const useButlerMemory = create<ButlerMemoryState>((set, get) => ({
   accountScope: initialScope,
   memories: initialFallback.memories,
   digests: initialFallback.digests,
+  markdownVaultByScope: {},
   memoryPaused: loadPausedFlag(initialScope),
   hydrated: !isTauriRuntime(),
   loading: false,
@@ -275,6 +323,55 @@ export const useButlerMemory = create<ButlerMemoryState>((set, get) => ({
     set({ memoryPaused: paused });
   },
 
+  hydrateMarkdownVault: async (scope) => {
+    const activeScope = get().accountScope || resolveButlerAccountScope();
+    const targetScope = scope?.trim() || activeScope;
+    if (targetScope !== activeScope) {
+      return null;
+    }
+    if (!isTauriRuntime()) {
+      return get().markdownVaultByScope[targetScope] ?? null;
+    }
+    try {
+      const snap = await readButlerMemoryMarkdown(targetScope);
+      if (get().accountScope !== targetScope) return null;
+      const entry: ButlerMarkdownVaultEntry = {
+        soulContent: snap.soulContent ?? '',
+        memoryContent: snap.memoryContent ?? '',
+        loadedAt: snap.lastUpdatedAt || Date.now(),
+      };
+      set((state) => ({
+        markdownVaultByScope: {
+          ...state.markdownVaultByScope,
+          [targetScope]: entry,
+        },
+      }));
+      return entry;
+    } catch {
+      return get().markdownVaultByScope[targetScope] ?? null;
+    }
+  },
+
+  setMarkdownVaultSnapshot: (scope, soulContent, memoryContent) => {
+    const targetScope = scope.trim() || get().accountScope || resolveButlerAccountScope();
+    const entry: ButlerMarkdownVaultEntry = {
+      soulContent: soulContent ?? '',
+      memoryContent: memoryContent ?? '',
+      loadedAt: Date.now(),
+    };
+    set((state) => ({
+      markdownVaultByScope: {
+        ...state.markdownVaultByScope,
+        [targetScope]: entry,
+      },
+    }));
+  },
+
+  getMarkdownVault: (scope) => {
+    const targetScope = scope?.trim() || get().accountScope || resolveButlerAccountScope();
+    return get().markdownVaultByScope[targetScope] ?? null;
+  },
+
   hydrate: async (options) => {
     const scope = options?.accountScope?.trim() || get().accountScope || resolveButlerAccountScope();
     const paused = loadPausedFlag(scope);
@@ -293,19 +390,32 @@ export const useButlerMemory = create<ButlerMemoryState>((set, get) => ({
     }
     set({ accountScope: scope, memoryPaused: paused, loading: true, lastError: null });
     try {
-      const [memories, digests] = await Promise.all([
+      const [memories, digests, markdownSnap] = await Promise.all([
         butlerMemoryList({ accountScope: scope }),
         butlerAssistantDigestList({ accountScope: scope, limit: 100 }),
+        readButlerMemoryMarkdown(scope).catch(() => null),
       ]);
       if (get().accountScope !== scope) return;
-      set({
+      set((state) => ({
         accountScope: scope,
         memories,
         digests,
+        ...(markdownSnap
+          ? {
+              markdownVaultByScope: {
+                ...state.markdownVaultByScope,
+                [scope]: {
+                  soulContent: markdownSnap.soulContent ?? '',
+                  memoryContent: markdownSnap.memoryContent ?? '',
+                  loadedAt: markdownSnap.lastUpdatedAt || Date.now(),
+                },
+              },
+            }
+          : {}),
         hydrated: true,
         loading: false,
         lastError: null,
-      });
+      }));
     } catch (error) {
       if (get().accountScope !== scope) return;
       const message = error instanceof Error ? error.message : String(error);

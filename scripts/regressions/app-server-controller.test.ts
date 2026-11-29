@@ -252,6 +252,8 @@ test('新任务先启用原生 Memory，再更新设置和开始 Turn', async ()
       'watchpoint_manage',
       'surface_proactive_insight',
       'skill_evolve',
+      'dispatch_mailbox_list',
+      'dispatch_mailbox_send',
     ],
   );
 

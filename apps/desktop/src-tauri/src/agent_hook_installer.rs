@@ -366,74 +366,156 @@ fn rename_with_retry(from: &Path, to: &Path) -> Result<(), String> {
     ))
 }
 
+#[allow(dead_code)]
+fn build_windows_relay_script_contents() -> &'static str {
+    concat!(
+        "# rocketx-managed-hook:v1\r\n",
+        "param(\r\n",
+        "  [string]$Provider = \"claude\",\r\n",
+        "  [string]$EventName = \"StatusUpdate\"\r\n",
+        ")\r\n",
+        "if (-not $env:ROCKETX_HOOK_URL -or -not $env:ROCKETX_HOOK_TOKEN) {\r\n",
+        "  exit 0\r\n",
+        "}\r\n",
+        "$stdinText = \"\"\r\n",
+        "try {\r\n",
+        "  if ([Console]::IsInputRedirected) {\r\n",
+        "    $stdinText = [Console]::In.ReadToEnd()\r\n",
+        "  }\r\n",
+        "} catch {}\r\n",
+        "$parsed = $null\r\n",
+        "if ($stdinText -and $stdinText.Trim().StartsWith(\"{\")) {\r\n",
+        "  try { $parsed = $stdinText | ConvertFrom-Json } catch {}\r\n",
+        "}\r\n",
+        "$workspaceRoot = if ($parsed -and $parsed.cwd) { [string]$parsed.cwd } else { $env:ROCKETX_WORKSPACE_ROOT }\r\n",
+        "$body = @{\r\n",
+        "  provider = $Provider\r\n",
+        "  event = $EventName\r\n",
+        "  terminalId = $env:ROCKETX_TERMINAL_ID\r\n",
+        "  workspaceRoot = $workspaceRoot\r\n",
+        "}\r\n",
+        "if ($parsed -and $parsed.session_id) { $body.sessionId = [string]$parsed.session_id }\r\n",
+        "if ($parsed -and $parsed.tool_name) { $body.toolName = [string]$parsed.tool_name }\r\n",
+        "if ($parsed -and $parsed.message) { $body.message = [string]$parsed.message }\r\n",
+        "if ($parsed -and $null -ne $parsed.active_subagents) { $body.activeSubagents = [int]$parsed.active_subagents }\r\n",
+        "try {\r\n",
+        "  $json = $body | ConvertTo-Json -Compress\r\n",
+        "  Invoke-RestMethod -Method Post -Uri $env:ROCKETX_HOOK_URL -Headers @{ \"x-rocketx-hook-token\" = $env:ROCKETX_HOOK_TOKEN } -ContentType \"application/json\" -Body $json -TimeoutSec 3 | Out-Null\r\n",
+        "} catch {}\r\n",
+        "exit 0\r\n",
+    )
+}
+
+#[allow(dead_code)]
+fn build_posix_relay_script_contents() -> &'static str {
+    concat!(
+        "#!/bin/sh\n",
+        "# rocketx-managed-hook:v1\n",
+        "PROVIDER=\"${1:-claude}\"\n",
+        "EVENT_NAME=\"${2:-StatusUpdate}\"\n",
+        "if [ -z \"${ROCKETX_HOOK_URL:-}\" ] || [ -z \"${ROCKETX_HOOK_TOKEN:-}\" ]; then\n",
+        "  if [ ! -t 0 ]; then\n",
+        "    cat >/dev/null 2>&1 || true\n",
+        "  fi\n",
+        "  exit 0\n",
+        "fi\n",
+        "STDIN_DATA=\"\"\n",
+        "if [ ! -t 0 ]; then\n",
+        "  STDIN_DATA=$(cat 2>/dev/null || true)\n",
+        "fi\n",
+        "escape_json() {\n",
+        "  printf '%s' \"$1\" | tr '\\r\\n' '  ' | sed 's/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g'\n",
+        "}\n",
+        "if command -v curl >/dev/null 2>&1; then\n",
+        "  BODY=\"\"\n",
+        "  if command -v python3 >/dev/null 2>&1; then\n",
+        "    BODY=$(printf '%s' \"$STDIN_DATA\" | ROCKETX_RELAY_PROVIDER=\"$PROVIDER\" ROCKETX_RELAY_EVENT=\"$EVENT_NAME\" python3 -c 'import json, os, sys\n",
+        "raw = sys.stdin.read().strip()\n",
+        "d = {}\n",
+        "if raw.startswith(\"{\"):\n",
+        "    try:\n",
+        "        p = json.loads(raw)\n",
+        "        if isinstance(p, dict):\n",
+        "            d = p\n",
+        "    except Exception:\n",
+        "        pass\n",
+        "ws = d.get(\"cwd\")\n",
+        "if not isinstance(ws, str) or not ws:\n",
+        "    ws = os.environ.get(\"ROCKETX_WORKSPACE_ROOT\", \"\")\n",
+        "body = {\n",
+        "    \"provider\": os.environ.get(\"ROCKETX_RELAY_PROVIDER\", \"claude\"),\n",
+        "    \"event\": os.environ.get(\"ROCKETX_RELAY_EVENT\", \"StatusUpdate\"),\n",
+        "    \"terminalId\": os.environ.get(\"ROCKETX_TERMINAL_ID\", \"\"),\n",
+        "    \"workspaceRoot\": ws,\n",
+        "}\n",
+        "for src, dst in ((\"session_id\", \"sessionId\"), (\"tool_name\", \"toolName\"), (\"message\", \"message\"), (\"working_mode\", \"workingMode\")):\n",
+        "    v = d.get(src)\n",
+        "    if v is None:\n",
+        "        v = d.get(dst)\n",
+        "    if isinstance(v, str) and v:\n",
+        "        body[dst] = v\n",
+        "sub = d.get(\"active_subagents\")\n",
+        "if sub is None:\n",
+        "    sub = d.get(\"activeSubagents\")\n",
+        "if isinstance(sub, (int, float)) and not isinstance(sub, bool) and sub >= 0:\n",
+        "    body[\"activeSubagents\"] = int(sub)\n",
+        "elif isinstance(sub, str) and sub.isdigit():\n",
+        "    body[\"activeSubagents\"] = int(sub)\n",
+        "sys.stdout.write(json.dumps(body, separators=(\",\", \":\")))\n",
+        "' 2>/dev/null || true)\n",
+        "  fi\n",
+        "  if [ -z \"$BODY\" ] && command -v node >/dev/null 2>&1; then\n",
+        "    BODY=$(printf '%s' \"$STDIN_DATA\" | ROCKETX_RELAY_PROVIDER=\"$PROVIDER\" ROCKETX_RELAY_EVENT=\"$EVENT_NAME\" node -e 'const fs = require(\"fs\");\n",
+        "let d = {};\n",
+        "try {\n",
+        "  const raw = fs.readFileSync(0, \"utf8\").trim();\n",
+        "  if (raw.startsWith(\"{\")) {\n",
+        "    const p = JSON.parse(raw);\n",
+        "    if (p && typeof p === \"object\" && !Array.isArray(p)) d = p;\n",
+        "  }\n",
+        "} catch {}\n",
+        "const ws = typeof d.cwd === \"string\" && d.cwd ? d.cwd : (process.env.ROCKETX_WORKSPACE_ROOT || \"\");\n",
+        "const body = {\n",
+        "  provider: process.env.ROCKETX_RELAY_PROVIDER || \"claude\",\n",
+        "  event: process.env.ROCKETX_RELAY_EVENT || \"StatusUpdate\",\n",
+        "  terminalId: process.env.ROCKETX_TERMINAL_ID || \"\",\n",
+        "  workspaceRoot: ws,\n",
+        "};\n",
+        "for (const [src, dst] of [[\"session_id\", \"sessionId\"], [\"tool_name\", \"toolName\"], [\"message\", \"message\"], [\"working_mode\", \"workingMode\"]]) {\n",
+        "  const v = d[src] != null ? d[src] : d[dst];\n",
+        "  if (typeof v === \"string\" && v) body[dst] = v;\n",
+        "}\n",
+        "const sub = d.active_subagents !== undefined ? d.active_subagents : d.activeSubagents;\n",
+        "if (typeof sub === \"number\" && Number.isFinite(sub) && sub >= 0) {\n",
+        "  body.activeSubagents = Math.trunc(sub);\n",
+        "} else if (typeof sub === \"string\" && /^\\d+$/.test(sub)) {\n",
+        "  body.activeSubagents = Number.parseInt(sub, 10);\n",
+        "}\n",
+        "process.stdout.write(JSON.stringify(body));\n",
+        "' 2>/dev/null || true)\n",
+        "  fi\n",
+        "  if [ -z \"$BODY\" ]; then\n",
+        "    PROV_ESC=$(escape_json \"$PROVIDER\")\n",
+        "    EVT_ESC=$(escape_json \"$EVENT_NAME\")\n",
+        "    TERM_ID=$(escape_json \"${ROCKETX_TERMINAL_ID:-}\")\n",
+        "    WS_ROOT=$(escape_json \"${ROCKETX_WORKSPACE_ROOT:-}\")\n",
+        "    BODY=$(printf '{\"provider\":\"%s\",\"event\":\"%s\",\"terminalId\":\"%s\",\"workspaceRoot\":\"%s\"}' \"$PROV_ESC\" \"$EVT_ESC\" \"$TERM_ID\" \"$WS_ROOT\")\n",
+        "  fi\n",
+        "  printf '%s' \"$BODY\" | curl -sS --noproxy 127.0.0.1 --connect-timeout 1 --max-time 3 \\\n",
+        "    -X POST \"$ROCKETX_HOOK_URL\" \\\n",
+        "    -H \"Content-Type: application/json\" \\\n",
+        "    -H \"x-rocketx-hook-token: $ROCKETX_HOOK_TOKEN\" \\\n",
+        "    --data-binary @- >/dev/null 2>&1 || true\n",
+        "fi\n",
+        "exit 0\n",
+    )
+}
+
 fn build_relay_script_contents() -> &'static str {
-    #[cfg(windows)]
-    {
-        concat!(
-            "# rocketx-managed-hook:v1\r\n",
-            "param(\r\n",
-            "  [string]$Provider = \"claude\",\r\n",
-            "  [string]$EventName = \"StatusUpdate\"\r\n",
-            ")\r\n",
-            "if (-not $env:ROCKETX_HOOK_URL -or -not $env:ROCKETX_HOOK_TOKEN) {\r\n",
-            "  exit 0\r\n",
-            "}\r\n",
-            "$stdinText = \"\"\r\n",
-            "try {\r\n",
-            "  if ([Console]::IsInputRedirected) {\r\n",
-            "    $stdinText = [Console]::In.ReadToEnd()\r\n",
-            "  }\r\n",
-            "} catch {}\r\n",
-            "$parsed = $null\r\n",
-            "if ($stdinText -and $stdinText.Trim().StartsWith(\"{\")) {\r\n",
-            "  try { $parsed = $stdinText | ConvertFrom-Json } catch {}\r\n",
-            "}\r\n",
-            "$workspaceRoot = if ($parsed -and $parsed.cwd) { [string]$parsed.cwd } else { $env:ROCKETX_WORKSPACE_ROOT }\r\n",
-            "$body = @{\r\n",
-            "  provider = $Provider\r\n",
-            "  event = $EventName\r\n",
-            "  terminalId = $env:ROCKETX_TERMINAL_ID\r\n",
-            "  workspaceRoot = $workspaceRoot\r\n",
-            "}\r\n",
-            "if ($parsed -and $parsed.session_id) { $body.sessionId = [string]$parsed.session_id }\r\n",
-            "if ($parsed -and $parsed.tool_name) { $body.toolName = [string]$parsed.tool_name }\r\n",
-            "if ($parsed -and $parsed.message) { $body.message = [string]$parsed.message }\r\n",
-            "if ($parsed -and $null -ne $parsed.active_subagents) { $body.activeSubagents = [int]$parsed.active_subagents }\r\n",
-            "try {\r\n",
-            "  $json = $body | ConvertTo-Json -Compress\r\n",
-            "  Invoke-RestMethod -Method Post -Uri $env:ROCKETX_HOOK_URL -Headers @{ \"x-rocketx-hook-token\" = $env:ROCKETX_HOOK_TOKEN } -ContentType \"application/json\" -Body $json -TimeoutSec 3 | Out-Null\r\n",
-            "} catch {}\r\n",
-            "exit 0\r\n",
-        )
-    }
-    #[cfg(not(windows))]
-    {
-        concat!(
-            "#!/bin/sh\n",
-            "# rocketx-managed-hook:v1\n",
-            "PROVIDER=\"${1:-claude}\"\n",
-            "EVENT_NAME=\"${2:-StatusUpdate}\"\n",
-            "if [ ! -t 0 ]; then\n",
-            "  cat >/dev/null 2>&1 || true\n",
-            "fi\n",
-            "if [ -z \"${ROCKETX_HOOK_URL:-}\" ] || [ -z \"${ROCKETX_HOOK_TOKEN:-}\" ]; then\n",
-            "  exit 0\n",
-            "fi\n",
-            "escape_json() {\n",
-            "  printf '%s' \"$1\" | sed 's/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g'\n",
-            "}\n",
-            "if command -v curl >/dev/null 2>&1; then\n",
-            "  TERM_ID=$(escape_json \"${ROCKETX_TERMINAL_ID:-}\")\n",
-            "  WS_ROOT=$(escape_json \"${ROCKETX_WORKSPACE_ROOT:-}\")\n",
-            "  BODY=$(printf '{\"provider\":\"%s\",\"event\":\"%s\",\"terminalId\":\"%s\",\"workspaceRoot\":\"%s\"}' \"$PROVIDER\" \"$EVENT_NAME\" \"$TERM_ID\" \"$WS_ROOT\")\n",
-            "  curl -sS --noproxy 127.0.0.1 --connect-timeout 1 --max-time 3 \\\n",
-            "    -X POST \"$ROCKETX_HOOK_URL\" \\\n",
-            "    -H \"Content-Type: application/json\" \\\n",
-            "    -H \"x-rocketx-hook-token: $ROCKETX_HOOK_TOKEN\" \\\n",
-            "    -d \"$BODY\" >/dev/null 2>&1 || true\n",
-            "fi\n",
-            "exit 0\n",
-        )
+    if cfg!(windows) {
+        build_windows_relay_script_contents()
+    } else {
+        build_posix_relay_script_contents()
     }
 }
 
@@ -1779,5 +1861,54 @@ mod tests {
         let remaining = after["hooks"]["PreToolUse"][0]["hooks"].as_array().unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0]["command"], "echo keep-user-hook");
+    }
+
+    #[test]
+    fn posix_relay_script_reads_stdin_and_extracts_hook_fields() {
+        let script = build_posix_relay_script_contents();
+        assert!(script.starts_with("#!/bin/sh\n"));
+        assert!(script.contains(ROCKETX_MANAGED_HOOK_TAG));
+        // Reads stdin when piped instead of discarding it unconditionally.
+        assert!(script.contains("STDIN_DATA=$(cat 2>/dev/null || true)"));
+        // Uses lightweight python3 or node parsers with safe basic JSON fallback.
+        assert!(script.contains("command -v python3"));
+        assert!(script.contains("command -v node"));
+        assert!(script.contains("escape_json"));
+        // Extracts all parity fields matching the Windows .ps1 relay script.
+        for field in [
+            "cwd",
+            "session_id",
+            "tool_name",
+            "message",
+            "active_subagents",
+            "workspaceRoot",
+            "sessionId",
+            "toolName",
+            "activeSubagents",
+        ] {
+            assert!(
+                script.contains(field),
+                "POSIX relay script missing expected field {field:?}"
+            );
+        }
+        // Fails open and uses local no-proxy curl POST with hook token header.
+        assert!(script.contains("x-rocketx-hook-token: $ROCKETX_HOOK_TOKEN"));
+        assert!(script.contains("--noproxy 127.0.0.1"));
+        assert!(script.ends_with("exit 0\n"));
+
+        // Verify Windows script remains in parity for the same core fields.
+        let win_script = build_windows_relay_script_contents();
+        for field in [
+            "cwd",
+            "session_id",
+            "tool_name",
+            "active_subagents",
+            "activeSubagents",
+        ] {
+            assert!(
+                win_script.contains(field),
+                "Windows relay script missing expected field {field:?}"
+            );
+        }
     }
 }

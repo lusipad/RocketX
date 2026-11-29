@@ -4,6 +4,7 @@ import '../agent/acpButlerWiring';
 import '../agent/codexHostTools';
 import { agentBackend } from '../agent/session';
 import AcpWorkspaceSurface from '../components/AcpWorkspaceSurface';
+import AppCloseSurvivalBridge from '../components/AppCloseSurvivalBridge';
 import ButlerAssistantCenter from '../components/ButlerAssistantCenter';
 import ButlerConversation from '../components/ButlerConversation';
 import ButlerConversationBrief, { type ConversationWorkTarget } from '../components/ButlerConversationBrief';
@@ -237,6 +238,7 @@ export default function ButlerPage() {
         )}
       </main>
       <NeedsYouDrawer />
+      <AppCloseSurvivalBridge />
     </div>
   );
 }

@@ -163,6 +163,7 @@ fn detect_execution_host_from_path(raw_path: &str) -> String {
             {
                 return format!("wsl:{distro}");
             }
+            return "wsl:invalid".to_string();
         }
     }
     "local".to_string()
@@ -1151,6 +1152,250 @@ fn append_bounded_output(target: &mut String, chunk: &str, max_bytes: usize, tru
     }
 }
 
+fn append_step_to_combined_output(
+    step: &WorkspaceSetupStepResult,
+    combined_output: &mut String,
+    output_truncated: &mut bool,
+) {
+    if step.truncated {
+        *output_truncated = true;
+    }
+
+    let header = format!("$ {}\n", step.command);
+    append_bounded_output(combined_output, &header, MAX_OUTPUT_BYTES, output_truncated);
+    if !step.stdout.is_empty() {
+        append_bounded_output(
+            combined_output,
+            &step.stdout,
+            MAX_OUTPUT_BYTES,
+            output_truncated,
+        );
+        if !step.stdout.ends_with('\n') {
+            append_bounded_output(combined_output, "\n", MAX_OUTPUT_BYTES, output_truncated);
+        }
+    }
+    if !step.stderr.is_empty() {
+        append_bounded_output(
+            combined_output,
+            &step.stderr,
+            MAX_OUTPUT_BYTES,
+            output_truncated,
+        );
+        if !step.stderr.ends_with('\n') {
+            append_bounded_output(combined_output, "\n", MAX_OUTPUT_BYTES, output_truncated);
+        }
+    }
+}
+
+fn execute_verified_workspace_setup(
+    inspection: &WorkspaceSetupInspection,
+    raw_workspace_root: &str,
+    normalized_phase: &str,
+    timeout: Duration,
+) -> Result<WorkspaceSetupRunResult, String> {
+    let Some(script_sha256) = inspection.script_sha256.clone() else {
+        return Err("当前工作区未检测到可执行的初始化或归档脚本".to_string());
+    };
+
+    // Strict SHA-256 trust gate MUST succeed before dispatching to local or WSL hosts.
+    if !inspection.trusted {
+        if inspection.trust_stale {
+            return Err(
+                "安全拦截：工作区脚本 SHA-256 指纹已变更，原有信任已自动失效，请重新核对并确认信任后再执行"
+                    .to_string(),
+            );
+        }
+        return Err("安全拦截：该工作区脚本尚未通过 SHA-256 信任确认，已拒绝执行".to_string());
+    }
+
+    let commands = if normalized_phase == "setup" {
+        &inspection.setup_commands
+    } else {
+        &inspection.archive_commands
+    };
+
+    if commands.is_empty() {
+        return Err(if normalized_phase == "setup" {
+            "当前工作区未配置初始化阶段（setup）命令".to_string()
+        } else {
+            "当前工作区未配置归档阶段（archive）命令".to_string()
+        });
+    }
+
+    let started = Instant::now();
+
+    if inspection.execution_host == "local" {
+        let canonical_ws = PathBuf::from(&inspection.workspace_root);
+        let deadline = started + timeout;
+        let mut steps = Vec::with_capacity(commands.len());
+        let mut combined_output = String::new();
+        let mut output_truncated = false;
+        let mut overall_success = true;
+        let mut overall_timed_out = false;
+        let mut last_exit_code: Option<i32> = Some(0);
+
+        for entry in commands {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                overall_success = false;
+                overall_timed_out = true;
+                last_exit_code = None;
+                append_bounded_output(
+                    &mut combined_output,
+                    "\n[超时] 阶段总执行时长已达到上限，后续命令已中止。\n",
+                    MAX_OUTPUT_BYTES,
+                    &mut output_truncated,
+                );
+                break;
+            }
+
+            let step = execute_single_setup_command(
+                &canonical_ws,
+                &inspection.workspace_root,
+                normalized_phase,
+                entry,
+                remaining,
+                MAX_OUTPUT_BYTES,
+            )?;
+
+            append_step_to_combined_output(&step, &mut combined_output, &mut output_truncated);
+
+            last_exit_code = step.exit_code;
+            let step_failed = !step.success;
+            let step_timed_out = step.timed_out;
+            steps.push(step);
+
+            if step_timed_out {
+                overall_success = false;
+                overall_timed_out = true;
+                append_bounded_output(
+                    &mut combined_output,
+                    "[超时] 命令执行超过时限，已终止子进程树。\n",
+                    MAX_OUTPUT_BYTES,
+                    &mut output_truncated,
+                );
+                break;
+            }
+            if step_failed {
+                overall_success = false;
+                break;
+            }
+        }
+
+        return Ok(WorkspaceSetupRunResult {
+            workspace_root: inspection.workspace_root.clone(),
+            phase: normalized_phase.to_string(),
+            script_sha256,
+            success: overall_success,
+            timed_out: overall_timed_out,
+            exit_code: last_exit_code,
+            duration_ms: started.elapsed().as_millis() as u64,
+            output: combined_output,
+            output_truncated,
+            steps,
+        });
+    }
+
+    if let Some(expected_distro) = inspection.execution_host.strip_prefix("wsl:") {
+        let translated = crate::execution_host::wsl_unc_to_posix_path(&inspection.workspace_root)
+            .or_else(|| {
+                if detect_execution_host_from_path(&inspection.workspace_root) == "local" {
+                    crate::execution_host::wsl_unc_to_posix_path(raw_workspace_root)
+                } else {
+                    None
+                }
+            });
+
+        let Some((translated_distro, posix_cwd)) = translated else {
+            return Err(format!(
+                "安全拦截：无法将 WSL 工作区路径安全转换为 POSIX 路径（{}），已拒绝回退到本机 Shell 执行",
+                inspection.workspace_root
+            ));
+        };
+
+        if !translated_distro.eq_ignore_ascii_case(expected_distro) {
+            return Err(format!(
+                "安全拦截：WSL 发行版归属不一致（预期 {expected_distro}，实际解析为 {translated_distro}），已拒绝执行"
+            ));
+        }
+
+        let command_strings: Vec<String> =
+            commands.iter().map(|entry| entry.command.clone()).collect();
+        let timeout_secs = timeout.as_secs().max(1);
+        let wsl_steps = crate::execution_host::run_wsl_setup_commands_sync(
+            &translated_distro,
+            &posix_cwd,
+            &command_strings,
+            timeout_secs,
+            MAX_OUTPUT_BYTES,
+        )?;
+
+        let mut steps = Vec::with_capacity(wsl_steps.len());
+        let mut combined_output = String::new();
+        let mut output_truncated = false;
+        let mut overall_success = true;
+        let mut overall_timed_out = false;
+        let mut last_exit_code: Option<i32> = Some(0);
+
+        for (entry, raw_step) in commands.iter().zip(wsl_steps.into_iter()) {
+            let step = WorkspaceSetupStepResult {
+                command: raw_step.command,
+                source_path: entry.source_path.clone(),
+                field: entry.field.clone(),
+                exit_code: raw_step.exit_code,
+                success: raw_step.success,
+                timed_out: raw_step.timed_out,
+                duration_ms: raw_step.duration_ms,
+                stdout: raw_step.stdout,
+                stderr: raw_step.stderr,
+                truncated: raw_step.truncated,
+            };
+
+            append_step_to_combined_output(&step, &mut combined_output, &mut output_truncated);
+
+            last_exit_code = step.exit_code;
+            let step_failed = !step.success;
+            let step_timed_out = step.timed_out;
+            steps.push(step);
+
+            if step_timed_out {
+                overall_success = false;
+                overall_timed_out = true;
+                append_bounded_output(
+                    &mut combined_output,
+                    "[超时] WSL 命令执行超过时限，已终止子进程树。\n",
+                    MAX_OUTPUT_BYTES,
+                    &mut output_truncated,
+                );
+                break;
+            }
+            if step_failed {
+                overall_success = false;
+                break;
+            }
+        }
+
+        return Ok(WorkspaceSetupRunResult {
+            workspace_root: inspection.workspace_root.clone(),
+            phase: normalized_phase.to_string(),
+            script_sha256,
+            success: overall_success,
+            timed_out: overall_timed_out,
+            exit_code: last_exit_code,
+            duration_ms: started.elapsed().as_millis() as u64,
+            output: combined_output,
+            output_truncated,
+            steps,
+        });
+    }
+
+    // Any other remote host (`ssh:*`, unknown) remains strictly fail-closed!
+    Err(format!(
+        "安全拦截：当前工作区归属非本机执行主机（{}），已拒绝回退到本机 Shell 执行",
+        inspection.execution_host
+    ))
+}
+
 pub(crate) fn run_workspace_setup_in_root(
     app_data_dir: &Path,
     workspace_root: &str,
@@ -1163,155 +1408,7 @@ pub(crate) fn run_workspace_setup_in_root(
     }
 
     let inspection = inspect_workspace_setup_in_root(app_data_dir, workspace_root)?;
-
-    // Fail-closed ExecutionHost check: never run local host shell for a WSL/remote workspace path.
-    if inspection.execution_host != "local" {
-        return Err(format!(
-            "安全拦截：当前工作区归属非本机执行主机（{}），已拒绝回退到本机 Shell 执行",
-            inspection.execution_host
-        ));
-    }
-
-    let Some(script_sha256) = inspection.script_sha256.clone() else {
-        return Err("当前工作区未检测到可执行的初始化或归档脚本".to_string());
-    };
-
-    if !inspection.trusted {
-        if inspection.trust_stale {
-            return Err(
-                "安全拦截：工作区脚本 SHA-256 指纹已变更，原有信任已自动失效，请重新核对并确认信任后再执行"
-                    .to_string(),
-            );
-        }
-        return Err("安全拦截：该工作区脚本尚未通过 SHA-256 信任确认，已拒绝执行".to_string());
-    }
-
-    let commands = if normalized_phase == "setup" {
-        inspection.setup_commands
-    } else {
-        inspection.archive_commands
-    };
-
-    if commands.is_empty() {
-        return Err(if normalized_phase == "setup" {
-            "当前工作区未配置初始化阶段（setup）命令".to_string()
-        } else {
-            "当前工作区未配置归档阶段（archive）命令".to_string()
-        });
-    }
-
-    let canonical_ws = PathBuf::from(&inspection.workspace_root);
-    let started = Instant::now();
-    let deadline = started + timeout;
-    let mut steps = Vec::with_capacity(commands.len());
-    let mut combined_output = String::new();
-    let mut output_truncated = false;
-    let mut overall_success = true;
-    let mut overall_timed_out = false;
-    let mut last_exit_code: Option<i32> = Some(0);
-
-    for entry in &commands {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            overall_success = false;
-            overall_timed_out = true;
-            last_exit_code = None;
-            append_bounded_output(
-                &mut combined_output,
-                "\n[超时] 阶段总执行时长已达到上限，后续命令已中止。\n",
-                MAX_OUTPUT_BYTES,
-                &mut output_truncated,
-            );
-            break;
-        }
-
-        let step = execute_single_setup_command(
-            &canonical_ws,
-            &inspection.workspace_root,
-            &normalized_phase,
-            entry,
-            remaining,
-            MAX_OUTPUT_BYTES,
-        )?;
-
-        if step.truncated {
-            output_truncated = true;
-        }
-
-        let header = format!("$ {}\n", step.command);
-        append_bounded_output(
-            &mut combined_output,
-            &header,
-            MAX_OUTPUT_BYTES,
-            &mut output_truncated,
-        );
-        if !step.stdout.is_empty() {
-            append_bounded_output(
-                &mut combined_output,
-                &step.stdout,
-                MAX_OUTPUT_BYTES,
-                &mut output_truncated,
-            );
-            if !step.stdout.ends_with('\n') {
-                append_bounded_output(
-                    &mut combined_output,
-                    "\n",
-                    MAX_OUTPUT_BYTES,
-                    &mut output_truncated,
-                );
-            }
-        }
-        if !step.stderr.is_empty() {
-            append_bounded_output(
-                &mut combined_output,
-                &step.stderr,
-                MAX_OUTPUT_BYTES,
-                &mut output_truncated,
-            );
-            if !step.stderr.ends_with('\n') {
-                append_bounded_output(
-                    &mut combined_output,
-                    "\n",
-                    MAX_OUTPUT_BYTES,
-                    &mut output_truncated,
-                );
-            }
-        }
-
-        last_exit_code = step.exit_code;
-        let step_failed = !step.success;
-        let step_timed_out = step.timed_out;
-        steps.push(step);
-
-        if step_timed_out {
-            overall_success = false;
-            overall_timed_out = true;
-            append_bounded_output(
-                &mut combined_output,
-                "[超时] 命令执行超过时限，已终止子进程树。\n",
-                MAX_OUTPUT_BYTES,
-                &mut output_truncated,
-            );
-            break;
-        }
-        if step_failed {
-            overall_success = false;
-            break;
-        }
-    }
-
-    Ok(WorkspaceSetupRunResult {
-        workspace_root: inspection.workspace_root,
-        phase: normalized_phase,
-        script_sha256,
-        success: overall_success,
-        timed_out: overall_timed_out,
-        exit_code: last_exit_code,
-        duration_ms: started.elapsed().as_millis() as u64,
-        output: combined_output,
-        output_truncated,
-        steps,
-    })
+    execute_verified_workspace_setup(&inspection, workspace_root, &normalized_phase, timeout)
 }
 
 fn app_base_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -1755,5 +1852,126 @@ mod tests {
             detect_execution_host_from_path(r"\\?\UNC\fileserver\share\repo"),
             "local"
         );
+    }
+
+    #[test]
+    fn enforces_sha256_trust_gate_and_fail_closed_host_routing_for_wsl_and_ssh() {
+        let dummy_entry = SetupScriptEntry {
+            phase: "setup".to_string(),
+            source_kind: "rocketx".to_string(),
+            source_path: ROCKETX_CONFIG_REL.to_string(),
+            field: "setupCommands".to_string(),
+            label: None,
+            command: "echo should-not-run".to_string(),
+        };
+        let make_inspection =
+            |root: &str, host: &str, trusted: bool, trust_stale: bool| WorkspaceSetupInspection {
+                workspace_root: root.to_string(),
+                workspace_kind: "git_repo".to_string(),
+                repo_top_level: Some(root.to_string()),
+                branch: Some("main".to_string()),
+                head_sha: None,
+                execution_host: host.to_string(),
+                source_paths: vec![ROCKETX_CONFIG_REL.to_string()],
+                primary_source_path: Some(ROCKETX_CONFIG_REL.to_string()),
+                setup_commands: vec![dummy_entry.clone()],
+                archive_commands: Vec::new(),
+                shared_directories: Vec::new(),
+                script_sha256: Some("a".repeat(64)),
+                approved_sha256: if trusted || trust_stale {
+                    Some("a".repeat(64))
+                } else {
+                    None
+                },
+                trusted,
+                trust_stale,
+                trusted_at: None,
+                warnings: Vec::new(),
+            };
+
+        // Untrusted WSL workspace MUST be rejected by SHA-256 trust gate first.
+        let untrusted_wsl = make_inspection(
+            r"\\wsl.localhost\Ubuntu-24.04\home\dev\app",
+            "wsl:Ubuntu-24.04",
+            false,
+            false,
+        );
+        let untrusted_err = execute_verified_workspace_setup(
+            &untrusted_wsl,
+            &untrusted_wsl.workspace_root,
+            "setup",
+            Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert!(untrusted_err.contains("SHA-256"));
+
+        // Stale-trust WSL workspace MUST also fail-closed before invoking WSL.
+        let stale_wsl = make_inspection(
+            r"\\wsl.localhost\Ubuntu-24.04\home\dev\app",
+            "wsl:Ubuntu-24.04",
+            false,
+            true,
+        );
+        let stale_err = execute_verified_workspace_setup(
+            &stale_wsl,
+            &stale_wsl.workspace_root,
+            "setup",
+            Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert!(stale_err.contains("指纹已变更"));
+
+        // Trusted SSH & unknown remote hosts MUST remain strictly fail-closed.
+        let ssh_ws = make_inspection("/srv/app", "ssh:prod-box", true, false);
+        let ssh_err = execute_verified_workspace_setup(
+            &ssh_ws,
+            &ssh_ws.workspace_root,
+            "setup",
+            Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert!(ssh_err.contains("安全拦截"));
+        assert!(ssh_err.contains("ssh:prod-box"));
+
+        let unknown_ws = make_inspection("/srv/app", "docker:dev", true, false);
+        let unknown_err = execute_verified_workspace_setup(
+            &unknown_ws,
+            &unknown_ws.workspace_root,
+            "setup",
+            Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert!(unknown_err.contains("安全拦截"));
+
+        // Trusted WSL with traversal path or distro mismatch MUST fail-closed (never local shell!).
+        let traversal_wsl = make_inspection(
+            r"\\wsl$\Ubuntu-24.04\home\dev\..\etc",
+            "wsl:Ubuntu-24.04",
+            true,
+            false,
+        );
+        let traversal_err = execute_verified_workspace_setup(
+            &traversal_wsl,
+            &traversal_wsl.workspace_root,
+            "setup",
+            Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert!(traversal_err.contains("安全拦截"));
+
+        let mismatch_wsl = make_inspection(
+            r"\\wsl$\Ubuntu-24.04\home\dev\app",
+            "wsl:Debian",
+            true,
+            false,
+        );
+        let mismatch_err = execute_verified_workspace_setup(
+            &mismatch_wsl,
+            &mismatch_wsl.workspace_root,
+            "setup",
+            Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert!(mismatch_err.contains("归属不一致"));
     }
 }

@@ -77,3 +77,11 @@ export function listenAgentHookEvent(
 ): Promise<UnlistenFn> {
   return safeListen<AgentHookEventPayload>('butler-agent-hook-event', (event) => handler(event.payload));
 }
+
+export function listenDesktopAppExitRequested(
+  handler: () => void | Promise<void>,
+): Promise<UnlistenFn> {
+  return safeListen<unknown>('butler-app-exit-requested', () => {
+    void Promise.resolve(handler()).catch(() => undefined);
+  });
+}

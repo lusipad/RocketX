@@ -1,10 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity,
   ArrowLeft,
   ArrowUpRight,
   Bot,
-  CheckCircle2,
   CopyPlus,
   Cpu,
   FileCode2,
@@ -14,13 +12,8 @@ import {
   History,
   Lock,
   MoreHorizontal,
-  PauseCircle,
   PlayCircle,
-  Plus,
   RefreshCw,
-  Rocket,
-  ShieldAlert,
-  ShieldCheck,
   Terminal,
   Users,
   X,
@@ -29,16 +22,13 @@ import {
   bindWorkSessionToCard,
   getSuperAgentRuntimeDrivers,
   openOrResumeWorkSession,
-  pauseCardAcpWorkflow,
   parseWorkSessionProviderMeta,
   spawnCardWorkerInWorktree,
   syncLiveSessionsIntoLedger,
 } from '../agent/superAgentBridge';
-import { evaluateCardCompletionGate } from '../agent/workCoordinator';
 import { codexHandoffProfileId, matchesAcpWorkSession } from '../agent/sessionAdapter';
 import { buildWorkflowExecutionReport } from '../agent/workflowReport';
-import { observeWorkArtifacts } from '../agent/workArtifacts';
-import { executePreparedExternalAction, readExternalActionSpec } from '../agent/externalWorkActions';
+import { readExternalActionSpec } from '../agent/externalWorkActions';
 import { agentDeviceId } from '../agent/device';
 import { useAuth } from '../stores/auth';
 import { resolveButlerAccountScope } from '../stores/butlerMemory';
@@ -48,9 +38,6 @@ import type {
   NativeWorkCard,
   NativeWorkSessionRecord,
   NativeWorkspaceGitSnapshot,
-  WorkCardAutonomyMode,
-  WorkCardStage,
-  WorkEvidenceKind,
   WorkSessionControlMode,
 } from '../platform/desktopCommands';
 import { useAcpAgents } from '../stores/acpAgents';
@@ -61,23 +48,21 @@ import { absoluteWorkspace, beginWorkInvestigation, chooseStartProfile, eligible
 import { isTauriRuntime } from '../lib/http';
 import WorkStartProfile from './WorkStartProfile';
 import WorkflowReportCard from './WorkflowReportCard';
-import WorkMethodReuse from './WorkMethodReuse';
 import WorkSessionHistoryPreview from './WorkSessionHistoryPreview';
 import NativeCodexWorkScene from './NativeCodexWorkScene';
 import WorkDiffDrawer from './WorkDiffDrawer';
 import ButlerTerminalDrawer from './ButlerTerminalDrawer';
+import WorkCardPortalExecutionSettings, {
+  STAGE_ITEMS,
+  WAIT_STATE_LABELS,
+} from './WorkCardPortalExecutionSettings';
+import WorkCardPortalEvidenceTab from './WorkCardPortalEvidenceTab';
+import WorkCardPortalTimelineTab from './WorkCardPortalTimelineTab';
+import { encodeCompositeKey } from './workSnapshotEquality';
 import { useI18n, type MessageKey } from '../i18n';
 import { formatDateTime } from '../i18n/format';
 
 type PortalTab = 'briefing' | 'sessions' | 'evidence' | 'timeline' | 'report' | 'settings';
-
-const STAGE_ITEMS: { key: WorkCardStage; labelKey: MessageKey }[] = [
-  { key: 'triage', labelKey: 'agent.kanban.stage.triage' },
-  { key: 'ready', labelKey: 'agent.kanban.stage.ready' },
-  { key: 'in_progress', labelKey: 'agent.kanban.stage.in_progress' },
-  { key: 'verifying', labelKey: 'agent.kanban.stage.verifying' },
-  { key: 'done', labelKey: 'agent.kanban.stage.done' },
-];
 
 const SESSION_STATUS_LABELS: Record<NativeWorkSessionRecord['runtimeStatus'], MessageKey> = {
   idle: 'agent.portal.sessionStatus.idle',
@@ -89,16 +74,6 @@ const SESSION_STATUS_LABELS: Record<NativeWorkSessionRecord['runtimeStatus'], Me
   ended: 'agent.portal.sessionStatus.ended',
   interrupted: 'agent.portal.sessionStatus.interrupted',
   unknown: 'agent.portal.sessionStatus.unknown',
-};
-
-const WAIT_STATE_LABELS: Record<string, MessageKey> = {
-  none: 'agent.portal.waitState.none',
-  waiting_input: 'agent.portal.waitState.waiting_input',
-  waiting_approval: 'agent.portal.waitState.waiting_approval',
-  waiting_external: 'agent.portal.waitState.waiting_external',
-  blocked: 'agent.portal.waitState.blocked',
-  paused: 'agent.portal.waitState.paused',
-  canceled: 'agent.portal.waitState.canceled',
 };
 
 const SESSION_BADGE_MAP: Record<
@@ -132,20 +107,12 @@ export interface WorkCardPortalProps {
 
 export default function WorkCardPortal({ card, onClose, onSelectWork, layout = 'panel', resultTarget, resultTurnId, resultSessionId, resultRequest }: WorkCardPortalProps) {
   const { t, locale } = useI18n();
-  const {
-    links,
-    sessions,
-    evidences,
-    events,
-    actions,
-    updateCard,
-    moveCardStage,
-    pauseCardAutomation,
-    resumeCardAutomation,
-    addEvidence,
-    acceptWork,
-    transitionDispatchAction,
-  } = useWorkLedger();
+  const links = useWorkLedger((state) => state.links);
+  const sessions = useWorkLedger((state) => state.sessions);
+  const evidences = useWorkLedger((state) => state.evidences);
+  const events = useWorkLedger((state) => state.events);
+  const actions = useWorkLedger((state) => state.actions);
+  const updateCard = useWorkLedger((state) => state.updateCard);
 
   const acpAgents = useAcpAgents((state) => state.agents);
   const loadingAgents = useAcpAgents((state) => state.loading);
@@ -153,7 +120,7 @@ export default function WorkCardPortal({ card, onClose, onSelectWork, layout = '
   const hydrateAcpAgents = useAcpAgents((state) => state.hydrate);
   const openAcpHub = useUI((state) => state.openAcpHub);
 
-  const entryKey = JSON.stringify([card.id, resultTarget, resultSessionId, resultTurnId]);
+  const entryKey = encodeCompositeKey([card.id, resultTarget, resultSessionId, resultTurnId]);
   const [navigation, setNavigation] = useState<{ entry: string; request?: object; tab: PortalTab | null }>({ entry: entryKey, request: resultRequest, tab: null });
   const sameEntry = navigation.entry === entryKey && navigation.request === resultRequest;
   if (!sameEntry) setNavigation({ entry: entryKey, request: resultRequest, tab: null });
@@ -177,7 +144,6 @@ export default function WorkCardPortal({ card, onClose, onSelectWork, layout = '
   const workIdentity = useRef<{ workId: string } | null>({ workId: card.id });
   if (workIdentity.current?.workId !== card.id) workIdentity.current = { workId: card.id };
   const actionSequence = useRef(0);
-  const [newAcceptance, setNewAcceptance] = useState('');
   const [workerInstruction, setWorkerInstruction] = useState('');
   const [selectedAcpId, setSelectedAcpId] = useState('');
   const [spawning, setSpawning] = useState(false);
@@ -196,15 +162,8 @@ export default function WorkCardPortal({ card, onClose, onSelectWork, layout = '
     }
   }, [acpAgents, selectedAcpId]);
 
-  const [evidenceKind, setEvidenceKind] = useState<WorkEvidenceKind>('test_run');
-  const [evidenceTitle, setEvidenceTitle] = useState('');
-  const [evidenceSource, setEvidenceSource] = useState('');
-  const [evidencePassed, setEvidencePassed] = useState(false);
-  const [evidenceCriteria, setEvidenceCriteria] = useState<string[]>([]);
-  const [acceptedCriteria, setAcceptedCriteria] = useState<string[]>([]);
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [waitReasonDraft, setWaitReasonDraft] = useState(card.state.waitReason ?? '');
 
   const [gitSnapshot, setGitSnapshot] = useState<NativeWorkspaceGitSnapshot | null>(null);
   const [gitLoading, setGitLoading] = useState(false);
@@ -230,15 +189,9 @@ export default function WorkCardPortal({ card, onClose, onSelectWork, layout = '
   }, [card.id, card.state.goal, card.state.nextStep, card.state.requirementsVersion]);
 
   useEffect(() => {
-    setEvidenceCriteria([]);
-    setAcceptedCriteria([]);
-    setEvidenceTitle('');
-    setEvidenceSource('');
-    setEvidencePassed(false);
     setActionError(null);
   }, [card.id, card.state.requirementsVersion, card.state.contentVersion]);
 
-  useEffect(() => setWaitReasonDraft(card.state.waitReason ?? ''), [card.id, card.state.waitReason]);
   useEffect(() => { setPreviewSession(null); setSessionSearch(''); setCandidateId(''); setSelectedNativeSessionId(null); }, [card.id, accountScope]);
   useEffect(() => {
     const ledger = useWorkLedger.getState();
@@ -299,10 +252,6 @@ export default function WorkCardPortal({ card, onClose, onSelectWork, layout = '
   const unconfirmedDecisions = cardActions.filter((action) => action.state === 'awaiting_approval'
     && !pendingDecisions.some((decision) => decision.action.id === action.id));
 
-  const completionGate = useMemo(
-    () => evaluateCardCompletionGate(card, cardEvidences),
-    [card, cardEvidences],
-  );
   const requestedSessionId = showRequestedReply ? resultSessionId : undefined;
   const primarySession = requestedSessionId
     ? cardSessions.find((s) => s.id === requestedSessionId && parseWorkSessionProviderMeta(s).provider === 'codex') ?? null
@@ -314,7 +263,7 @@ export default function WorkCardPortal({ card, onClose, onSelectWork, layout = '
     && !pendingDecisions.length && !unconfirmedDecisions.length;
   const codexProfiles = useMemo(() => eligibleCodexProfiles(acpAgents), [acpAgents]);
   const startWorkspace = trial?.notStarted ? workspaceDraft.trim() : boundWorkspace;
-  const profileChoiceKey = JSON.stringify([startKey, workContextPathKey(startWorkspace)]);
+  const profileChoiceKey = encodeCompositeKey([startKey, workContextPathKey(startWorkspace)]);
   const startProfile = chooseStartProfile(codexProfiles, startWorkspace, profileChoice?.key === profileChoiceKey ? profileChoice.id : '');
   const projectCandidates = useMemo(() => {
     if (!preparedWork) return [];
@@ -423,24 +372,6 @@ export default function WorkCardPortal({ card, onClose, onSelectWork, layout = '
     toast.success(enroll ? t('agent.portal.toast.enrolled') : t('agent.portal.toast.savedBriefing'));
   };
 
-  const handleAddAcceptance = async () => {
-    const trimmed = newAcceptance.trim();
-    if (!trimmed) return;
-    await updateCard(card.id, {
-      acceptance: [...card.state.acceptance, trimmed],
-      expectedRequirementsVersion: card.state.requirementsVersion ?? 0,
-    });
-    setNewAcceptance('');
-    toast.success(t('agent.portal.toast.addedAcceptance'));
-  };
-
-  const handleRemoveAcceptance = async (index: number) => {
-    await updateCard(card.id, {
-      acceptance: card.state.acceptance.filter((_, idx) => idx !== index),
-      expectedRequirementsVersion: card.state.requirementsVersion ?? 0,
-    });
-  };
-
   const handleSpawnWorker = async (
     isolateWorktree: boolean,
     importFromSessionId?: string | null,
@@ -475,59 +406,6 @@ export default function WorkCardPortal({ card, onClose, onSelectWork, layout = '
     } finally {
       setSpawning(false);
     }
-  };
-
-  const handleMoveStage = async (stage: WorkCardStage) => {
-    if (stage === 'done') {
-      await observeWorkArtifacts(card.id);
-      await updateCard(card.id, { stage, expectedRequirementsVersion: card.state.requirementsVersion ?? 0, expectedContentVersion: card.state.contentVersion ?? 0 });
-      toast.success(t('agent.portal.toast.acceptedVersionDone'));
-      return;
-    }
-    const res = await moveCardStage(card.id, stage);
-    if (!res.ok) {
-      toast.error(res.error || t('agent.portal.toast.cannotMoveStage'));
-      return;
-    }
-    const stageKey = STAGE_ITEMS.find((s) => s.key === stage)?.labelKey;
-    toast.success(
-      t('agent.portal.toast.movedStage', { stage: stageKey ? t(stageKey) : stage }),
-    );
-  };
-
-  const handleRecordEvidence = async () => {
-    if (!evidenceTitle.trim() || !evidenceSource.trim() || !evidenceCriteria.length) return;
-    const prLink = cardLinks.find((l) => l.kind === 'ado_pr');
-    await addEvidence({
-      todoId: card.id,
-      sessionId: cardSessions[0]?.id ?? null,
-      kind: evidenceKind,
-      title: evidenceTitle.trim(),
-      summary: evidenceSource.trim(),
-      headSha: gitSnapshot?.headSha ?? prLink?.headSha ?? null,
-      workspaceRoot: primaryWorkspaceRoot || null,
-      webUrl: prLink?.webUrl ?? null,
-      passed: evidencePassed,
-      criterionIds: evidenceCriteria,
-      requirementsVersion: card.state.requirementsVersion ?? 0,
-      contentVersion: card.state.contentVersion ?? 0,
-    });
-    setEvidenceTitle('');
-    setEvidenceSource('');
-    setEvidenceCriteria([]);
-    setEvidencePassed(false);
-    toast.success(t('agent.portal.toast.recordedEvidence'));
-  };
-
-  const handleAccept = async () => {
-    await observeWorkArtifacts(card.id);
-    await acceptWork(card.id, {
-      actorId: useAuth.getState().user?._id ?? `local:${agentDeviceId()}`,
-      criterionIds: acceptedCriteria,
-      requirementsVersion: card.state.requirementsVersion ?? 0,
-      contentVersion: card.state.contentVersion ?? 0,
-    });
-    toast.success(t('agent.portal.toast.acceptedAndDone'));
   };
 
   const handleOpenOrResumeSession = async (session: (typeof sessions)[number], handoffConfirmed = false) => {
@@ -588,13 +466,6 @@ export default function WorkCardPortal({ card, onClose, onSelectWork, layout = '
       setSessionBusyId(null);
     }
   };
-
-  const budgetRatio = Math.min(
-    100,
-    Math.round(
-      (card.state.autoTurnsUsed / Math.max(1, card.state.maxAutoTurns)) * 100,
-    ),
-  );
 
   const selectTab = (tab: PortalTab) => {
     setNavigation({ entry: entryKey, request: resultRequest, tab });
@@ -872,141 +743,17 @@ export default function WorkCardPortal({ card, onClose, onSelectWork, layout = '
               </div>
             </details>
 
-            <details className="rounded-md border border-line bg-surface-3 p-3">
-              <summary className="cursor-pointer font-medium text-ink-2">{t('agent.portal.manageFollowAndStageSummary')}</summary>
-              <div className="mt-3 space-y-3">
-                <div className="flex flex-wrap gap-1">{STAGE_ITEMS.map((stage) => <button key={stage.key} disabled={actionBusy || card.state.stage === stage.key} onClick={() => void runAction(() => handleMoveStage(stage.key))} className={`rounded px-2 py-1 ${card.state.stage === stage.key ? 'bg-primary text-white' : 'bg-fill-2 text-ink-2 hover:bg-fill-hover'}`}>{t(stage.labelKey)}</button>)}</div>
-                {isFollowed && <button type="button" disabled={actionBusy} onClick={() => void runAction(() => card.state.waitState === 'paused' ? resumeCardAutomation(card.id) : pauseCardAutomation(card.id))} className="inline-flex items-center gap-1 text-primary disabled:opacity-50">
-                  {card.state.waitState === 'paused' ? <><PlayCircle size={12} />{t('agent.portal.resumeAutoFollow')}</> : <><PauseCircle size={12} />{t('agent.portal.pauseAutoFollow')}</>}
-                </button>}
-                {canStopExecution && <div className="space-y-2 text-ink-3"><p>{t('agent.portal.activeTurnHint')}</p><button type="button" disabled={actionBusy} className="text-warning hover:underline disabled:opacity-50" onClick={() => void runAction(async () => { await pauseCardAcpWorkflow(card.id, t('agent.portal.userTookOverReason')); toast.success(t('agent.portal.handoffPausedToast')); })}>{t('agent.portal.takeOverAndStopBtn')}</button></div>}
-            <WorkMethodReuse workId={card.id} projectKey={card.state.projectKey} workspaceRoot={primaryWorkspaceRoot} onSelectWork={onSelectWork} />
-            {/* 分级自主与轮次预算 */}
-            <div className="rounded-md border border-line bg-surface-3 p-3">
-              <div className="flex items-center justify-between">
-                <span className="font-medium text-ink-2">{t('agent.portal.autonomyAndBudgetHeading')}</span>
-                <select
-                  value={card.state.autonomyMode}
-                  onChange={(e) =>
-                    void updateCard(card.id, {
-                      autonomyMode: e.target.value as WorkCardAutonomyMode,
-                    }).then(() => toast.success(t('agent.portal.toastUpdatedAutonomy')))
-                  }
-                  className="rounded border border-line bg-surface-4 px-2 py-0.5 text-xs text-ink"
-                >
-                  <option value="readonly">{t('agent.portal.autonomyReadonlyOption')}</option>
-                  <option value="confirm">{t('agent.portal.autonomyConfirmOption')}</option>
-                  <option value="autonomous">{t('agent.portal.autonomyAutonomousOption')}</option>
-                </select>
-              </div>
-              <div className="mt-2 flex items-center justify-between text-xs text-ink-3">
-                <span>
-                  {t('agent.portal.autoTurnsUsed', { used: card.state.autoTurnsUsed, max: card.state.maxAutoTurns })}
-                </span>
-                {card.state.autoTurnsUsed > 0 && (
-                  <button
-                    onClick={() =>
-                      void updateCard(card.id, {
-                        autoTurnsUsed: 0,
-                        consecutiveFailures: 0,
-                      }).then(() => toast.success(t('agent.portal.toastResetBudget')))
-                    }
-                    className="text-primary hover:underline"
-                  >
-                    {t('agent.portal.resetQuotaBtn')}
-                  </button>
-                )}
-              </div>
-              <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-fill-2">
-                <div
-                  className={`h-full transition-all ${
-                    budgetRatio >= 100 ? 'bg-warning' : 'bg-primary'
-                  }`}
-                  style={{ width: `${budgetRatio}%` }}
-                />
-              </div>
-              <label className="mt-2 block text-ink-3">{t('agent.portal.maxAutoTurnsLabel')}
-                <input aria-label={t('agent.portal.maxAutoTurnsLabel')} type="number" min={1} max={20} value={card.state.maxAutoTurns}
-                  onChange={(e) => { const count = Number(e.target.value); if (Number.isInteger(count) && count >= 1 && count <= 20) void runAction(() => updateCard(card.id, { maxAutoTurns: count })); }}
-                  className="ml-2 w-16 rounded border border-line bg-surface-4 px-2 py-1 text-ink" />
-              </label>
-              <label className="mt-2 block text-ink-3">{t('agent.portal.deadlineLabel')}
-                <input aria-label={t('agent.portal.deadlineLabel')} type="datetime-local"
-                  value={card.state.deadlineAt ? new Date(card.state.deadlineAt - new Date(card.state.deadlineAt).getTimezoneOffset() * 60_000).toISOString().slice(0, 16) : ''}
-                  onChange={(e) => void runAction(() => updateCard(card.id, { deadlineAt: e.target.value ? new Date(e.target.value).getTime() : null }))}
-                  className="mt-1 block w-full rounded border border-line bg-surface-4 px-2 py-1 text-ink" />
-              </label>
-              <p className="mt-2 text-ink-3">{t('agent.portal.budgetHint')}</p>
-            </div>
-              </div>
-            </details>
-
-            {/* 验收清单 */}
-            <details className="rounded-md border border-line bg-surface-3 p-3">
-              <summary className="cursor-pointer font-medium text-ink-2">{t('agent.portal.editAcceptanceSummary')}</summary>
-              <div className="mt-3 space-y-2">
-              <div className="font-medium text-ink-2">
-                {t('agent.portal.acceptanceEditTitle')}
-              </div>
-              <div className="space-y-1">
-                {card.state.acceptance.map((item, idx) => (
-                  <div
-                    key={`${idx}-${item}`}
-                    className="flex items-center justify-between gap-2 rounded bg-surface-4 px-2 py-1"
-                  >
-                    <span className="text-ink">• {item}</span>
-                    <button
-                      disabled={card.state.acceptance.length === 1 && (card.state.requirementsVersion ?? 0) > 0}
-                      onClick={() => void runAction(() => handleRemoveAcceptance(idx))}
-                      className="text-ink-3 hover:text-danger"
-                    >
-                      {t('agent.portal.removeBtn')}
-                    </button>
-                  </div>
-                ))}
-                {card.state.acceptance.length === 0 && (
-                  <div className="text-ink-3">{t('agent.portal.noExplicitAcceptance')}</div>
-                )}
-              </div>
-              <div className="flex gap-1.5">
-                <input
-                  value={newAcceptance}
-                  onChange={(e) => setNewAcceptance(e.target.value)}
-                  placeholder={t('agent.portal.newAcceptancePlaceholder')}
-                  className="flex-1 rounded border border-line bg-surface-4 px-2 py-1 text-xs text-ink"
-                />
-                <button
-                  onClick={() => void runAction(handleAddAcceptance)}
-                  className="inline-flex items-center gap-0.5 rounded bg-fill-2 px-2 py-1 text-ink-2 hover:bg-fill-hover"
-                >
-                  <Plus size={12} /> {t('common.add')}
-                </button>
-              </div>
-              {(card.state.requirementsVersion ?? 0) === 0 && <button type="button"
-                disabled={actionBusy || !goalDraft.trim() || !card.state.acceptance.length}
-                onClick={() => void runAction(() => handleSaveBriefing(true))}
-                className="rounded bg-primary px-2 py-1 text-white disabled:opacity-50">{t('agent.portal.enrollButlerBtn')}</button>}
-            </div>
-            </details>
-
-            <details className="rounded-md border border-line bg-surface-3 p-3">
-              <summary className="cursor-pointer font-medium text-ink-2">{t('agent.portal.waitAndRecheckSummary')}</summary>
-              <div className="mt-3 space-y-2">
-              <div className="text-ink-3">{t('agent.portal.currentWaitLine', { label: t(WAIT_STATE_LABELS[card.state.waitState] ?? 'agent.portal.waitState.unknown'), reasonSuffix: card.state.waitReason ? ` · ${card.state.waitReason}` : '' })}</div>
-              <input aria-label={t('agent.portal.waitReasonAria')} value={waitReasonDraft} onChange={(e) => setWaitReasonDraft(e.target.value)} placeholder={t('agent.portal.waitReasonPlaceholder')} className="w-full rounded border border-line bg-surface-4 px-2 py-1 text-ink" />
-              <div className="flex flex-wrap gap-2">
-                <button type="button" disabled={actionBusy || !waitReasonDraft.trim()} onClick={() => void runAction(() => updateCard(card.id, { waitState: 'waiting_input', waitReason: waitReasonDraft.trim() }))}>{t('agent.portal.markWaitingInputBtn')}</button>
-                <button type="button" disabled={actionBusy || !waitReasonDraft.trim()} onClick={() => void runAction(() => updateCard(card.id, { waitState: 'waiting_external', waitReason: waitReasonDraft.trim() }))}>{t('agent.portal.markWaitingExternalBtn')}</button>
-                <button type="button" disabled={actionBusy || card.state.waitState === 'none'} onClick={() => void runAction(() => updateCard(card.id, { waitState: 'none', waitReason: null }))}>{t('agent.portal.clearWaitBtn')}</button>
-                <button type="button" disabled={actionBusy || card.state.waitState === 'canceled'} onClick={() => void runAction(() => updateCard(card.id, { waitState: 'canceled', waitReason: t('agent.portal.userCanceledFollowReason'), nextCheckAt: null }))}>{t('agent.portal.cancelFollowBtn')}</button>
-              </div>
-              <label className="block text-ink-3">{t('agent.portal.nextCheckLabel')}
-                <input aria-label={t('agent.portal.nextCheckLabel')} type="datetime-local" value={card.state.nextCheckAt ? new Date(card.state.nextCheckAt - new Date(card.state.nextCheckAt).getTimezoneOffset() * 60_000).toISOString().slice(0, 16) : ''}
-                  onChange={(e) => void runAction(() => updateCard(card.id, { nextCheckAt: e.target.value ? new Date(e.target.value).getTime() : null }))}
-                  className="mt-1 block w-full rounded border border-line bg-surface-4 px-2 py-1 text-ink" />
-              </label>
-            </div>
-            </details>
+            <WorkCardPortalExecutionSettings
+              card={card}
+              isFollowed={isFollowed}
+              canStopExecution={canStopExecution}
+              primaryWorkspaceRoot={primaryWorkspaceRoot}
+              goalDraft={goalDraft}
+              actionBusy={actionBusy}
+              runAction={runAction}
+              onEnrollBriefing={() => handleSaveBriefing(true)}
+              onSelectWork={onSelectWork}
+            />
 
             {/* 实时 Git 工作区 / Worktree 状态 */}
             <details className="rounded-md border border-line bg-surface-3 p-3">
@@ -1198,237 +945,26 @@ export default function WorkCardPortal({ card, onClose, onSelectWork, layout = '
         )}
 
         {activeTab === 'evidence' && (
-          <div className="space-y-3">
-            <p className="text-sm leading-relaxed text-ink-3">{t('agent.portal.evidenceTabDesc')}</p>
-            {cardEvidences.length === 0 && <div className="rounded-xl border border-dashed border-line p-6 text-sm text-ink-3">{t('agent.portal.evidenceEmpty')}</div>}
-            <details className="rounded-lg border border-line p-3">
-              <summary className="cursor-pointer text-sm text-ink-3">{t('agent.portal.acceptanceManagementSummary')}</summary>
-              <div className="mt-3 space-y-3">
-            <div
-              className={`rounded-md border p-3 ${
-                completionGate.canMarkDone
-                  ? 'border-success/30 bg-success/10 text-success'
-                  : 'border-warning/30 bg-warning/10 text-warning'
-              }`}
-            >
-              <div className="inline-flex items-center gap-1 font-medium">
-                {completionGate.canMarkDone ? (
-                  <ShieldCheck size={14} />
-                ) : (
-                  <ShieldAlert size={14} />
-                )}
-                {t('agent.portal.completionGateTitle')}
-              </div>
-              <div className="mt-1 text-xs">{completionGate.reason}</div>
-              <div className="mt-2 text-ink-2">{t('agent.portal.manualAcceptHint')}</div>
-              <fieldset className="mt-2 space-y-1" disabled={actionBusy || card.state.stage === 'done'}>
-                <legend className="font-medium">{t('agent.portal.manualAcceptLegend')}</legend>
-                {card.state.acceptance.map((criterion) => <label key={criterion} className="flex items-start gap-2 text-ink">
-                  <input type="checkbox" aria-label={t('agent.portal.acceptCriterionAria', { criterion })} checked={acceptedCriteria.includes(criterion)}
-                    onChange={(e) => setAcceptedCriteria((current) => e.target.checked ? [...current, criterion] : current.filter((item) => item !== criterion))} />
-                  {criterion}
-                </label>)}
-              </fieldset>
-              {card.state.stage !== 'done' && <button type="button"
-                disabled={actionBusy || !card.state.acceptance.length || card.state.waitState !== 'none' || !card.state.acceptance.every((criterion) => acceptedCriteria.includes(criterion) || completionGate.validEvidences.some((e) => e.criterionIds?.includes(criterion))) || !acceptedCriteria.length}
-                onClick={() => void runAction(handleAccept)}
-                className="mt-2 inline-flex items-center gap-1 rounded bg-surface-4 px-2.5 py-1 text-ink disabled:opacity-50">
-                <CheckCircle2 size={12} />{t('agent.portal.acceptSelectedAndDoneBtn')}
-              </button>}
-              <button type="button" disabled={actionBusy || (card.state.requirementsVersion ?? 0) === 0}
-                onClick={() => void runAction(async () => { await updateCard(card.id, { rework: true, stage: 'in_progress', waitState: 'none', waitReason: null, expectedRequirementsVersion: card.state.requirementsVersion ?? 0, expectedContentVersion: card.state.contentVersion ?? 0 }); toast.success(t('agent.portal.reworkSuccessToast')); })}
-                className="mt-2 block text-primary hover:underline disabled:opacity-50">{t('agent.portal.reworkBtn')}</button>
-            </div>
-
-            <div className="space-y-2 rounded-md border border-line bg-surface-3 p-3">
-              <div className="font-medium text-ink-2">{t('agent.portal.recordNewEvidenceTitle')}</div>
-              <div className="flex gap-1.5">
-                <select
-                  value={evidenceKind}
-                  onChange={(e) => setEvidenceKind(e.target.value as WorkEvidenceKind)}
-                  className="rounded border border-line bg-surface-4 px-2 py-1 text-xs text-ink"
-                >
-                  <option value="test_run">{t('agent.portal.evidenceKind.test_run')}</option>
-                  <option value="ci_build">{t('agent.portal.evidenceKind.ci_build')}</option>
-                  <option value="pr_status">{t('agent.portal.evidenceKind.pr_status')}</option>
-                  <option value="diff_check">{t('agent.portal.evidenceKind.diff_check')}</option>
-                  <option value="manual_note">{t('agent.portal.evidenceKind.manual_note')}</option>
-                </select>
-                <input
-                  value={evidenceTitle}
-                  onChange={(e) => setEvidenceTitle(e.target.value)}
-                  aria-label={t('agent.portal.evidenceTitleAria')}
-                  placeholder={t('agent.portal.evidenceTitlePlaceholder')}
-                  className="min-w-0 flex-1 rounded border border-line bg-surface-4 px-2 py-1 text-xs text-ink"
-                />
-              </div>
-              <textarea aria-label={t('agent.portal.evidenceSourceAria')} value={evidenceSource} onChange={(e) => setEvidenceSource(e.target.value)} rows={3}
-                placeholder={t('agent.portal.evidenceSourcePlaceholder')}
-                className="w-full rounded border border-line bg-surface-4 p-2 text-ink" />
-              <fieldset className="space-y-1">
-                <legend className="text-ink-2">{t('agent.portal.coveredCriteriaLegend')}</legend>
-                {card.state.acceptance.map((criterion) => <label key={criterion} className="flex items-start gap-2 text-ink">
-                  <input type="checkbox" aria-label={t('agent.portal.coverCriterionAria', { criterion })} checked={evidenceCriteria.includes(criterion)}
-                    onChange={(e) => setEvidenceCriteria((current) => e.target.checked ? [...current, criterion] : current.filter((item) => item !== criterion))} />
-                  {criterion}
-                </label>)}
-              </fieldset>
-              <label className="flex items-center gap-2 text-ink"><input type="checkbox" checked={evidencePassed} onChange={(e) => setEvidencePassed(e.target.checked)} />{t('agent.portal.checkedPassedCheckbox')}</label>
-              <div className="flex justify-end">
-                <button
-                  disabled={actionBusy || !evidenceTitle.trim() || !evidenceSource.trim() || !evidenceCriteria.length}
-                  onClick={() => void runAction(handleRecordEvidence)}
-                  className="inline-flex items-center gap-1 rounded bg-primary px-2.5 py-1 text-white hover:bg-primary-hover disabled:opacity-50"
-                >
-                  <Plus size={12} /> {t('agent.portal.recordEvidenceBtn')}
-                </button>
-              </div>
-            </div>
-              </div>
-            </details>
-
-            <div className="space-y-1.5">
-              {cardEvidences.map((ev) => (
-                <div
-                  key={ev.id}
-                  className="flex items-center justify-between gap-2 rounded-md border border-line bg-surface-3 px-3 py-2"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className={ev.stale ? 'line-through text-ink-3' : 'font-medium text-ink'}>
-                      {ev.title}
-                    </div>
-                    <div className="mt-0.5 text-xs text-ink-3">
-                      {t('agent.portal.evidenceTypeAndVersion', {
-                        kind: ev.kind,
-                        reqVer: ev.requirementsVersion ?? '?',
-                        contentVer: ev.contentVersion ?? '?',
-                      })}
-                      {ev.headSha ? ` · SHA @${ev.headSha.slice(0, 7)}` : ''}
-                    </div>
-                    {ev.summary && <div className="mt-1 whitespace-pre-wrap text-ink-3">{ev.summary}</div>}
-                    {!!ev.criterionIds?.length && <div className="mt-1 text-ink-3">{t('agent.portal.evidenceCriteriaLine', { criteria: ev.criterionIds.join(t('agent.common.listSep')) })}</div>}
-                    {ev.acceptedBy && <div className="mt-1 text-ink-3">{t('agent.portal.evidenceAcceptedByLine', { actor: ev.acceptedBy })}</div>}
-                  </div>
-                  <span
-                    className={`shrink-0 rounded px-1.5 py-0.5 text-xs ${
-                      ev.stale
-                        ? 'bg-warning/15 text-warning'
-                        : ev.passed
-                          ? 'bg-success/15 text-success'
-                          : 'bg-danger/15 text-danger'
-                    }`}
-                  >
-                    {ev.stale ? t('agent.portal.evidenceBadgeStale', { reason: ev.staleReason ?? '' }) : ev.kind === 'manual_note' || ev.kind === 'agent_report' ? t('agent.portal.evidenceBadgeReference') : ev.passed ? t('agent.portal.passedLabel') : t('agent.portal.failedLabel')}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </div>
+          <WorkCardPortalEvidenceTab
+            card={card}
+            cardLinks={cardLinks}
+            cardSessions={cardSessions}
+            cardEvidences={cardEvidences}
+            gitSnapshot={gitSnapshot}
+            primaryWorkspaceRoot={primaryWorkspaceRoot}
+            actionBusy={actionBusy}
+            runAction={runAction}
+          />
         )}
 
         {activeTab === 'timeline' && (
-          <div className="space-y-2.5">
-            {[...cardActions].sort((a, b) => Number(pendingDecisions.some((item) => item.action.id === b.id)) - Number(pendingDecisions.some((item) => item.action.id === a.id)) || b.updatedAt - a.updatedAt).map((act) => {
-              const external = readExternalActionSpec(act);
-              const isExternal = ['ado_state_write', 'rc_report', 'ado_comment'].includes(act.actionKind);
-              const decision = pendingDecisions.find((item) => item.action.id === act.id);
-              return (
-              <div
-                key={act.id}
-                data-work-action-id={act.id}
-                className="space-y-1.5 rounded-md border border-line bg-surface-3 p-3"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="inline-flex items-center gap-1 font-medium text-ink">
-                    <Rocket size={12} />
-                    {isExternal ? t('agent.portal.timelineKindExternal') : t('agent.portal.timelineKindDispatch')} · {act.actionKind}
-                  </span>
-                  <span className="rounded bg-fill-2 px-1.5 py-0.5 text-xs text-ink-2">
-                    {act.state}
-                  </span>
-                </div>
-                {decision && <p className="whitespace-pre-wrap break-words text-sm text-ink">{decision.summary}</p>}
-                {act.state === 'awaiting_approval' && !decision && <p className="text-sm text-warning">{t('agent.portal.timelineStaleRequest')}</p>}
-                {act.receiptRef && (
-                  <div className="text-xs text-success">{t('agent.portal.timelineReceiptLine', { receipt: act.receiptRef })}</div>
-                )}
-                {act.errorMessage && (
-                  <div className="text-xs text-danger">{t('agent.portal.timelineErrorLine', { error: act.errorMessage })}</div>
-                )}
-                {external && <details className="text-xs text-ink-3">
-                  <summary className="cursor-pointer">{t('agent.portal.timelineSnapshotSummary', { version: external.requirementsVersion })}</summary>
-                  <div className="mt-1">{t('agent.portal.timelineActorLine', { userId: external.actor.userId, server: external.actor.server })}</div>
-                  {external.kind === 'ado_state_write'
-                    ? <div>{t('agent.portal.timelineAdoStateLine', { id: external.workItemId, rev: external.expectedRevision, expected: external.expectedState, target: external.targetState })}</div>
-                    : external.kind === 'ado_comment'
-                      ? <><div>{t('agent.portal.timelineAdoCommentLine', { id: external.workItemId })}</div><pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap">{external.commentText}</pre></>
-                      : <><div>{t('agent.portal.timelineTargetRoomLine', { rid: external.rid })}</div><pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap">{external.parts.map((part) => part.text).join('\n\n')}</pre></>}
-                </details>}
-                {isExternal && ['dispatched', 'verifying_delivery'].includes(act.state) && <button type="button" disabled={actionBusy}
-                  onClick={() => void runAction(() => executePreparedExternalAction(act.id))}
-                  className="text-primary hover:underline disabled:opacity-50">{t('agent.portal.verifyDeliveryResultBtn')}</button>}
-                {act.state === 'awaiting_approval' && (
-                  <div className="flex items-center gap-1.5 pt-1">
-                    <button
-                      disabled={actionBusy || !decision || (isExternal && !external)}
-                      onClick={() => void runAction(async () => {
-                        if (isExternal) {
-                          await executePreparedExternalAction(act.id, true);
-                        } else {
-                          await transitionDispatchAction({ id: act.id, state: 'prepared', expectedState: 'awaiting_approval' });
-                          toast.success(t('agent.portal.toastApprovedQueued'));
-                        }
-                      })}
-                      className="rounded bg-primary px-2 py-0.5 text-xs text-white hover:bg-primary-hover"
-                    >
-                      {t('agent.portal.approveAndExecuteBtn')}
-                    </button>
-                    <button
-                      disabled={actionBusy}
-                      onClick={() => void runAction(() => transitionDispatchAction({
-                          id: act.id,
-                          state: 'canceled',
-                          expectedState: 'awaiting_approval',
-                          errorMessage: t('agent.portal.portalCancelReason'),
-                        }))}
-                      className="rounded bg-fill-2 px-2 py-0.5 text-xs text-ink-3 hover:bg-fill-hover"
-                    >
-                      {t('common.cancel')}
-                    </button>
-                  </div>
-                )}
-              </div>
-            ); })}
-
-            {cardEvents.map((ev) => (
-              <div
-                key={ev.id}
-                className="space-y-1 rounded-md border border-line bg-surface-3 p-3"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="inline-flex items-center gap-1 font-medium text-ink-2">
-                    <Activity size={12} />
-                    {ev.eventType}
-                  </span>
-                  <span className="text-xs text-ink-3">
-                    {ev.correlationTier} · {ev.status}
-                  </span>
-                </div>
-                <div className="truncate text-xs text-ink-3">
-                  {t('agent.portal.eventResourceLine', { key: ev.resourceKey, version: ev.resourceVersion })}
-                </div>
-                {ev.statusDetail && (
-                  <div className="text-xs text-ink-3">{ev.statusDetail}</div>
-                )}
-              </div>
-            ))}
-
-            {cardActions.length === 0 && cardEvents.length === 0 && (
-              <div className="rounded-md border border-dashed border-line p-6 text-center text-ink-3">
-                {t('agent.portal.timelineEmpty')}
-              </div>
-            )}
-          </div>
+          <WorkCardPortalTimelineTab
+            cardActions={cardActions}
+            cardEvents={cardEvents}
+            pendingDecisions={pendingDecisions}
+            actionBusy={actionBusy}
+            runAction={runAction}
+          />
         )}
 
         {activeTab === 'report' && (

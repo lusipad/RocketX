@@ -157,19 +157,25 @@ export default function AgentHooksAndQuotaSection() {
   );
 
   const handleUpsertProfile = useCallback(
-    async (input: AgentProfileUpsertInput) => {
-      if (!isTauri) return;
+    async (input: AgentProfileUpsertInput): Promise<boolean> => {
+      if (!isTauri) return false;
       setError(null);
       try {
         const next = await upsertAgentAccountProfile(input);
         setSnapshot(next);
-        const nextQuotas = await probeAgentQuotas(null);
-        setQuotas(nextQuotas);
+        try {
+          const nextQuotas = await probeAgentQuotas(null);
+          setQuotas(nextQuotas);
+        } catch {
+          // Profile already saved; keep existing quota display if follow-up probe fails.
+        }
         toast.success(t('agent.accountsQuota.profileSavedToast'));
+        return true;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         setError(msg);
         toast.error(err, t('agent.accountsQuota.title'));
+        return false;
       }
     },
     [setError, setQuotas, setSnapshot, t],

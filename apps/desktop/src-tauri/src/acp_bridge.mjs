@@ -13,6 +13,7 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -153,6 +154,198 @@ function adapterTitle(adapter) {
     default:
       return `ACP Bridge (${adapter})`;
   }
+}
+
+function turnToolNameForAdapter(adapter) {
+  switch (adapter) {
+    case 'codex':
+      return 'codex:exec';
+    case 'claude':
+      return 'claude:turn';
+    case 'antigravity':
+      return 'antigravity:send_message';
+    case 'dsh':
+      return 'dsh:headless';
+    default:
+      return `${adapter || 'acp'}:execute`;
+  }
+}
+
+const HOOK_EVENT_TIMEOUT_MS = 1500;
+const HOOK_PERMISSION_TIMEOUT_MS = 125_000;
+const MAX_HOOK_RESPONSE_BYTES = 65536;
+
+export function isLoopbackHookUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' || parsed.username || parsed.password) return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== '127.0.0.1' && host !== 'localhost' && host !== '[::1]' && host !== '::1') {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function postLoopbackHookJson(rawUrl, token, bodyObj, { timeoutMs = HOOK_EVENT_TIMEOUT_MS, signal, unref = false } = {}) {
+  const url = isLoopbackHookUrl(rawUrl);
+  const cleanToken = typeof token === 'string' ? token.trim() : '';
+  if (!url || !cleanToken) {
+    return Promise.resolve({ ok: false, reason: 'unconfigured' });
+  }
+  if (signal?.aborted) {
+    return Promise.resolve({ ok: false, cancelled: true, reason: 'cancelled' });
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+    let req = null;
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve(result);
+    };
+
+    const onAbort = () => {
+      try { req?.destroy(); } catch { /* ignore */ }
+      finish({ ok: false, cancelled: true, reason: 'cancelled' });
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const payload = JSON.stringify(bodyObj);
+    const boundedMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : HOOK_EVENT_TIMEOUT_MS;
+    timer = setTimeout(() => {
+      try { req?.destroy(); } catch { /* ignore */ }
+      finish({ ok: false, reason: 'timeout' });
+    }, boundedMs);
+    if (unref && typeof timer.unref === 'function') {
+      timer.unref();
+    }
+
+    try {
+      req = http.request(
+        url,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(payload),
+            'x-rocketx-hook-token': cleanToken,
+          },
+        },
+        (res) => {
+          let raw = '';
+          let overflow = false;
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => {
+            if (raw.length + chunk.length > MAX_HOOK_RESPONSE_BYTES) {
+              overflow = true;
+              try { res.destroy(); } catch { /* ignore */ }
+              try { req?.destroy(); } catch { /* ignore */ }
+              finish({ ok: false, statusCode: res.statusCode, reason: 'response_too_large' });
+              return;
+            }
+            raw += chunk;
+          });
+          res.on('error', () => finish({ ok: false, reason: 'response_error' }));
+          res.on('close', () => {
+            if (!settled) {
+              finish({ ok: false, statusCode: res.statusCode, reason: overflow ? 'response_too_large' : 'response_closed' });
+            }
+          });
+          res.on('end', () => {
+            if (overflow || res.statusCode !== 200) {
+              finish({ ok: false, statusCode: res.statusCode, reason: overflow ? 'response_too_large' : 'http_error' });
+              return;
+            }
+            try {
+              const body = raw.trim() ? JSON.parse(raw) : {};
+              finish({ ok: true, statusCode: 200, body });
+            } catch {
+              finish({ ok: false, reason: 'invalid_json' });
+            }
+          });
+        },
+      );
+      if (unref) {
+        req.on('socket', (socket) => socket?.unref?.());
+      }
+      req.on('error', () => finish({ ok: false, reason: 'network_error' }));
+      req.write(payload);
+      req.end();
+    } catch {
+      finish({ ok: false, reason: 'request_error' });
+    }
+  });
+}
+
+export async function emitHookLifecycleEvent(
+  { provider, sessionId, workspaceRoot, event, state, toolName, message } = {},
+  { env = process.env, timeoutMs = HOOK_EVENT_TIMEOUT_MS } = {},
+) {
+  const url = env?.ROCKETX_HOOK_URL;
+  const token = env?.ROCKETX_HOOK_TOKEN;
+  if (!url || !token) return false;
+  const body = {
+    provider: provider || 'acp',
+    event: event || 'StatusUpdate',
+    ...(state ? { state } : {}),
+    ...(sessionId ? { sessionId } : {}),
+    ...(workspaceRoot ? { workspaceRoot } : {}),
+    ...(toolName ? { toolName: String(toolName).slice(0, 120) } : {}),
+    ...(message ? { message: String(message).slice(0, 400) } : {}),
+  };
+  const res = await postLoopbackHookJson(url, token, body, { timeoutMs, unref: true });
+  return res.ok;
+}
+
+export async function requestToolHookPermission(
+  { provider, sessionId, workspaceRoot, toolName, message } = {},
+  { env = process.env, timeoutMs = HOOK_PERMISSION_TIMEOUT_MS, signal } = {},
+) {
+  const url = env?.ROCKETX_HOOK_PERMISSION_URL;
+  const token = env?.ROCKETX_HOOK_TOKEN;
+  if (!isLoopbackHookUrl(url) || typeof token !== 'string' || !token.trim()) {
+    return { handled: false, allowed: false, fallback: true, reason: 'unconfigured' };
+  }
+  const requestId = `acp-perm-${crypto.randomUUID()}`;
+  const body = {
+    provider: provider || 'acp',
+    event: 'PermissionRequest',
+    requestId,
+    ...(sessionId ? { sessionId } : {}),
+    ...(workspaceRoot ? { workspaceRoot } : {}),
+    ...(toolName ? { toolName: String(toolName).slice(0, 120) } : {}),
+    ...(message ? { message: String(message).slice(0, 400) } : {}),
+  };
+  const res = await postLoopbackHookJson(url, token, body, { timeoutMs, signal });
+  if (res.cancelled) {
+    return { handled: true, allowed: false, cancelled: true, fallback: false, reason: 'cancelled' };
+  }
+  if (!res.ok || !res.body || typeof res.body !== 'object') {
+    return { handled: false, allowed: false, fallback: true, reason: res.reason || 'unreachable' };
+  }
+  const decision = typeof res.body.decision === 'string' ? res.body.decision.trim().toLowerCase() : '';
+  if (decision !== 'allow' && decision !== 'deny') {
+    return { handled: false, allowed: false, fallback: true, reason: 'invalid_decision' };
+  }
+  return {
+    handled: true,
+    allowed: decision === 'allow',
+    fallback: false,
+    decision,
+    reason: typeof res.body.reason === 'string' ? res.body.reason : null,
+  };
 }
 
 function quoteCmdToken(token) {
@@ -312,19 +505,67 @@ export class AcpBridgeServer {
     });
   }
 
-  async ensureTurnPermission(session, promptText) {
-    if (session.mode !== 'confirm' || session.alwaysAllowed) {
-      return { allowed: true, forceReadonly: session.mode === 'plan' };
+  hookProvider() {
+    return `acp:${this.config.adapter}`;
+  }
+
+  emitHookEvent(session, event, { state, toolName, message } = {}) {
+    void emitHookLifecycleEvent({
+      provider: this.hookProvider(),
+      sessionId: session?.id,
+      workspaceRoot: session?.cwd,
+      event,
+      state,
+      toolName,
+      message,
+    }).catch(() => false);
+  }
+
+  async ensureToolPermission(session, { toolName, kind = 'execute', title, message } = {}) {
+    if (session.mode === 'plan') {
+      return { allowed: true, forceReadonly: true };
     }
-    const preview = promptText.replace(/\s+/g, ' ').slice(0, 80);
-    const title = `允许 ${adapterTitle(this.config.adapter)} 在工作区执行任务${preview ? `：${preview}` : ''}`;
+    if (session.mode !== 'confirm' || session.alwaysAllowed) {
+      return { allowed: true, forceReadonly: false };
+    }
+
+    const abortController = new AbortController();
+    session.activePermissionAbort = abortController;
+    try {
+      const hookResult = await requestToolHookPermission(
+        {
+          provider: this.hookProvider(),
+          sessionId: session.id,
+          workspaceRoot: session.cwd,
+          toolName: toolName || turnToolNameForAdapter(this.config.adapter),
+          message: message || title || '',
+        },
+        { signal: abortController.signal },
+      );
+      if (hookResult.handled) {
+        return {
+          allowed: hookResult.allowed && !session.cancelled,
+          cancelled: Boolean(hookResult.cancelled || session.cancelled),
+          forceReadonly: false,
+        };
+      }
+    } finally {
+      if (session.activePermissionAbort === abortController) {
+        session.activePermissionAbort = null;
+      }
+    }
+
+    if (session.cancelled) {
+      return { allowed: false, cancelled: true, forceReadonly: false };
+    }
+
     try {
       const response = await this.requestHost('session/request_permission', {
         sessionId: session.id,
         toolCall: {
           toolCallId: `turn-perm-${Date.now()}`,
-          title,
-          kind: 'execute',
+          title: title || `允许 ${adapterTitle(this.config.adapter)} 在工作区执行操作`,
+          kind,
           status: 'pending',
         },
         options: [
@@ -354,6 +595,17 @@ export class AcpBridgeServer {
     }
   }
 
+  async ensureTurnPermission(session, promptText) {
+    const preview = promptText.replace(/\s+/g, ' ').slice(0, 80);
+    const title = `允许 ${adapterTitle(this.config.adapter)} 在工作区执行任务${preview ? `：${preview}` : ''}`;
+    return this.ensureToolPermission(session, {
+      toolName: turnToolNameForAdapter(this.config.adapter),
+      kind: 'execute',
+      title,
+      message: preview || title,
+    });
+  }
+
   start() {
     this.rl = readline.createInterface({
       input: process.stdin,
@@ -375,6 +627,10 @@ export class AcpBridgeServer {
     });
     this.rl.on('close', () => {
       for (const session of this.sessions.values()) {
+        if (session.activePermissionAbort) {
+          session.activePermissionAbort.abort();
+          session.activePermissionAbort = null;
+        }
         if (session.activeChild) {
           killChildTree(session.activeChild);
           session.activeChild = null;
@@ -407,6 +663,10 @@ export class AcpBridgeServer {
         const session = sid ? this.sessions.get(sid) : null;
         if (session) {
           session.cancelled = true;
+          if (session.activePermissionAbort) {
+            session.activePermissionAbort.abort();
+            session.activePermissionAbort = null;
+          }
           if (session.activeChild) {
             killChildTree(session.activeChild);
           }
@@ -553,16 +813,28 @@ export class AcpBridgeServer {
         }
 
         const permission = await this.ensureTurnPermission(session, promptText);
+        if (session.cancelled || permission.cancelled) {
+          return { stopReason: 'cancelled' };
+        }
         if (!permission.allowed) {
           this.emitAgentText(session.id, '已按安全策略拒绝本次执行请求。');
           return { stopReason: 'refusal' };
         }
-        if (session.cancelled) {
-          return { stopReason: 'cancelled' };
-        }
 
         const effectiveMode = permission.forceReadonly ? 'plan' : session.mode;
-        return this.runAdapterTurn(session, promptText, effectiveMode);
+        this.emitHookEvent(session, 'TurnStart', {
+          state: 'working',
+          toolName: turnToolNameForAdapter(this.config.adapter),
+          message: promptText.replace(/\s+/g, ' ').slice(0, 120),
+        });
+        try {
+          return await this.runAdapterTurn(session, promptText, effectiveMode);
+        } finally {
+          this.emitHookEvent(session, 'Stop', {
+            state: 'done',
+            message: session.cancelled ? '已取消执行' : undefined,
+          });
+        }
       }
       default: {
         const err = new Error(`Method not supported by ACP bridge: ${method}`);
@@ -693,10 +965,16 @@ export class AcpBridgeServer {
           this.emitAgentThought(session.id, `${item.text}\n`);
         } else if (item.type === 'command_execution') {
           if (evt.type === 'item.started') {
+            const cmdTitle = item.command ? `执行命令: ${item.command}` : '执行终端命令';
+            this.emitHookEvent(session, 'PreToolUse', {
+              state: 'working',
+              toolName: 'command_execution',
+              message: cmdTitle,
+            });
             this.sendSessionUpdate(session.id, {
               sessionUpdate: 'tool_call',
               toolCallId: itemId,
-              title: item.command ? `执行命令: ${item.command}` : '执行终端命令',
+              title: cmdTitle,
               kind: 'execute',
               status: 'in_progress',
             });
@@ -722,6 +1000,11 @@ export class AcpBridgeServer {
           }
         } else if (item.type === 'file_change' && evt.type === 'item.completed') {
           const changes = Array.isArray(item.changes) ? item.changes : [];
+          this.emitHookEvent(session, 'PreToolUse', {
+            state: 'working',
+            toolName: 'file_change',
+            message: `文件变更 (${changes.length} 项)`,
+          });
           this.sendSessionUpdate(session.id, {
             sessionUpdate: 'tool_call',
             toolCallId: itemId,
@@ -735,6 +1018,11 @@ export class AcpBridgeServer {
         } else if (item.type === 'mcp_tool_call') {
           const title = `MCP 工具: ${item.server || ''}/${item.tool || 'call'}`;
           if (evt.type === 'item.started') {
+            this.emitHookEvent(session, 'PreToolUse', {
+              state: 'working',
+              toolName: item.tool || 'mcp_tool_call',
+              message: title,
+            });
             this.sendSessionUpdate(session.id, {
               sessionUpdate: 'tool_call',
               toolCallId: itemId,
@@ -854,10 +1142,16 @@ export class AcpBridgeServer {
             } else if (block.type === 'thinking' && block.thinking && !streamedDelta) {
               this.emitAgentThought(session.id, String(block.thinking));
             } else if (block.type === 'tool_use') {
+              const toolName = String(block.name || 'tool');
+              this.emitHookEvent(session, 'PreToolUse', {
+                state: 'working',
+                toolName,
+                message: `工具调用: ${toolName}`,
+              });
               this.sendSessionUpdate(session.id, {
                 sessionUpdate: 'tool_call',
                 toolCallId: String(block.id || `claude-tool-${Date.now()}`),
-                title: `工具调用: ${block.name || 'tool'}`,
+                title: `工具调用: ${toolName}`,
                 kind: mapClaudeToolKind(block.name),
                 status: 'in_progress',
                 rawInput: block.input,
@@ -1009,6 +1303,11 @@ export class AcpBridgeServer {
     const connection = await this.ensureAntigravityConnection();
     await this.verifyAntigravitySession(connection, session.backendSessionId, session);
     if (session.cancelled) return { stopReason: 'cancelled' };
+    this.emitHookEvent(session, 'PreToolUse', {
+      state: 'working',
+      toolName: 'antigravity:send_message',
+      message: promptText.replace(/\s+/g, ' ').slice(0, 120),
+    });
     const result = await this.runAntigravityCommand(connection, ['send-message', session.backendSessionId, promptText], { cwd: session.cwd, session });
     const body = this.antigravityResponse(result);
     if (session.cancelled || result.timedOut || result.code !== 0 || body?.error
@@ -1064,10 +1363,16 @@ export class AcpBridgeServer {
           this.emitAgentText(session.id, evt.text);
           emittedText = true;
         } else if (evt.type === 'tool_call') {
+          const toolName = String(evt.tool || 'tool');
+          this.emitHookEvent(session, 'PreToolUse', {
+            state: 'working',
+            toolName,
+            message: `工具调用: ${toolName}`,
+          });
           this.sendSessionUpdate(session.id, {
             sessionUpdate: 'tool_call',
             toolCallId: String(evt.callId || `dsh-tool-${Date.now()}`),
-            title: `工具调用: ${evt.tool || 'tool'}`,
+            title: `工具调用: ${toolName}`,
             kind: mapClaudeToolKind(evt.tool),
             status: 'in_progress',
             rawInput: evt.input,

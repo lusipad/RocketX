@@ -1,32 +1,24 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity,
   AlertTriangle,
   Bot,
   ChevronDown,
   ChevronRight,
   Cpu,
-  FileText,
   FolderOpen,
   GitCompare,
   History,
-  ListChecks,
   Loader2,
   PanelLeft,
   PanelRight,
-  Pencil,
   Play,
   Plus,
-  RefreshCw,
   Send,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Square,
   Terminal,
-  Trash2,
-  Wrench,
-  X,
 } from 'lucide-react';
 import {
   matchesDiscoveredWorkSession,
@@ -37,10 +29,9 @@ import { buildWorkflowExecutionReport } from '../agent/workflowReport';
 import { getServerBase, isTauriRuntime } from '../lib/client';
 import { renderMarkdownDoc } from '../lib/markdown';
 import { useStickToBottom } from '../lib/stickToBottom';
-import { acpLocalSessionMessages, listWorkspaceFiles, type LocalSessionMessage,
+import {
+  listWorkspaceFiles,
   type AcpAgentPreset,
-  type AcpAgentProfile,
-  type AcpDiscoveredCandidate,
   type DiscoveredLocalSession,
   type WorkCardAutonomyMode,
 } from '../platform/desktopCommands';
@@ -55,8 +46,18 @@ import { toast } from '../stores/toast';
 import { useUI } from '../stores/ui';
 import { useWorkLedger } from '../stores/workLedger';
 import { applyComposerReplacement, detectComposerTrigger, type ActiveComposerToken } from '../lib/composerCommands';
+import AcpExecutorManagerDrawer, {
+  basenameOfPath,
+  formatSessionTime,
+  providerDisplayLabel,
+  resolveTransportKind,
+} from './AcpExecutorManagerDrawer';
+import AcpTaskDetailsDrawer from './AcpTaskDetailsDrawer';
 import { ButlerComposerFilePopover } from './ButlerComposerPopovers';
-import ButlerTerminalDrawer, { type PtyCommandSpec } from './ButlerTerminalDrawer';
+import ButlerSplitStage from './ButlerSplitStage';
+import ButlerTerminalDrawer, { type ButlerTerminalHandoffState, type PtyCommandSpec } from './ButlerTerminalDrawer';
+import { findLeafByPaneKind, type PaneKind } from '../lib/splitLayout';
+import { useSplitWorkbench } from '../stores/splitWorkbench';
 import { ExternalContinuationBanner, ExternalOpenMenu } from './ExternalContinuationBar';
 import ShareToRoomButton from './ShareToRoomButton';
 import PullAiToChatButton from './PullAiToChatButton';
@@ -66,11 +67,7 @@ import { resolveButlerAccountScope } from '../stores/butlerMemory';
 import { useAgentComposerDraft, useAgentComposerDrafts, type AgentComposerRequest } from '../stores/agentComposerDrafts';
 import AgentComposerFeedback from './AgentComposerFeedback';
 import LocalVoiceControls from './LocalVoiceControls';
-import WorkflowReportCard from './WorkflowReportCard';
-import { t as rawT, useI18n, type ResolvedLocale } from '../i18n';
-import { formatTime } from '../i18n/format';
-
-type InspectorTab = 'plan' | 'tools' | 'report' | 'logs';
+import { t as rawT, useI18n } from '../i18n';
 
 function statusBadgeMeta(
   status: AcpManagedSessionState['status'],
@@ -121,74 +118,21 @@ function statusBadgeMeta(
   }
 }
 
-function resolveTransportKind(preset: string, args: string[]): 'bridge' | 'native' {
-  if (args.some((a) => a.startsWith('--rocketx-acp-bridge='))) {
-    return 'bridge';
-  }
-  const tpl = ACP_PRESET_TEMPLATES.find((t) => t.preset === preset);
-  if (tpl?.args.some((a) => a.startsWith('--rocketx-acp-bridge='))) {
-    return 'bridge';
-  }
-  return 'native';
-}
-
-function formatSessionTime(ts: number, locale: ResolvedLocale): string {
-  if (!Number.isFinite(ts)) return '';
-  try {
-    return formatTime(
-      ts,
-      {
-        hour: '2-digit',
-        minute: '2-digit',
-      },
-      locale,
-    );
-  } catch {
-    return '';
-  }
-}
-
-function providerDisplayLabel(provider: string): string {
-  switch (provider.toLowerCase()) {
-    case 'antigravity':
-      return 'Antigravity';
-    case 'codex':
-      return 'Codex';
-    case 'claude':
-      return 'Claude Code';
-    default:
-      return provider;
-  }
-}
-
-function basenameOfPath(p: string, tFn: typeof rawT = rawT): string {
-  const clean = p.trim().replace(/\\/g, '/').replace(/\/+$/, '');
-  if (!clean) return tFn('agent.kanban.unknownWorkspace');
-  const parts = clean.split('/');
-  return parts[parts.length - 1] || clean;
-}
-
 export default function AcpWorkspaceSurface() {
   const { t, locale } = useI18n();
   const agents = useAcpAgents((s) => s.agents);
   const discovered = useAcpAgents((s) => s.discovered);
   const localSessions = useAcpAgents((s) => s.localSessions);
-  const probes = useAcpAgents((s) => s.probes);
   const sessionsMap = useAcpAgents((s) => s.sessions);
   const activeSessionKey = useAcpAgents((s) => s.activeSessionKey);
   const loading = useAcpAgents((s) => s.loading);
-  const discovering = useAcpAgents((s) => s.discovering);
   const discoveringLocalSessions = useAcpAgents((s) => s.discoveringLocalSessions);
   const lastError = useAcpAgents((s) => s.lastError);
   const expiredPermissions = useAcpAgents((s) => s.expiredPermissions);
 
   const hydrate = useAcpAgents((s) => s.hydrate);
-  const discoverLocalAgents = useAcpAgents((s) => s.discoverLocalAgents);
   const discoverLocalSessions = useAcpAgents((s) => s.discoverLocalSessions);
   const adoptAllDiscoveredAgents = useAcpAgents((s) => s.adoptAllDiscoveredAgents);
-  const upsertAgent = useAcpAgents((s) => s.upsertAgent);
-  const removeAgent = useAcpAgents((s) => s.removeAgent);
-  const probeAgent = useAcpAgents((s) => s.probeAgent);
   const startSession = useAcpAgents((s) => s.startSession);
   const loadSession = useAcpAgents((s) => s.loadSession);
   const resumeLocalSession = useAcpAgents((s) => s.resumeLocalSession);
@@ -245,8 +189,8 @@ export default function AcpWorkspaceSurface() {
     [discovered],
   );
 
-  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('plan');
   const [auxiliaryPanel, setAuxiliaryPanel] = useState<'executors' | 'details' | 'diff' | null>(null);
+  const [presetRequest, setPresetRequest] = useState<{ preset: AcpAgentPreset; seq: number } | null>(null);
   const auxiliaryPanelRef = useRef<HTMLElement>(null);
   const userId = useAuth((state) => state.user?._id ?? 'local-user');
   const composerTarget = {
@@ -274,13 +218,57 @@ export default function AcpWorkspaceSurface() {
   const [launching, setLaunching] = useState(false);
   const [adoptingAll, setAdoptingAll] = useState(false);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
-  const [nativePreview, setNativePreview] = useState<{ item: DiscoveredLocalSession; messages: LocalSessionMessage[]; loading: boolean; error: string | null } | null>(null);
-  const [nativeStoppedConfirmed, setNativeStoppedConfirmed] = useState(false);
   const [thoughtExpanded, setThoughtExpanded] = useState(true);
-  const [expandedToolIds, setExpandedToolIds] = useState<Record<string, boolean>>({});
   const [acpTerminalOpen, setAcpTerminalOpen] = useState(false);
   const [acpPtyCommandSpec, setAcpPtyCommandSpec] = useState<PtyCommandSpec | null>(null);
   const [acpExternalLocked, setAcpExternalLocked] = useState(false);
+  const acpTerminalHandoffRef = useRef<ButlerTerminalHandoffState | null>(null);
+  const splitDockMode = useSplitWorkbench((s) => s.activeDockMode);
+  const setSplitDockMode = useSplitWorkbench((s) => s.setActiveDockMode);
+  const splitKey = activeSession ? `acp:${activeSession.sessionKey}` : 'acp:__default__';
+  const acpHasWs = Boolean(activeSession?.workspaceRoot?.trim()) && isTauriRuntime();
+  const acpTerminalDocked = acpTerminalOpen && acpHasWs && splitDockMode === 'split';
+  const acpDiffDocked = auxiliaryPanel === 'diff' && acpHasWs && splitDockMode === 'split';
+  const acpSplitActive = acpTerminalDocked || acpDiffDocked;
+  const closeAcpSplitKind = useCallback((kind: 'terminal' | 'diff') => {
+    const existing = findLeafByPaneKind(useSplitWorkbench.getState().getLayout(splitKey), kind)?.tabs.find((tab) => tab.kind === kind);
+    if (existing) useSplitWorkbench.getState().closePane(splitKey, existing.id);
+  }, [splitKey]);
+  const toggleAcpDock = useCallback((kind: 'terminal' | 'diff', nextMode: 'overlay' | 'split') => {
+    if (acpTerminalOpen) acpTerminalHandoffRef.current = { tabs: [], activeTabId: null, handledCommandId: acpPtyCommandSpec?.id ?? null };
+    if (nextMode === 'overlay') { setSplitDockMode('overlay'); return; }
+    const store = useSplitWorkbench.getState();
+    const termTab = { id: 'tab-terminal', kind: 'terminal' as const, title: t('agent.splitWorkbench.pane.terminal'), closable: true };
+    const diffTab = { id: 'tab-diff', kind: 'diff' as const, title: t('agent.splitWorkbench.pane.diff'), closable: true };
+    if (kind === 'diff') {
+      if (acpTerminalOpen && acpHasWs) store.dockPane(splitKey, termTab);
+      store.dockPane(splitKey, diffTab);
+      if (!acpTerminalOpen || !acpHasWs) closeAcpSplitKind('terminal');
+    } else {
+      if (auxiliaryPanel === 'diff' && acpHasWs) store.dockPane(splitKey, diffTab);
+      store.dockPane(splitKey, termTab);
+      if (auxiliaryPanel !== 'diff' || !acpHasWs) closeAcpSplitKind('diff');
+    }
+  }, [acpHasWs, acpPtyCommandSpec?.id, acpTerminalOpen, auxiliaryPanel, closeAcpSplitKind, setSplitDockMode, splitKey, t]);
+  const closeAcpTerminal = useCallback(() => { acpTerminalHandoffRef.current = null; setAcpTerminalOpen(false); closeAcpSplitKind('terminal'); }, [closeAcpSplitKind]);
+  const closeAcpDiff = useCallback(() => { setAuxiliaryPanel((p) => (p === 'diff' ? null : p)); closeAcpSplitKind('diff'); }, [closeAcpSplitKind]);
+  const handleCloseAcpSplitTab = useCallback((tabId: string, kind: PaneKind) => {
+    useSplitWorkbench.getState().closePane(splitKey, tabId);
+    if (kind === 'diff') setAuxiliaryPanel((p) => (p === 'diff' ? null : p));
+    else if (kind === 'terminal') { acpTerminalHandoffRef.current = null; setAcpTerminalOpen(false); }
+  }, [splitKey]);
+  useEffect(() => {
+    if (!acpSplitActive) return;
+    const store = useSplitWorkbench.getState();
+    if (acpTerminalDocked && !findLeafByPaneKind(store.getLayout(splitKey), 'terminal')) {
+      store.dockPane(splitKey, { id: 'tab-terminal', kind: 'terminal', title: t('agent.splitWorkbench.pane.terminal'), closable: true });
+    }
+    if (acpDiffDocked && !findLeafByPaneKind(useSplitWorkbench.getState().getLayout(splitKey), 'diff')) {
+      store.dockPane(splitKey, { id: 'tab-diff', kind: 'diff', title: t('agent.splitWorkbench.pane.diff'), closable: true });
+    }
+    if (!acpTerminalDocked) closeAcpSplitKind('terminal');
+    if (!acpDiffDocked) closeAcpSplitKind('diff');
+  }, [acpDiffDocked, acpSplitActive, acpTerminalDocked, closeAcpSplitKind, splitKey, t]);
   const acpTextareaRef = useRef<HTMLTextAreaElement>(null);
   const [acpFileToken, setAcpFileToken] = useState<ActiveComposerToken | null>(null);
   const [acpFiles, setAcpFiles] = useState<string[]>([]);
@@ -332,20 +320,8 @@ export default function AcpWorkspaceSurface() {
   const [resumeSessionId, setResumeSessionId] = useState<string>('');
   const [showResumeInput, setShowResumeInput] = useState(false);
 
-  // Add / Edit client form modal/drawer inside rail
-  const [showProfileEditor, setShowProfileEditor] = useState(false);
-  const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
-  const [formName, setFormName] = useState('');
-  const [formPreset, setFormPreset] = useState<AcpAgentPreset>('codex-acp');
-  const [formCommand, setFormCommand] = useState('');
-  const [formArgs, setFormArgs] = useState('');
-  const [formCwd, setFormCwd] = useState('');
-  const [formDescription, setFormDescription] = useState('');
-  const [formAutoApprove, setFormAutoApprove] = useState(true);
-  const [savingProfile, setSavingProfile] = useState(false);
-
   useEffect(() => {
-    if (!auxiliaryPanel) return;
+    if (!auxiliaryPanel || acpDiffDocked) return;
     const previousFocus = document.activeElement;
     const panel = auxiliaryPanelRef.current;
     panel?.querySelector<HTMLElement>('[data-panel-close]')?.focus();
@@ -375,10 +351,11 @@ export default function AcpWorkspaceSurface() {
       document.removeEventListener('keydown', handleKeyDown);
       if (previousFocus instanceof HTMLElement && previousFocus.isConnected) previousFocus.focus();
     };
-  }, [auxiliaryPanel]);
+  }, [acpDiffDocked, auxiliaryPanel]);
 
   useEffect(() => {
     if (auxiliaryPanel === 'details' && !activeSession) setAuxiliaryPanel(null);
+    if (auxiliaryPanel !== 'executors') setPresetRequest(null);
   }, [activeSession, auxiliaryPanel]);
 
   useEffect(() => {
@@ -405,110 +382,15 @@ export default function AcpWorkspaceSurface() {
     }
   }, [agents, launchAgentId, selectedAcpAgentId]);
 
+  const handleSelectAgent = useCallback((agentId: string) => {
+    setLaunchAgentId(agentId);
+    setSelectedAcpAgentId(agentId);
+  }, [setSelectedAcpAgentId]);
+
   const applyPresetTemplate = useCallback((preset: AcpAgentPreset) => {
-    const tpl = ACP_PRESET_TEMPLATES.find((item) => item.preset === preset);
-    setEditingAgentId(null);
-    setFormPreset(preset);
-    setFormName(tpl?.name || t('agent.acpPreset.custom.name'));
-    setFormCommand(tpl?.command || '');
-    setFormArgs((tpl?.args || []).join(' '));
-    setFormCwd('');
-    setFormDescription(tpl?.description || '');
-    setFormAutoApprove(tpl?.defaultAutoApproveSafeReads ?? true);
-    setShowProfileEditor(true);
+    setPresetRequest({ preset, seq: Date.now() });
     setAuxiliaryPanel('executors');
-  }, [t]);
-
-  const openEditProfile = useCallback((agent: AcpAgentProfile) => {
-    setEditingAgentId(agent.id);
-    setFormPreset((agent.preset as AcpAgentPreset) || 'custom');
-    setFormName(agent.name);
-    setFormCommand(agent.command);
-    setFormArgs(agent.args.join(' '));
-    setFormCwd(agent.cwd || '');
-    setFormDescription(agent.description || '');
-    setFormAutoApprove(agent.autoApproveSafeReads);
-    setShowProfileEditor(true);
   }, []);
-
-  const handleSaveProfile = useCallback(async () => {
-    const name = formName.trim();
-    const command = formCommand.trim();
-    if (!name || !command) {
-      setActionNotice(t('agent.acpSurface.notice.fillNameAndCommand'));
-      return;
-    }
-    setSavingProfile(true);
-    setActionNotice(null);
-    try {
-      const args = formArgs
-        .trim()
-        .split(/\s+/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const saved = await upsertAgent({
-        id: editingAgentId,
-        name,
-        preset: formPreset,
-        command,
-        args,
-        cwd: formCwd.trim() || null,
-        description: formDescription.trim() || null,
-        enabled: true,
-        autoApproveSafeReads: formAutoApprove,
-      });
-      setLaunchAgentId(saved.id);
-      setSelectedAcpAgentId(saved.id);
-      setShowProfileEditor(false);
-      setEditingAgentId(null);
-      toast.success(t('agent.acpSurface.toast.savedClient', { name: saved.name }));
-    } catch (err) {
-      setActionNotice(
-        t('agent.acpSurface.notice.saveFailed', { error: err instanceof Error ? err.message : String(err) }),
-      );
-    } finally {
-      setSavingProfile(false);
-    }
-  }, [
-    editingAgentId,
-    formArgs,
-    formAutoApprove,
-    formCommand,
-    formCwd,
-    formDescription,
-    formName,
-    formPreset,
-    setSelectedAcpAgentId,
-    t,
-    upsertAgent,
-  ]);
-
-  const handleAdoptCandidate = useCallback(
-    async (candidate: AcpDiscoveredCandidate) => {
-      setActionNotice(null);
-      try {
-        const saved = await upsertAgent({
-          name: candidate.name,
-          preset: candidate.preset,
-          command: candidate.resolvedPath || candidate.command,
-          args: candidate.args,
-          enabled: true,
-          autoApproveSafeReads: true,
-          description: candidate.version
-            ? t('agent.acp.notes.detectedWithVersion', { version: candidate.version })
-            : t('agent.acp.notes.detected'),
-        });
-        setLaunchAgentId(saved.id);
-        setSelectedAcpAgentId(saved.id);
-        toast.success(t('agent.acpSurface.toast.adoptedClient', { name: saved.name }));
-      } catch (err) {
-        setActionNotice(
-          t('agent.acpSurface.notice.adoptFailed', { error: err instanceof Error ? err.message : String(err) }),
-        );
-      }
-    },
-    [setSelectedAcpAgentId, t, upsertAgent],
-  );
 
   const handleAdoptAll = useCallback(async () => {
     setAdoptingAll(true);
@@ -532,7 +414,7 @@ export default function AcpWorkspaceSurface() {
   }, [adoptAllDiscoveredAgents, setSelectedAcpAgentId, t]);
 
   const handleResumeDiscoveredSession = useCallback(
-    async (item: DiscoveredLocalSession) => {
+    async (item: DiscoveredLocalSession, handoffConfirmed = false) => {
       setResumingLocalId(item.nativeSessionId);
       setActionNotice(null);
       try {
@@ -545,7 +427,7 @@ export default function AcpWorkspaceSurface() {
           sourcePath: item.sourcePath,
           sourceScope: item.sourceScope,
           executionProfileId: item.executionProfileId,
-          handoffConfirmed: nativeStoppedConfirmed,
+          handoffConfirmed,
         });
         setAuxiliaryPanel(null);
       } catch (err) {
@@ -556,7 +438,7 @@ export default function AcpWorkspaceSurface() {
         setResumingLocalId(null);
       }
     },
-    [nativeStoppedConfirmed, resumeLocalSession, t],
+    [resumeLocalSession, t],
   );
 
   const handlePromoteDiscoveredSession = useCallback(async (item: DiscoveredLocalSession) => {
@@ -703,9 +585,46 @@ export default function AcpWorkspaceSurface() {
     [activeSession?.streamingText],
   );
 
-  const completedPlanCount = activeSession
-    ? activeSession.plan.filter((item) => item.status === 'completed').length
-    : 0;
+  const renderAcpTerminal = (docked: boolean) => activeSession?.workspaceRoot?.trim() ? (
+    <ButlerTerminalDrawer
+      workspaceRoot={activeSession.workspaceRoot}
+      open={acpTerminalOpen}
+      docked={docked}
+      handoffTabsRef={acpTerminalHandoffRef}
+      onToggleDock={() => toggleAcpDock('terminal', docked ? 'overlay' : 'split')}
+      initialCommand={acpPtyCommandSpec}
+      onQuoteSelection={(selected) => {
+        const block = '```\n' + selected + '\n```';
+        setComposerText((prev) => (prev.trimEnd() ? `${prev.trimEnd()}\n\n${block}\n` : `${block}\n`));
+        requestAnimationFrame(() => acpTextareaRef.current?.focus());
+      }}
+      onResumeInChat={(handoff) => {
+        if (handoff.recentOutput.trim()) {
+          const header = handoff.command
+            ? `已从终端（${handoff.command}）切回 ACP 会话，以下是近期终端输出上下文：`
+            : '已从内置终端切回 ACP 会话，以下是近期终端输出上下文：';
+          const block = `${header}\n\`\`\`\n${handoff.recentOutput.trim()}\n\`\`\`\n`;
+          setComposerText((prev) => (prev.trimEnd() ? `${prev.trimEnd()}\n\n${block}` : block));
+        }
+        requestAnimationFrame(() => acpTextareaRef.current?.focus());
+      }}
+      onClose={closeAcpTerminal}
+    />
+  ) : null;
+
+  const renderAcpDiff = (docked: boolean) => activeSession?.workspaceRoot?.trim() ? (
+    <WorkDiffDrawer
+      workspaceRoot={activeSession.workspaceRoot}
+      open
+      docked={docked}
+      onToggleDock={acpHasWs ? () => toggleAcpDock('diff', docked ? 'overlay' : 'split') : undefined}
+      onClose={closeAcpDiff}
+      onSendReviewToAgent={(promptText) => {
+        setComposerText((prev) => (prev.trimEnd() ? `${prev.trimEnd()}\n\n${promptText}` : promptText));
+        requestAnimationFrame(() => acpTextareaRef.current?.focus());
+      }}
+    />
+  ) : null;
 
   return (
     <div className="rcx-acp-workspace flex h-full min-h-0 flex-col bg-surface-3 text-ink">
@@ -932,387 +851,23 @@ export default function AcpWorkspaceSurface() {
 
       <div className="rcx-acp-stage min-h-0 flex-1">
         {auxiliaryPanel === 'executors' ? (
-          <>
-          <div className="rcx-acp-panel-backdrop" onClick={() => setAuxiliaryPanel(null)} aria-hidden="true" />
-          <aside
-            ref={auxiliaryPanelRef}
-            id="acp-executor-management"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="acp-executor-management-title"
-            className="rcx-acp-panel rcx-acp-manager min-h-0 flex-col border-l border-line bg-surface-2 shadow-card"
-          >
-          <div className="flex shrink-0 items-center justify-between border-b border-line px-4 py-3">
-            <div>
-              <h2 id="acp-executor-management-title" className="text-sm font-semibold text-ink">{t('agent.acpSurface.executors.title')}</h2>
-              <p className="mt-1 text-xs text-ink-3">{t('agent.acpSurface.executors.subtitle', { adopted: agents.length, discovered: discovered.length })}</p>
-            </div>
-            <button type="button" data-panel-close aria-label={t('agent.acpSurface.executors.closeAria')} onClick={() => setAuxiliaryPanel(null)} className="rounded-lg p-1.5 text-ink-3 hover:bg-fill-hover hover:text-ink"><X size={16} /></button>
-          </div>
-          <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-3.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={discovering || discoveringLocalSessions}
-                onClick={() => { void discoverLocalAgents(); void discoverLocalSessions(); }}
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-surface-4 px-2.5 text-xs text-ink-2 hover:bg-fill-hover disabled:opacity-50"
-              >
-                {discovering || discoveringLocalSessions ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
-                <span>{t('agent.acpSurface.executors.rescanBtn')}</span>
-              </button>
-              {unadoptedCount > 0 ? (
-                <button type="button" disabled={adoptingAll} onClick={() => void handleAdoptAll()} className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-3 text-xs font-medium text-white hover:bg-primary-hover disabled:opacity-50">
-                  {adoptingAll ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
-                  <span>{t('agent.acpSurface.executors.adoptAllCountBtn', { count: unadoptedCount })}</span>
-                </button>
-              ) : null}
-              <button type="button" onClick={() => applyPresetTemplate('custom')} className="inline-flex h-8 items-center gap-1 rounded-lg border border-line bg-surface-4 px-2.5 text-xs text-ink-2 hover:bg-fill-hover">
-                <Plus size={13} /><span>{t('agent.acpSurface.executors.addCustomBtn')}</span>
-              </button>
-            </div>
-          {/* 快捷新增 / 编辑抽屉卡 */}
-          {showProfileEditor ? (
-            <section className="rounded-2xl border border-primary/35 bg-surface-4 p-3.5 shadow-card">
-              <div className="mb-2.5 flex items-center justify-between">
-                <h2 className="text-xs font-semibold text-ink">
-                  {editingAgentId ? t('agent.acpSurface.executors.editFormTitle') : t('agent.acpSurface.executors.addFormTitle')}
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowProfileEditor(false);
-                    setEditingAgentId(null);
-                  }}
-                  className="text-xs text-ink-3 hover:text-ink"
-                >
-                  {t('common.cancel')}
-                </button>
-              </div>
-              <div className="mb-2.5 flex flex-wrap gap-1">
-                {ACP_PRESET_TEMPLATES.map((tpl) => (
-                  <button
-                    key={tpl.preset}
-                    type="button"
-                    onClick={() => {
-                      setFormPreset(tpl.preset);
-                      if (!editingAgentId) {
-                        setFormName(tpl.name);
-                        setFormCommand(tpl.command);
-                        setFormArgs(tpl.args.join(' '));
-                        setFormDescription(tpl.description);
-                        setFormAutoApprove(tpl.defaultAutoApproveSafeReads);
-                      }
-                    }}
-                    className={`rounded-full border px-2 py-0.5 text-2xs transition ${
-                      formPreset === tpl.preset
-                        ? 'border-primary/40 bg-primary/15 font-medium text-primary'
-                        : 'border-line bg-surface-2 text-ink-3 hover:text-ink'
-                    }`}
-                  >
-                    {tpl.name}
-                  </button>
-                ))}
-              </div>
-              <div className="space-y-2 text-xs">
-                <input
-                  value={formName}
-                  onChange={(e) => setFormName(e.target.value)}
-                  placeholder={t('agent.acpSurface.executors.namePlaceholder')}
-                  className="h-8 w-full rounded-lg border border-line bg-surface-2 px-2.5 text-xs text-ink outline-none focus:border-primary"
-                />
-                <input
-                  value={formCommand}
-                  onChange={(e) => setFormCommand(e.target.value)}
-                  placeholder={t('agent.acpSurface.executors.commandPlaceholder')}
-                  className="h-8 w-full rounded-lg border border-line bg-surface-2 px-2.5 font-mono text-xs text-ink outline-none focus:border-primary"
-                />
-                <input
-                  value={formArgs}
-                  onChange={(e) => setFormArgs(e.target.value)}
-                  placeholder={t('agent.acpSurface.executors.argsPlaceholder')}
-                  className="h-8 w-full rounded-lg border border-line bg-surface-2 px-2.5 font-mono text-xs text-ink outline-none focus:border-primary"
-                />
-                <input
-                  value={formCwd}
-                  onChange={(e) => setFormCwd(e.target.value)}
-                  placeholder={t('agent.acpSurface.executors.cwdPlaceholder')}
-                  className="h-8 w-full rounded-lg border border-line bg-surface-2 px-2.5 text-xs text-ink outline-none focus:border-primary"
-                />
-                <input
-                  value={formDescription}
-                  onChange={(e) => setFormDescription(e.target.value)}
-                  placeholder={t('agent.acpSurface.executors.descPlaceholder')}
-                  className="h-8 w-full rounded-lg border border-line bg-surface-2 px-2.5 text-xs text-ink outline-none focus:border-primary"
-                />
-                <label className="flex items-center gap-2 text-xs text-ink-2">
-                  <input
-                    type="checkbox"
-                    checked={formAutoApprove}
-                    onChange={(e) => setFormAutoApprove(e.target.checked)}
-                    className="rounded border-line"
-                  />
-                  {t('agent.acpSurface.executors.autoApproveReads')}
-                </label>
-                <button
-                  type="button"
-                  disabled={savingProfile}
-                  onClick={() => void handleSaveProfile()}
-                  className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-primary text-xs font-medium text-white shadow-raise transition hover:bg-primary-hover disabled:opacity-50"
-                >
-                  {savingProfile ? <Loader2 size={13} className="animate-spin" /> : null}
-                  {t('agent.acpSurface.executors.saveProfileBtn')}
-                </button>
-              </div>
-            </section>
-          ) : null}
-
-          {/* Section 1: 发现本机 Agent */}
-          <section className="space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-ink-2">
-                {t('agent.acpSurface.discovered.heading', { count: discovered.length })}
-              </span>
-              {unadoptedCount > 0 ? (
-                <button
-                  type="button"
-                  disabled={adoptingAll}
-                  onClick={() => void handleAdoptAll()}
-                  className="text-xs font-medium text-primary hover:underline disabled:opacity-50"
-                >
-                  {t('agent.acpSurface.discovered.adoptAllBtn')}
-                </button>
-              ) : null}
-            </div>
-
-            {discovering && discovered.length === 0 ? (
-              <div className="flex items-center gap-2 rounded-xl border border-line bg-surface-4 p-3 text-xs text-ink-3 shadow-raise">
-                <Loader2 size={13} className="animate-spin text-primary" />
-                <span>{t('agent.acpSurface.discovered.scanning')}</span>
-              </div>
-            ) : discovered.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-line bg-surface-3/60 p-3 text-xs text-ink-3">
-                {t('agent.acpSurface.discovered.empty')}
-              </div>
-            ) : (
-              <div className="space-y-1.5">
-                {discovered.map((cand) => {
-                  const transportKind = resolveTransportKind(cand.preset, cand.args);
-                  const transport = t(transportKind === 'bridge' ? 'agent.acpPreset.transport.bridge' : 'agent.acpPreset.transport.native');
-                  return (
-                    <div
-                      key={`${cand.preset}-${cand.command}`}
-                      className="flex items-center justify-between gap-2 rounded-xl border border-line bg-surface-4 p-2.5 shadow-raise"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="truncate text-xs font-semibold text-ink">
-                            {cand.name}
-                          </span>
-                          <span
-                            className={`rounded-full px-1.5 py-0.5 text-2xs font-medium ${
-                              transportKind === 'native'
-                                ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                                : 'bg-primary/10 text-primary'
-                            }`}
-                          >
-                            {transport}
-                          </span>
-                        </div>
-                        <div className="mt-0.5 truncate font-mono text-xs text-ink-3">
-                          {cand.version || cand.resolvedPath || cand.command}
-                        </div>
-                      </div>
-                      {cand.alreadyRegistered ? (
-                        <span className="shrink-0 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-2xs font-medium text-emerald-700 dark:text-emerald-300">
-                          {t('agent.acpSurface.discovered.adoptedBadge')}
-                        </span>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => void handleAdoptCandidate(cand)}
-                          className="shrink-0 rounded-lg bg-primary px-2.5 py-1 text-xs font-medium text-white shadow-raise transition hover:bg-primary-hover"
-                        >
-                          {t('agent.acpSurface.discovered.adoptBtn')}
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </section>
-
-          {/* Section 2: 已接入客户端 */}
-          <section className="space-y-2 border-t border-line/70 pt-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-ink-2">
-                {t('agent.acpSurface.adopted.heading', { count: agents.length })}
-              </span>
-              {loading ? <Loader2 size={12} className="animate-spin text-ink-3" /> : null}
-            </div>
-            {agents.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-line bg-surface-3/60 p-3 text-xs text-ink-3">
-                {t('agent.acpSurface.adopted.empty')}
-              </div>
-            ) : (
-              <div className="space-y-1.5">
-                {agents.map((agent) => {
-                  const probe = probes[agent.id];
-                  const selected = launchAgentId === agent.id;
-                  const transportKind = resolveTransportKind(agent.preset, agent.args);
-                  const transport = t(transportKind === 'bridge' ? 'agent.acpPreset.transport.bridge' : 'agent.acpPreset.transport.native');
-                  return (
-                    <div
-                      key={agent.id}
-                      onClick={() => {
-                        setLaunchAgentId(agent.id);
-                        setSelectedAcpAgentId(agent.id);
-                      }}
-                      className={`group cursor-pointer rounded-xl border p-2.5 transition ${
-                        selected
-                          ? 'border-primary/45 bg-surface-4 shadow-card ring-1 ring-primary/25'
-                          : 'border-line bg-surface-4 shadow-raise hover:border-line-hover'
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <span
-                              className={`h-2 w-2 shrink-0 rounded-full ${
-                                probe
-                                  ? probe.ready
-                                    ? 'bg-emerald-500'
-                                    : 'bg-rose-500'
-                                  : agent.enabled
-                                    ? 'bg-primary'
-                                    : 'bg-ink-4'
-                              }`}
-                            />
-                            <span className="truncate text-xs font-semibold text-ink">
-                              {agent.name}
-                            </span>
-                            <span className="rounded-full border border-line bg-surface-2 px-1.5 py-0.5 text-2xs text-ink-3">
-                              {transport}
-                            </span>
-                          </div>
-                          <div className="mt-1 truncate pl-3.5 font-mono text-xs text-ink-3">
-                            {probe?.version || agent.command}
-                          </div>
-                        </div>
-                        <div
-                          className="flex shrink-0 items-center gap-0.5 opacity-75 transition-opacity group-hover:opacity-100"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <button
-                            type="button"
-                            title={t('agent.acpSurface.adopted.probeTitle')}
-                            onClick={() => void probeAgent(agent.id)}
-                            className="rounded-md p-1 text-ink-3 hover:bg-fill-hover hover:text-ink"
-                          >
-                            <Activity size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            title={t('common.edit')}
-                            onClick={() => openEditProfile(agent)}
-                            className="rounded-md p-1 text-ink-3 hover:bg-fill-hover hover:text-ink"
-                          >
-                            <Pencil size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            title={t('common.delete')}
-                            onClick={() => void removeAgent(agent.id)}
-                            className="rounded-md p-1 text-ink-3 hover:bg-rose-500/10 hover:text-rose-600"
-                          >
-                            <Trash2 size={12} />
-                          </button>
-                        </div>
-                      </div>
-
-                      {probe && !probe.ready ? (
-                        <div className="mt-1.5 pl-3.5 text-xs text-rose-700 dark:text-rose-300">
-                          {probe.reason || t('agent.acpSurface.adopted.executableMissing')}
-                        </div>
-                      ) : null}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </section>
-
-          {/* Section 4: 本机历史会话 */}
-          <section className="space-y-2 border-t border-line/70 pt-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-ink-2">
-                {t('agent.acpSurface.localHistory.heading', { count: externalLocalSessions.length })}
-              </span>
-              {discoveringLocalSessions ? (
-                <Loader2 size={12} className="animate-spin text-ink-3" />
-              ) : null}
-            </div>
-            {externalLocalSessions.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-line bg-surface-3/60 p-3 text-xs text-ink-3">
-                {t('agent.acpSurface.localHistory.empty')}
-              </div>
-            ) : (
-              <div className="space-y-1.5">
-                {externalLocalSessions.slice(0, 8).map((item) => {
-                  const busy = resumingLocalId === item.nativeSessionId;
-                  return (
-                    <button
-                      key={`${item.provider}:${item.sourceScope ?? 'default'}:${item.nativeSessionId}`}
-                      type="button"
-                      disabled={busy}
-                      onClick={() => {
-                        setNativeStoppedConfirmed(false);
-                        setNativePreview({ item, messages: [], loading: true, error: null });
-                        void acpLocalSessionMessages({ provider: item.provider, sessionId: item.nativeSessionId, sourcePath: item.sourcePath, sourceScope: item.sourceScope, limit: 24 }).then((messages) => {
-                          setNativePreview((current) => current?.item === item ? { item, messages, loading: false, error: null } : current);
-                        }).catch((error: unknown) => setNativePreview((current) => current?.item === item ? { ...current, loading: false, error: t('agent.acpSurface.localHistory.readError', { error: error instanceof Error ? error.message : String(error) }) } : current));
-                      }}
-                      className="w-full rounded-xl border border-line bg-surface-4 p-2.5 text-left transition hover:border-primary/40 disabled:opacity-60"
-                    >
-                      <div className="flex items-center justify-between gap-1.5">
-                        <span className="truncate text-xs font-semibold text-ink">
-                          {item.title}
-                        </span>
-                        <span className="shrink-0 rounded-full bg-primary/10 px-1.5 py-0.5 text-2xs font-medium text-primary">
-                          {providerDisplayLabel(item.provider)}
-                        </span>
-                      </div>
-                      <div className="mt-1 flex items-center justify-between gap-2 text-xs text-ink-3">
-                        <span className="truncate font-mono">
-                          {basenameOfPath(item.workspaceRoot, t)}
-                        </span>
-                        <span>{item.runtimeStatus === 'running' ? t('agent.acpSurface.localHistory.runningReadonly') : item.runtimeStatus === 'unknown' ? t('agent.acpSurface.localHistory.unknownReadonly') : formatSessionTime(item.updatedAt, locale)}</span>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-            {nativePreview ? (
-              <div className="space-y-2 rounded-xl border border-line bg-surface-4 p-3 text-xs" data-testid="native-session-preview">
-                <div className="font-semibold text-ink">{nativePreview.item.title}</div>
-                <div className="break-all font-mono text-ink-3">{nativePreview.item.workspaceRoot}</div>
-                <div className="break-all text-ink-3">{t('agent.acpSurface.localHistory.sourceLine', { scope: nativePreview.item.sourceScope ?? t('agent.acpSurface.localHistory.defaultLocalSource') })}</div>
-                <div className="max-h-56 space-y-2 overflow-y-auto">
-                  {nativePreview.loading ? <p className="text-ink-3">{t('agent.acpSurface.localHistory.loadingTranscript')}</p> : nativePreview.error ? <p className="text-rose-600" role="alert">{nativePreview.error}</p> : nativePreview.messages.length ? nativePreview.messages.map((message) => <p key={message.id} className="whitespace-pre-wrap break-words text-ink-2">{message.role === 'user' ? t('agent.acpSurface.localHistory.youPrefix') : t('agent.acpSurface.localHistory.agentPrefix')}{message.text}</p>) : <p className="text-ink-3">{t('agent.acpSurface.localHistory.noReadableMessages')}</p>}
-                </div>
-                {nativePreview.item.provider === 'codex' ? <>
-                  <p className="text-ink-3">{t('agent.acpSurface.localHistory.codexConfirmHint')}</p>
-                  <label className="flex items-start gap-2 text-ink-2"><input type="checkbox" checked={nativeStoppedConfirmed} onChange={(event) => setNativeStoppedConfirmed(event.target.checked)} />{t('agent.acpSurface.localHistory.codexConfirmCheckbox')}</label>
-                  <button type="button" disabled={!nativeStoppedConfirmed || Boolean(resumingLocalId)} onClick={() => void handleResumeDiscoveredSession(nativePreview.item)} className="rounded-lg bg-primary px-3 py-1.5 font-medium text-white disabled:opacity-50">{t('agent.acpSurface.localHistory.resumeOriginalBtn')}</button>
-                </> : <p className="text-ink-3">{t('agent.acpSurface.localHistory.readonlyOnlyHint')}</p>}
-                <button type="button" onClick={() => setNativePreview(null)} className="ml-2 text-ink-3">{t('agent.acpSurface.localHistory.closePreviewBtn')}</button>
-              </div>
-            ) : null}
-          </section>
-          </div>
-          </aside>
-          </>
+          <AcpExecutorManagerDrawer
+            panelRef={auxiliaryPanelRef}
+            launchAgentId={launchAgentId}
+            externalLocalSessions={externalLocalSessions}
+            unadoptedCount={unadoptedCount}
+            adoptingAll={adoptingAll}
+            resumingLocalId={resumingLocalId}
+            presetRequest={presetRequest}
+            onSelectAgent={handleSelectAgent}
+            onAdoptAll={handleAdoptAll}
+            onResumeDiscoveredSession={handleResumeDiscoveredSession}
+            onActionNotice={setActionNotice}
+            onClose={() => {
+              setPresetRequest(null);
+              setAuxiliaryPanel(null);
+            }}
+          />
         ) : null}
 
         <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-surface-3">
@@ -1652,6 +1207,22 @@ export default function AcpWorkspaceSurface() {
           ) : (
             <div className="flex min-h-0 flex-1 flex-col">
               <div className="flex min-h-0 flex-1">
+                <ButlerSplitStage
+                  workspaceKey={splitKey}
+                  dockMode={acpSplitActive ? 'split' : 'overlay'}
+                  secondaryKind={acpDiffDocked && !acpTerminalDocked ? 'diff' : 'terminal'}
+                  secondaryTitle={t(acpDiffDocked && !acpTerminalDocked ? 'agent.splitWorkbench.pane.diff' : 'agent.splitWorkbench.pane.terminal')}
+                  onUndock={() => toggleAcpDock('terminal', 'overlay')}
+                  onCloseSecondary={() => { if (acpTerminalDocked) closeAcpTerminal(); if (acpDiffDocked) closeAcpDiff(); }}
+                  onCloseTab={handleCloseAcpSplitTab}
+                  renderPane={(tab) => (
+                    tab.kind === 'diff'
+                      ? (acpDiffDocked ? renderAcpDiff(true) : null)
+                      : tab.kind === 'terminal'
+                        ? (acpTerminalDocked ? renderAcpTerminal(true) : null)
+                        : null
+                  )}
+                  primary={
                 <div className="rcx-acp-conversation flex min-h-0 min-w-0 flex-1 flex-col">
                   {/* 权限审批请求卡片队列 */}
                   {activeSession.pendingPermissions.length > 0 ? (
@@ -1829,29 +1400,7 @@ export default function AcpWorkspaceSurface() {
                   </div>
 
                   {/* 底部悬浮 Composer Dock */}
-                  {acpTerminalOpen && activeSession.workspaceRoot?.trim() && isTauriRuntime() ? (
-                    <ButlerTerminalDrawer
-                      workspaceRoot={activeSession.workspaceRoot}
-                      open={acpTerminalOpen}
-                      initialCommand={acpPtyCommandSpec}
-                      onQuoteSelection={(selected) => {
-                        const block = '```\n' + selected + '\n```';
-                        setComposerText((prev) => (prev.trimEnd() ? `${prev.trimEnd()}\n\n${block}\n` : `${block}\n`));
-                        requestAnimationFrame(() => acpTextareaRef.current?.focus());
-                      }}
-                      onResumeInChat={(handoff) => {
-                        if (handoff.recentOutput.trim()) {
-                          const header = handoff.command
-                            ? `已从终端（${handoff.command}）切回 ACP 会话，以下是近期终端输出上下文：`
-                            : '已从内置终端切回 ACP 会话，以下是近期终端输出上下文：';
-                          const block = `${header}\n\`\`\`\n${handoff.recentOutput.trim()}\n\`\`\`\n`;
-                          setComposerText((prev) => (prev.trimEnd() ? `${prev.trimEnd()}\n\n${block}` : block));
-                        }
-                        requestAnimationFrame(() => acpTextareaRef.current?.focus());
-                      }}
-                      onClose={() => setAcpTerminalOpen(false)}
-                    />
-                  ) : null}
+                  {acpTerminalOpen && !acpTerminalDocked && acpHasWs ? renderAcpTerminal(false) : null}
                   <div className="rcx-acp-composer shrink-0 px-6 pb-[18px] pt-2.5">
                     {activeSession.workspaceRoot?.trim() && isTauriRuntime() ? (
                       <div className="mx-auto max-w-[760px]">
@@ -2079,294 +1628,25 @@ export default function AcpWorkspaceSurface() {
                     </div>
                   </div>
                 </div>
+                  }
+                />
 
-                {auxiliaryPanel === 'diff' && activeSession.workspaceRoot?.trim() ? (
+                {auxiliaryPanel === 'diff' && !acpDiffDocked && activeSession.workspaceRoot?.trim() ? (
                   <>
-                    <div className="rcx-acp-panel-backdrop" onClick={() => setAuxiliaryPanel(null)} aria-hidden="true" />
-                    <div className="rcx-acp-panel flex min-h-0 flex-col">
-                      <WorkDiffDrawer
-                        workspaceRoot={activeSession.workspaceRoot}
-                        open
-                        onClose={() => setAuxiliaryPanel(null)}
-                        onSendReviewToAgent={(promptText) => {
-                          setComposerText((prev) => (prev.trimEnd() ? `${prev.trimEnd()}\n\n${promptText}` : promptText));
-                          requestAnimationFrame(() => acpTextareaRef.current?.focus());
-                        }}
-                      />
-                    </div>
+                    <div className="rcx-acp-panel-backdrop" onClick={closeAcpDiff} aria-hidden="true" />
+                    <div className="rcx-acp-panel flex min-h-0 flex-col">{renderAcpDiff(false)}</div>
                   </>
                 ) : null}
 
                 {auxiliaryPanel === 'details' ? (
-                  <>
-                  <div className="rcx-acp-panel-backdrop" onClick={() => setAuxiliaryPanel(null)} aria-hidden="true" />
-                  <aside
-                    ref={auxiliaryPanelRef}
-                    id="acp-task-details"
-                    role="dialog"
-                    aria-modal="true"
-                    aria-labelledby="acp-task-details-title"
-                    className="rcx-acp-panel rcx-acp-inspector flex min-h-0 flex-col border-l border-line bg-surface-2 shadow-card"
-                  >
-                    <div className="flex shrink-0 items-center justify-between border-b border-line px-4 py-3">
-                      <h2 id="acp-task-details-title" className="text-sm font-semibold text-ink">{t('agent.acpSurface.details.title')}</h2>
-                      <button type="button" data-panel-close aria-label={t('agent.acpSurface.details.closeAria')} onClick={() => setAuxiliaryPanel(null)} className="rounded-lg p-1.5 text-ink-3 hover:bg-fill-hover hover:text-ink"><X size={16} /></button>
-                    </div>
-                    {activeSession.modes && activeSession.modes.availableModes.length > 0 ? (
-                      <div className="shrink-0 border-b border-line px-4 py-3">
-                        <h3 className="mb-2 text-xs font-medium text-ink-2">{t('agent.acpSurface.details.executionPermissions')}</h3>
-                        <div className="flex flex-wrap gap-1.5">
-                          {activeSession.modes.availableModes.map((mode) => (
-                            <button
-                              key={mode.id}
-                              type="button"
-                              title={mode.description || mode.name}
-                              aria-pressed={mode.id === activeSession.modes?.currentModeId}
-                              onClick={() => void setMode(activeSession.sessionKey, mode.id)}
-                              className={`rounded-lg border px-2.5 py-1.5 text-xs transition ${mode.id === activeSession.modes?.currentModeId ? 'border-primary/35 bg-primary/10 font-medium text-primary' : 'border-line bg-surface-4 text-ink-3 hover:text-ink'}`}
-                            >
-                              {mode.name}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    ) : null}
-                    <div className="grid shrink-0 grid-cols-4 border-b border-line bg-surface-4/60 text-xs">
-                      <button
-                        type="button"
-                        onClick={() => setInspectorTab('plan')}
-                        className={`flex items-center justify-center gap-1 py-2.5 font-medium transition ${
-                          inspectorTab === 'plan'
-                            ? 'border-b-2 border-primary bg-surface-4 text-primary'
-                            : 'text-ink-3 hover:text-ink'
-                        }`}
-                      >
-                        <ListChecks size={12} />
-                        <span>{t('agent.acpSurface.details.tabPlan')}</span>
-                        {activeSession.plan.length > 0 ? (
-                          <span className="rounded-full bg-fill-2 px-1.5 text-2xs">
-                            {completedPlanCount}/{activeSession.plan.length}
-                          </span>
-                        ) : null}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setInspectorTab('tools')}
-                        className={`flex items-center justify-center gap-1 py-2.5 font-medium transition ${
-                          inspectorTab === 'tools'
-                            ? 'border-b-2 border-primary bg-surface-4 text-primary'
-                            : 'text-ink-3 hover:text-ink'
-                        }`}
-                      >
-                        <Wrench size={12} />
-                        <span>{t('agent.acpSurface.details.tabTools')}</span>
-                        {activeSession.toolCalls.length > 0 ? (
-                          <span className="rounded-full bg-fill-2 px-1.5 text-2xs">
-                            {activeSession.toolCalls.length}
-                          </span>
-                        ) : null}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setInspectorTab('report')}
-                        className={`flex items-center justify-center gap-1 py-2.5 font-medium transition ${
-                          inspectorTab === 'report'
-                            ? 'border-b-2 border-primary bg-surface-4 text-primary'
-                            : 'text-ink-3 hover:text-ink'
-                        }`}
-                      >
-                        <FileText size={12} />
-                        <span>{t('agent.acpSurface.details.tabReport')}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setInspectorTab('logs')}
-                        className={`flex items-center justify-center gap-1 py-2.5 font-medium transition ${
-                          inspectorTab === 'logs'
-                            ? 'border-b-2 border-primary bg-surface-4 text-primary'
-                            : 'text-ink-3 hover:text-ink'
-                        }`}
-                      >
-                        <Terminal size={12} />
-                        <span>{t('agent.acpSurface.details.tabLogs')}</span>
-                      </button>
-                    </div>
-
-                    <div className="min-h-0 flex-1 overflow-y-auto p-3.5">
-                      {linkedCard ? <p className="mb-3 break-words text-xs text-ink-3">{t('agent.acpSurface.details.linkedWorkLine', { title: linkedCard.title })}</p> : null}
-                      {inspectorTab === 'plan' ? (
-                        activeSession.plan.length === 0 ? (
-                          <div className="rounded-xl border border-dashed border-line bg-surface-4/60 p-4 text-xs text-ink-3">
-                            {t('agent.acpSurface.details.noPlan')}
-                          </div>
-                        ) : (
-                          <div className="space-y-2">
-                            {activeSession.plan.map((entry, idx) => (
-                              <div
-                                key={`${idx}-${entry.content.slice(0, 24)}`}
-                                className="rounded-xl border border-line bg-surface-4 p-3 text-xs shadow-raise"
-                              >
-                                <div className="flex items-start justify-between gap-2">
-                                  <span className="font-medium text-ink">{entry.content}</span>
-                                  <span
-                                    className={`shrink-0 rounded-full border px-2 py-0.5 text-2xs ${
-                                      entry.status === 'completed'
-                                        ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                                        : entry.status === 'in_progress'
-                                          ? 'border-primary/30 bg-primary/10 text-primary'
-                                          : 'border-line bg-surface-2 text-ink-3'
-                                    }`}
-                                  >
-                                    {entry.status === 'completed'
-                                      ? t('agent.acpSurface.details.planCompleted')
-                                      : entry.status === 'in_progress'
-                                        ? t('agent.acpSurface.details.planInProgress')
-                                        : t('agent.acpSurface.details.planPending')}
-                                  </span>
-                                </div>
-                                <div className="mt-1 text-xs text-ink-3">
-                                  {t('agent.acpSurface.details.planPriority', { priority: entry.priority })}
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        )
-                      ) : null}
-
-                      {inspectorTab === 'tools' ? (
-                        activeSession.toolCalls.length === 0 ? (
-                          <div className="rounded-xl border border-dashed border-line bg-surface-4/60 p-4 text-xs text-ink-3">
-                            {t('agent.acpSurface.details.noTools')}
-                          </div>
-                        ) : (
-                          <div className="space-y-2">
-                            {activeSession.toolCalls.map((tool) => {
-                              const open = Boolean(expandedToolIds[tool.toolCallId]);
-                              return (
-                                <div
-                                  key={tool.toolCallId}
-                                  className="rounded-xl border border-line bg-surface-4 p-3 text-xs shadow-raise"
-                                >
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setExpandedToolIds((prev) => ({
-                                        ...prev,
-                                        [tool.toolCallId]: !open,
-                                      }))
-                                    }
-                                    className="flex w-full items-center justify-between gap-2 text-left"
-                                  >
-                                    <div className="min-w-0">
-                                      <div className="truncate font-semibold text-ink">
-                                        {tool.title || tool.toolCallId}
-                                      </div>
-                                      <div className="mt-0.5 text-xs text-ink-3">
-                                        {tool.kind || 'other'} · {tool.status || 'pending'}
-                                      </div>
-                                    </div>
-                                    {open ? (
-                                      <ChevronDown size={14} className="shrink-0 text-ink-3" />
-                                    ) : (
-                                      <ChevronRight size={14} className="shrink-0 text-ink-3" />
-                                    )}
-                                  </button>
-
-                                  {open ? (
-                                    <div className="mt-2 space-y-2 border-t border-line-soft pt-2">
-                                      {tool.locations && tool.locations.length > 0 ? (
-                                        <div className="flex flex-wrap gap-1">
-                                          {tool.locations.map((loc, idx) => (
-                                            <span
-                                              key={`${loc.path}-${idx}`}
-                                              className="rounded border border-line bg-surface-2 px-1.5 py-0.5 font-mono text-xs text-ink-3"
-                                            >
-                                              {loc.path}
-                                              {loc.line ? `:${loc.line}` : ''}
-                                            </span>
-                                          ))}
-                                        </div>
-                                      ) : null}
-
-                                      {tool.content && tool.content.length > 0 ? (
-                                        <div className="space-y-1.5">
-                                          {tool.content.map((block, idx) => {
-                                            if (block.type === 'diff') {
-                                              return (
-                                                <div
-                                                  key={idx}
-                                                  className="rounded-lg border border-line bg-surface-2 p-2 font-mono text-xs"
-                                                >
-                                                  <div className="mb-1 text-ink-2">
-                                                    Diff: {block.path}
-                                                  </div>
-                                                  {block.oldText ? (
-                                                    <pre className="max-h-28 overflow-auto whitespace-pre-wrap text-rose-700 dark:text-rose-300">
-                                                      {block.oldText}
-                                                    </pre>
-                                                  ) : null}
-                                                  <pre className="max-h-32 overflow-auto whitespace-pre-wrap text-emerald-700 dark:text-emerald-300">
-                                                    {block.newText}
-                                                  </pre>
-                                                </div>
-                                              );
-                                            }
-                                            if (block.type === 'terminal') {
-                                              return (
-                                                <div
-                                                  key={idx}
-                                                  className="rounded border border-line bg-surface-2 px-2 py-1 font-mono text-xs text-ink-2"
-                                                >
-                                                  {t('agent.acpSurface.details.terminalOutputId', { id: block.terminalId })}
-                                                </div>
-                                              );
-                                            }
-                                            return (
-                                              <pre
-                                                key={idx}
-                                                className="max-h-32 overflow-auto whitespace-pre-wrap rounded border border-line bg-surface-2 p-2 font-mono text-xs text-ink-2"
-                                              >
-                                                {block.content.type === 'text'
-                                                  ? block.content.text
-                                                  : JSON.stringify(block.content)}
-                                              </pre>
-                                            );
-                                          })}
-                                        </div>
-                                      ) : null}
-                                    </div>
-                                  ) : null}
-                                </div>
-                              );
-                            })}
-                          </div>
-                        )
-                      ) : null}
-
-                      {inspectorTab === 'report' ? (
-                        workflowReport ? (
-                          <WorkflowReportCard report={workflowReport} compact />
-                        ) : (
-                          <div className="rounded-xl border border-dashed border-line bg-surface-4/60 p-4 text-xs text-ink-3">
-                            {t('agent.acpSurface.details.noReport')}
-                          </div>
-                        )
-                      ) : null}
-
-                      {inspectorTab === 'logs' ? (
-                        activeSession.stderrLogs.length === 0 ? (
-                          <div className="rounded-xl border border-dashed border-line bg-surface-4/60 p-4 text-xs text-ink-3">
-                            {t('agent.acpSurface.details.noLogs')}
-                          </div>
-                        ) : (
-                          <pre className="max-h-[420px] overflow-auto whitespace-pre-wrap rounded-xl border border-line bg-surface-4 p-3 font-mono text-xs text-ink-3">
-                            {activeSession.stderrLogs.join('\n')}
-                          </pre>
-                        )
-                      ) : null}
-                    </div>
-                  </aside>
-                  </>
+                  <AcpTaskDetailsDrawer
+                    panelRef={auxiliaryPanelRef}
+                    activeSession={activeSession}
+                    linkedCard={linkedCard}
+                    workflowReport={workflowReport}
+                    onSetMode={setMode}
+                    onClose={() => setAuxiliaryPanel(null)}
+                  />
                 ) : null}
               </div>
             </div>

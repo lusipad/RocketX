@@ -248,6 +248,7 @@ const DSM_FORBIDDEN_RULES = [
       'lib/desktopConfigBackup.ts',
       'lib/externalContinuation.ts',
       'lib/diffReview.ts',
+      'lib/dispatchMailbox.ts',
       'lib/agentAttention.ts',
       'lib/agentHookInstall.ts',
       'lib/agentQuota.ts',
@@ -255,6 +256,9 @@ const DSM_FORBIDDEN_RULES = [
       'lib/orchestrationFence.ts',
       'lib/prChecksFixPrompt.ts',
       'lib/prWatchpoint.ts',
+      'lib/ptyDaemon.ts',
+      'lib/sleepingSessions.ts',
+      'lib/splitLayout.ts',
       'lib/workspaceSetup.ts',
       'stores/ui.ts',
       'stores/toast.ts',
@@ -291,6 +295,7 @@ const DSM_FORBIDDEN_RULES = [
       'stores/downloadHistory.ts',
       'stores/agentAttention.ts',
       'stores/agentQuota.ts',
+      'stores/splitWorkbench.ts',
     ]),
     forbidPrefixes: ['lan/', 'kernel/', 'agent/'],
     forbidExact: new Set(['stores/auth.ts', 'stores/chat.ts', 'stores/workbench.ts', 'stores/workLedger.ts', 'stores/acpAgents.ts', 'stores/codexWorkspace.ts', 'lib/client.ts']),
@@ -423,6 +428,64 @@ export async function scanRustAsyncCommandBlocking(rustRoot = RUST_SOURCE_ROOT) 
   return violations;
 }
 
+/**
+ * Monotonic non-empty, non-comment code-line budgets for giant UI components.
+ * Ratcheted downward after Wave 2 decomposition so regressions fail CI immediately.
+ */
+export const COMPONENT_LINE_BUDGETS = new Map([
+  ['components/WorkKanbanBoard.tsx', 850],
+  ['components/WorkCardPortal.tsx', 990],
+  ['components/ButlerConversation.tsx', 1780],
+  ['components/AcpWorkspaceSurface.tsx', 1660],
+]);
+
+export function countNonEmptyNonCommentLines(source) {
+  let inBlockComment = false;
+  let count = 0;
+  for (const rawLine of source.split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line) continue;
+    if (inBlockComment) {
+      const endIdx = line.indexOf('*/');
+      if (endIdx < 0) continue;
+      line = line.slice(endIdx + 2).trim();
+      inBlockComment = false;
+      if (!line) continue;
+    }
+    while (line.startsWith('/*')) {
+      const endIdx = line.indexOf('*/', 2);
+      if (endIdx < 0) {
+        inBlockComment = true;
+        line = '';
+        break;
+      }
+      line = line.slice(endIdx + 2).trim();
+    }
+    if (!line || line.startsWith('//')) continue;
+    count += 1;
+  }
+  return count;
+}
+
+export async function scanComponentLineBudgets(sourceRoot = WEB_SOURCE_ROOT) {
+  const violations = [];
+  for (const [rel, maxLines] of COMPONENT_LINE_BUDGETS.entries()) {
+    const absPath = join(sourceRoot, rel);
+    if (!existsSync(absPath)) continue;
+    const source = await readFile(absPath, 'utf8');
+    const codeLines = countNonEmptyNonCommentLines(source);
+    if (codeLines > maxLines) {
+      violations.push({
+        file: `apps/web/src/${rel}`,
+        target: `budget <= ${maxLines} code lines (actual ${codeLines})`,
+        layer: 'DP10 组件可维护性行数预算',
+        reason: `${rel} 非空非注释行数 (${codeLines}) 超出单调收紧预算 (${maxLines})，请拆分子组件而非继续膨胀`,
+      });
+    }
+  }
+  return violations;
+}
+
 export async function scanAxiomaticDesignMatrix(
   sourceRoot = WEB_SOURCE_ROOT,
   rustRoot = RUST_SOURCE_ROOT,
@@ -479,10 +542,14 @@ export async function scanAxiomaticDesignMatrix(
   const rustBlockingViolations = await scanRustAsyncCommandBlocking(rustRoot);
   dsmViolations.push(...rustBlockingViolations);
 
+  const lineBudgetViolations = await scanComponentLineBudgets(sourceRoot);
+  dsmViolations.push(...lineBudgetViolations);
+
   return {
     runtimeStaticCycles,
     storeCycles,
     dsmViolations,
+    lineBudgetViolations,
   };
 }
 

@@ -14,6 +14,7 @@ import {
   Terminal,
   XCircle,
 } from 'lucide-react';
+import { useT, type TranslateFn } from '../i18n';
 import {
   formatShortSha256,
   parseExecutionHost,
@@ -36,7 +37,10 @@ export interface WorkspaceSetupCardProps {
   className?: string;
 }
 
-function workspaceKindMeta(kind: WorkspaceKind): {
+function workspaceKindMeta(
+  kind: WorkspaceKind,
+  t: TranslateFn,
+): {
   label: string;
   badgeClass: string;
   Icon: typeof FolderOpen;
@@ -44,19 +48,19 @@ function workspaceKindMeta(kind: WorkspaceKind): {
   switch (kind) {
     case 'git_repo':
       return {
-        label: 'Git 仓库',
+        label: t('agent.workspaceSetup.kind.gitRepo'),
         badgeClass: 'border-primary/25 bg-primary-light text-primary',
         Icon: GitBranch,
       };
     case 'git_worktree':
       return {
-        label: 'Worktree',
+        label: t('agent.workspaceSetup.kind.gitWorktree'),
         badgeClass: 'border-success/30 bg-success/10 text-success',
         Icon: FolderGit2,
       };
     case 'plain_folder':
       return {
-        label: '普通文件夹',
+        label: t('agent.workspaceSetup.kind.plainFolder'),
         badgeClass: 'border-line bg-surface-2 text-ink-2',
         Icon: FolderOpen,
       };
@@ -134,8 +138,9 @@ export function WorkspaceSetupCard({
   onRunPhase,
   className = '',
 }: WorkspaceSetupCardProps) {
+  const t = useT();
   const busy = loading || runningPhase !== null;
-  const kindMeta = inspection ? workspaceKindMeta(inspection.workspaceKind) : null;
+  const kindMeta = inspection ? workspaceKindMeta(inspection.workspaceKind, t) : null;
   const KindIcon = kindMeta?.Icon ?? FolderOpen;
   const hasSetup = (inspection?.setupCommands.length ?? 0) > 0;
   const hasArchive = (inspection?.archiveCommands.length ?? 0) > 0;
@@ -150,7 +155,7 @@ export function WorkspaceSetupCard({
 
   return (
     <section
-      aria-label="工作区环境与初始化脚本"
+      aria-label={t('agent.workspaceSetup.title')}
       className={`rcx-machined-card space-y-3 rounded-2xl border border-line bg-surface-4 p-4 shadow-raise ${className}`.trim()}
     >
       <div className="flex flex-wrap items-start justify-between gap-2">
@@ -158,7 +163,7 @@ export function WorkspaceSetupCard({
           <div className="flex flex-wrap items-center gap-1.5">
             <h3 className="flex items-center gap-1.5 text-xs font-semibold text-ink">
               <Terminal size={14} className="text-ink-2" aria-hidden="true" />
-              <span>工作区环境与脚本</span>
+              <span>{t('agent.workspaceSetup.title')}</span>
             </h3>
             {kindMeta ? (
               <span
@@ -210,7 +215,7 @@ export function WorkspaceSetupCard({
             className={loading ? 'animate-spin' : ''}
             aria-hidden="true"
           />
-          <span>刷新检测</span>
+          <span>{t('agent.workspaceSetup.refreshBtn')}</span>
         </button>
       </div>
 
@@ -232,7 +237,7 @@ export function WorkspaceSetupCard({
         <>
           {inspection.sourcePaths.length > 0 ? (
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-xs text-ink-3">配置来源：</span>
+              <span className="text-xs text-ink-3">{t('agent.workspaceSetup.sourcesLabel')}</span>
               {inspection.sourcePaths.map((src) => (
                 <span
                   key={src}
@@ -257,18 +262,16 @@ export function WorkspaceSetupCard({
 
           {!hasHooks ? (
             <div className="rounded-xl border border-line-soft bg-surface-2 px-3 py-2.5 text-xs text-ink-3">
-              未发现声明式初始化或归档脚本（支持 <code className="font-mono text-ink-2">.rocketx/workspace.json</code>、
-              <code className="font-mono text-ink-2">.devcontainer/devcontainer.json</code>、
-              <code className="font-mono text-ink-2">.cursor/environment.json</code>）。
+              {t('agent.workspaceSetup.emptyHint')}
             </div>
           ) : (
             <div className="space-y-3">
-              <CommandListSection title="初始化脚本" entries={inspection.setupCommands} />
-              <CommandListSection title="归档脚本" entries={inspection.archiveCommands} />
+              <CommandListSection title={t('agent.workspaceSetup.setupSection')} entries={inspection.setupCommands} />
+              <CommandListSection title={t('agent.workspaceSetup.archiveSection')} entries={inspection.archiveCommands} />
 
               {inspection.sharedDirectories.length > 0 ? (
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-xs text-ink-3">共享目录：</span>
+                  <span className="text-xs text-ink-3">{t('agent.workspaceSetup.sharedDirsLabel')}</span>
                   {inspection.sharedDirectories.map((dir) => (
                     <span
                       key={dir}
@@ -296,17 +299,17 @@ export function WorkspaceSetupCard({
                       {inspection.trusted ? (
                         <>
                           <ShieldCheck size={14} className="shrink-0 text-success" aria-hidden="true" />
-                          <span className="text-ink">已通过 SHA-256 信任确认</span>
+                          <span className="text-ink">{t('agent.workspaceSetup.trustVerified')}</span>
                         </>
                       ) : inspection.trustStale ? (
                         <>
                           <ShieldAlert size={14} className="shrink-0 text-danger" aria-hidden="true" />
-                          <span className="text-danger">脚本指纹已变更，原有信任已自动失效</span>
+                          <span className="text-danger">{t('agent.workspaceSetup.trustStale')}</span>
                         </>
                       ) : (
                         <>
                           <ShieldAlert size={14} className="shrink-0 text-warning" aria-hidden="true" />
-                          <span className="text-ink">待确认信任（默认禁止自动执行）</span>
+                          <span className="text-ink">{t('agent.workspaceSetup.trustPending')}</span>
                         </>
                       )}
                     </div>
@@ -333,10 +336,10 @@ export function WorkspaceSetupCard({
                     }`}
                   >
                     {inspection.trusted
-                      ? '撤销信任'
+                      ? t('agent.workspaceSetup.trustRevokeBtn')
                       : inspection.trustStale
-                        ? '重新信任当前指纹'
-                        : '确认信任脚本'}
+                        ? t('agent.workspaceSetup.trustReconfirmBtn')
+                        : t('agent.workspaceSetup.trustConfirmBtn')}
                   </button>
                 </div>
               ) : null}
@@ -361,7 +364,11 @@ export function WorkspaceSetupCard({
                     ) : (
                       <Play size={12} aria-hidden="true" />
                     )}
-                    <span>{runningPhase === 'setup' ? '初始化执行中...' : '一键运行初始化'}</span>
+                    <span>
+                      {runningPhase === 'setup'
+                        ? '初始化执行中...'
+                        : t('agent.workspaceSetup.runSetupBtn')}
+                    </span>
                   </button>
                 ) : null}
 
@@ -377,7 +384,11 @@ export function WorkspaceSetupCard({
                     ) : (
                       <Archive size={12} aria-hidden="true" />
                     )}
-                    <span>{runningPhase === 'archive' ? '归档脚本执行中...' : '运行归档脚本'}</span>
+                    <span>
+                      {runningPhase === 'archive'
+                        ? '归档脚本执行中...'
+                        : t('agent.workspaceSetup.runArchiveBtn')}
+                    </span>
                   </button>
                 ) : null}
 
@@ -401,7 +412,9 @@ export function WorkspaceSetupCard({
                     <XCircle size={14} className="text-danger" aria-hidden="true" />
                   )}
                   <span className="text-ink">
-                    {lastRun.phase === 'setup' ? '初始化脚本' : '归档脚本'}
+                    {lastRun.phase === 'setup'
+                      ? t('agent.workspaceSetup.setupSection')
+                      : t('agent.workspaceSetup.archiveSection')}
                     {lastRun.success ? '执行成功' : lastRun.timedOut ? '执行超时' : '执行失败'}
                   </span>
                   {lastRun.exitCode !== null ? (
@@ -411,7 +424,7 @@ export function WorkspaceSetupCard({
                   ) : null}
                   {lastRun.outputTruncated ? (
                     <span className="inline-flex items-center rounded-full border border-warning/35 bg-warning/10 px-2 py-0.5 text-2xs text-warning">
-                      输出已截断至 32KB
+                      {t('agent.workspaceSetup.outputTruncatedBadge')}
                     </span>
                   ) : null}
                 </div>

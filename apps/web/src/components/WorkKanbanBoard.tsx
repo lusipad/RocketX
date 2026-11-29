@@ -19,7 +19,6 @@ import type {
   WorkCardStage,
   WorkCardWaitState,
   WorkSessionControlMode,
-  NativeWorkCard,
   NativeWorkSessionRecord,
 } from '../platform/desktopCommands';
 import { toast, useToast } from '../stores/toast';
@@ -43,6 +42,7 @@ import WorkSessionImport from './WorkSessionImport';
 import WorkSessionHistoryPreview from './WorkSessionHistoryPreview';
 import NativeWorkCardControls, { canAnswerWorkDecision } from './NativeWorkCardControls';
 import { findWorkResultReply, pendingInvestigation, unresolvedWorkDelivery } from '../lib/nativeWorkResult';
+import { areNativeWorkSnapshotsEqual, nativeObservationKey } from './workSnapshotEquality';
 import { t as rawT, useI18n, type MessageKey, type ResolvedLocale } from '../i18n';
 import { compareLocaleText, formatDate, formatDateTime } from '../i18n/format';
 
@@ -215,17 +215,19 @@ function decisionHeadline(decision: NativeWorkDecision, tFn: typeof rawT = rawT)
   return tFn('agent.kanban.decision.fallback');
 }
 
-function nativeObservationKey(card: NativeWorkCard, session: NativeWorkSessionRecord, eventVersion: number): string {
-  return JSON.stringify([card.id, card.state.requirementsVersion ?? 0, card.state.contentVersion ?? 0,
-    session.id, session.nativeSessionId, session.accountScope, session.sourceScope, session.workspaceRoot,
-    session.updatedAt, session.runtimeStatus, session.controlMode, session.configSnapshotJson, eventVersion]);
-}
-
 type WorkEntry = { id: string; target?: 'evidence' | 'reply'; turnId?: string; sessionId?: string };
 
 export default function WorkKanbanBoard({ initialWork }: { initialWork?: WorkEntry | null } = {}) {
   const { t, locale } = useI18n();
-  const { cards, sessions, links, evidences, actions, loading, hydrated, lastError, hydrate } = useWorkLedger();
+  const cards = useWorkLedger((state) => state.cards);
+  const sessions = useWorkLedger((state) => state.sessions);
+  const links = useWorkLedger((state) => state.links);
+  const evidences = useWorkLedger((state) => state.evidences);
+  const actions = useWorkLedger((state) => state.actions);
+  const loading = useWorkLedger((state) => state.loading);
+  const hydrated = useWorkLedger((state) => state.hydrated);
+  const lastError = useWorkLedger((state) => state.lastError);
+  const hydrate = useWorkLedger((state) => state.hydrate);
   const butlerSidebarCollapsed = useUI((state) => state.butlerSidebarCollapsed);
   const toggleButlerSidebarCollapsed = useUI((state) => state.toggleButlerSidebarCollapsed);
   const [waitFilter, setWaitFilter] = useState<'all' | 'attention' | WorkCardWaitState>('all');
@@ -282,7 +284,7 @@ export default function WorkKanbanBoard({ initialWork }: { initialWork?: WorkEnt
         if (!before || before.observationKey !== observationKey) return previous;
         const next = { ...previous }; delete next[sessionId]; return next;
       }
-      if (before?.observationKey === observationKey && JSON.stringify(before.snapshot) === JSON.stringify(snapshot)) return previous;
+      if (before?.observationKey === observationKey && areNativeWorkSnapshotsEqual(before.snapshot, snapshot)) return previous;
       return { ...previous, [sessionId]: { snapshot, observationKey } };
     });
   }, []);

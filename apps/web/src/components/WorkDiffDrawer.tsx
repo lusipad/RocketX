@@ -12,6 +12,7 @@ import {
   History,
   Loader2,
   MessageSquarePlus,
+  PanelRightClose,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -67,6 +68,8 @@ export interface WorkDiffDrawerProps {
   workspaceRoot: string;
   open: boolean;
   onClose: () => void;
+  docked?: boolean;
+  onToggleDock?: () => void;
   defaultBranchName?: string;
   linkedIssue?: LinkedGitHubIssue | null;
   onWorkspaceChanged?: () => void;
@@ -88,6 +91,8 @@ export default function WorkDiffDrawer({
   workspaceRoot,
   open,
   onClose,
+  docked = false,
+  onToggleDock,
   defaultBranchName,
   linkedIssue = null,
   onWorkspaceChanged,
@@ -170,18 +175,6 @@ export default function WorkDiffDrawer({
     void refreshAll(selectedCheckpointId);
   }, [open, workspaceRoot, selectedCheckpointId, refreshAll]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
-
   const filteredFiles = useMemo(() => {
     const files = diff?.files ?? [];
     const q = fileFilter.trim().toLowerCase();
@@ -202,7 +195,7 @@ export default function WorkDiffDrawer({
   const commentSummary = useMemo(() => summarizeDiffComments(comments), [comments]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || docked) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !activeCommentTarget) {
         event.preventDefault();
@@ -211,7 +204,7 @@ export default function WorkDiffDrawer({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeCommentTarget, onClose, open]);
+  }, [activeCommentTarget, docked, onClose, open]);
 
   if (!open) return null;
 
@@ -245,7 +238,7 @@ export default function WorkDiffDrawer({
     setComments((prev) => prev.map((item) => (item.sentAt == null ? { ...item, sentAt } : item)));
     onSendReviewToAgent(formatted);
     toast.success(t('agent.diff.reviewSentToast', { count: sentCount }));
-    onClose();
+    if (!docked) onClose();
   };
 
   const handleOpenFileInEditor = async (relativePath: string) => {
@@ -307,7 +300,7 @@ export default function WorkDiffDrawer({
       const prompt = buildPrChecksFixPrompt(bundle);
       onSendReviewToAgent(prompt);
       toast.success(t('agent.diff.fixPrCiLoadedToast', { number: num, count: bundle.failedChecks.length }));
-      onClose();
+      if (!docked) onClose();
     } catch (err) {
       toast.error(err, t('agent.diff.actionFailed'));
     } finally {
@@ -407,7 +400,11 @@ export default function WorkDiffDrawer({
   return (
     <aside
       aria-label={t('agent.diff.drawerAria')}
-      className="flex h-full w-full max-w-[760px] shrink-0 flex-col border-l border-line-strong bg-surface-2 shadow-pop"
+      className={
+        docked
+          ? 'flex h-full w-full min-h-0 flex-col bg-surface-2'
+          : 'flex h-full w-full max-w-[760px] shrink-0 flex-col border-l border-line-strong bg-surface-2 shadow-pop'
+      }
     >
       {/* Top Bar */}
       <header className="flex h-[52px] min-h-[52px] items-center justify-between gap-2 border-b border-line px-3">
@@ -460,6 +457,17 @@ export default function WorkDiffDrawer({
           >
             {loading ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
           </button>
+          {onToggleDock ? (
+            <button
+              type="button"
+              onClick={onToggleDock}
+              aria-label={docked ? t('agent.splitWorkbench.undockToOverlay') : t('agent.splitWorkbench.dockToSplit')}
+              title={docked ? t('agent.splitWorkbench.undockToOverlay') : t('agent.splitWorkbench.dockToSplit')}
+              className="flex h-7 w-7 items-center justify-center rounded-md text-ink-3 hover:bg-fill-hover hover:text-ink"
+            >
+              {docked ? <PanelRightClose size={14} aria-hidden="true" /> : <Columns2 size={14} aria-hidden="true" />}
+            </button>
+          ) : null}
           <button
             type="button"
             onClick={onClose}
@@ -474,7 +482,7 @@ export default function WorkDiffDrawer({
 
       {/* Zero-Pollution Checkpoint Strip */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-surface-2 px-3 py-2 text-xs">
-        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
           <History size={13} className="shrink-0 text-ink-3" aria-hidden="true" />
           <label htmlFor="rcx-checkpoint-select" className="sr-only">{t('agent.diff.checkpointSelectAria')}</label>
           <select
@@ -484,7 +492,7 @@ export default function WorkDiffDrawer({
               setSelectedCheckpointId(e.target.value);
               setConfirmRevertId(null);
             }}
-            className="min-w-0 max-w-[260px] flex-1 rounded border border-line bg-surface-3 px-2 py-1 text-xs text-ink outline-none focus:border-primary"
+            className="min-w-[140px] max-w-[260px] flex-1 rounded border border-line bg-surface-3 px-2 py-1 text-xs text-ink outline-none focus:border-primary"
           >
             <option value="working">{t('agent.diff.workingTreeOption')}</option>
             {checkpoints.map((cp) => (
@@ -497,7 +505,7 @@ export default function WorkDiffDrawer({
             type="button"
             disabled={busy}
             onClick={handleSaveCheckpoint}
-            className="inline-flex items-center gap-1 rounded border border-line bg-surface-3 px-2 py-1 text-xs text-ink-2 hover:bg-fill-hover hover:text-ink disabled:opacity-50"
+            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-line bg-surface-3 px-2 py-1 text-xs text-ink-2 hover:bg-fill-hover hover:text-ink disabled:opacity-50"
           >
             <Plus size={12} aria-hidden="true" />
             {t('agent.diff.saveCheckpointBtn')}
@@ -505,7 +513,7 @@ export default function WorkDiffDrawer({
         </div>
         {selectedCheckpointId !== 'working' ? (
           confirmRevertId === selectedCheckpointId ? (
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <span className="text-warning">{t('agent.diff.revertSafetyNote')}</span>
               <button
                 type="button"
@@ -529,14 +537,14 @@ export default function WorkDiffDrawer({
               type="button"
               disabled={busy}
               onClick={() => setConfirmRevertId(selectedCheckpointId)}
-              className="inline-flex items-center gap-1 rounded border border-warning/40 bg-warning/10 px-2 py-1 text-xs font-medium text-warning hover:bg-warning/20 disabled:opacity-50"
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-warning/40 bg-warning/10 px-2 py-1 text-xs font-medium text-warning hover:bg-warning/20 disabled:opacity-50"
             >
               <RotateCcw size={12} aria-hidden="true" />
               {t('agent.diff.revertCheckpointBtn')}
             </button>
           )
         ) : (
-          <div className="flex items-center gap-1">
+          <div className="flex flex-wrap items-center gap-1">
             <button
               type="button"
               disabled={busy}
@@ -823,9 +831,15 @@ export default function WorkDiffDrawer({
       ) : null}
 
       {/* Main Split Body: File List + Diff Hunks */}
-      <div className="flex min-h-0 flex-1 flex-col md:flex-row">
+      <div className={docked ? 'flex min-h-0 flex-1 flex-col' : 'flex min-h-0 flex-1 flex-col md:flex-row'}>
         {/* File sidebar */}
-        <div className="flex max-h-48 w-full shrink-0 flex-col border-b border-line bg-surface-2 md:max-h-none md:w-56 md:border-b-0 md:border-r">
+        <div
+          className={
+            docked
+              ? 'flex max-h-[132px] w-full shrink-0 flex-col overflow-y-auto border-b border-line bg-surface-2'
+              : 'flex max-h-48 w-full shrink-0 flex-col border-b border-line bg-surface-2 md:max-h-none md:w-56 md:border-b-0 md:border-r'
+          }
+        >
           <div className="flex items-center gap-1 border-b border-line p-2">
             <input
               type="search"
@@ -896,7 +910,7 @@ export default function WorkDiffDrawer({
         </div>
 
         {/* Diff viewer */}
-        <div className="min-h-0 flex-1 overflow-y-auto bg-surface p-3">
+        <div className="w-full min-h-0 flex-1 overflow-y-auto bg-surface p-3">
           {!activeFile ? (
             <div className="flex h-full items-center justify-center text-xs text-ink-3">
               {loading ? t('agent.diff.loading') : t('agent.diff.selectFileHint')}

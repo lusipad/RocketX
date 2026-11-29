@@ -26,6 +26,7 @@ import { Fragment, useEffect, useMemo, useState } from 'react';
 import type { AgentSessionStatus } from '../agent/session';
 import { openCodexNewThread, openCodexSurface } from '../agent/codexTransfer';
 import { useI18n, type MessageKey, type TranslateFn } from '../i18n';
+import { isAttentionUnread } from '../lib/agentAttention';
 import { getServerBase, isTauriRuntime } from '../lib/client';
 import { pinyinMatch, usePinyinReady } from '../lib/pinyin';
 import { openDesktopDialog } from '../platform/desktopDialog';
@@ -51,9 +52,46 @@ import { toast } from '../stores/toast';
 import { useUI } from '../stores/ui';
 import { useWorkLedger } from '../stores/workLedger';
 import ButlerProjectConfigDialog, { type ButlerProjectConfigPatch } from './ButlerProjectConfigDialog';
+import ButlerQuotaQuickPill from './ButlerQuotaQuickPill';
 import { ConfirmDialog } from './Dialog';
 
 const THREAD_PREVIEW_LIMIT = 5;
+const RECENT_DONE_WINDOW_MS = 24 * 60 * 60 * 1_000;
+
+type FoldedSignalBucket = 'needs_you' | 'working' | 'done';
+
+const SIGNAL_PRIORITY: Record<FoldedSignalBucket, number> = {
+  needs_you: 3,
+  working: 2,
+  done: 1,
+};
+
+function foldSignalBucket(
+  current: FoldedSignalBucket | undefined,
+  incoming: FoldedSignalBucket | null | undefined,
+): FoldedSignalBucket | undefined {
+  if (!incoming) return current;
+  if (!current || SIGNAL_PRIORITY[incoming] > SIGNAL_PRIORITY[current]) {
+    return incoming;
+  }
+  return current;
+}
+
+function signalDotClass(bucket: FoldedSignalBucket): string {
+  if (bucket === 'needs_you') {
+    return 'h-2 w-2 shrink-0 self-center rounded-full bg-amber-500 animate-pulse motion-reduce:animate-none';
+  }
+  if (bucket === 'working') {
+    return 'h-2 w-2 shrink-0 self-center rounded-full bg-sky-500/80';
+  }
+  return 'h-2 w-2 shrink-0 self-center rounded-full bg-emerald-500';
+}
+
+function signalBucketTitle(bucket: FoldedSignalBucket, t: TranslateFn): string {
+  if (bucket === 'needs_you') return t('agent.attention.bucketNeedsYou');
+  if (bucket === 'working') return t('agent.attention.bucketWorking');
+  return t('agent.attention.bucketDone');
+}
 
 const HOSTED_SESSION_STATUS_KEYS: Record<AgentSessionStatus, MessageKey> = {
   starting: 'butler.history.hosted.status.starting',
@@ -121,7 +159,12 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
   const models = useCodexWorkspace((state) => state.models);
   const selectedModel = useCodexWorkspace((state) => state.selectedModel);
   const activeModel = models.find((model) => model.model === selectedModel || model.id === selectedModel);
-  const activeCardCount = useWorkLedger((state) => state.cards.filter((c) => !c.done).length);
+  const workCards = useWorkLedger((state) => state.cards);
+  const workSessions = useWorkLedger((state) => state.sessions);
+  const activeCardCount = useMemo(
+    () => workCards.filter((card) => !card.done).length,
+    [workCards],
+  );
   const acpSessions = useAcpAgents((state) => state.sessions);
   const cognitionInsights = useButlerCognition((state) => state.insights);
   const pendingInsightCount = cognitionInsights.filter((i) => i.status === 'unread' && i.level !== 'silent_log').length;
@@ -146,6 +189,8 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
   const [searchOpen, setSearchOpen] = useState(false);
   const [openingCodex, setOpeningCodex] = useState(false);
   const liveAttentionSignals = useAgentAttention((state) => state.liveSignals);
+  const attentionReadWatermarks = useAgentAttention((state) => state.readWatermarks);
+  const attentionManualUnreadIds = useAgentAttention((state) => state.manualUnreadIds);
   const attentionDrawerOpen = useAgentAttention((state) => state.drawerOpen);
   const toggleAttentionDrawer = useAgentAttention((state) => state.toggleDrawer);
   const liveAttentionCount = useMemo(
@@ -242,6 +287,160 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
     path,
     personalThreads.filter((thread) => workspaceKey(thread.cwd) === workspaceKey(path)).length,
   ])), [hostingProjectPaths, personalThreads, systemWorkspaceRoots]);
+  const foldedSignals = useMemo(() => {
+    const byWorkspace = new Map<string, FoldedSignalBucket>();
+    const byThread = new Map<string, FoldedSignalBucket>();
+    const recentDoneCutoff = Date.now() - RECENT_DONE_WINDOW_MS;
+
+    const foldWorkspace = (rawPath: string | null | undefined, bucket: FoldedSignalBucket | null) => {
+      if (!rawPath || !bucket) return;
+      const key = workspaceKey(rawPath);
+      if (!key) return;
+      const next = foldSignalBucket(byWorkspace.get(key), bucket);
+      if (next) byWorkspace.set(key, next);
+    };
+
+    const foldThread = (threadId: string | null | undefined, bucket: FoldedSignalBucket | null) => {
+      if (!threadId || !bucket) return;
+      const next = foldSignalBucket(byThread.get(threadId), bucket);
+      if (next) byThread.set(threadId, next);
+    };
+
+    const envKeyById = new Map<string, string>();
+    const workspaceKeyByLabel = new Map<string, string>();
+    for (const path of [...systemWorkspaceRoots, ...hostingProjectPaths]) {
+      const key = workspaceKey(path);
+      if (!key) continue;
+      workspaceKeyByLabel.set(workspaceName(path).toLowerCase(), key);
+    }
+    for (const env of environments) {
+      const key = workspaceKey(env.path);
+      if (!key) continue;
+      envKeyById.set(env.id, key);
+      if (env.name?.trim()) {
+        workspaceKeyByLabel.set(env.name.trim().toLowerCase(), key);
+      }
+    }
+
+    const sessionsByCardId = new Map<string, typeof workSessions>();
+    for (const session of workSessions) {
+      if (!session.todoId) continue;
+      const list = sessionsByCardId.get(session.todoId);
+      if (list) list.push(session);
+      else sessionsByCardId.set(session.todoId, [session]);
+    }
+
+    for (const signal of Object.values(liveAttentionSignals)) {
+      let bucket: FoldedSignalBucket | null = null;
+      if (signal.bucket === 'needs_you') {
+        bucket = 'needs_you';
+      } else if (signal.bucket === 'working') {
+        bucket = 'working';
+      } else if (signal.bucket === 'done') {
+        const unread = isAttentionUnread({
+          ...signal,
+          manualUnread: Boolean(attentionManualUnreadIds[signal.id]),
+          readAt: attentionReadWatermarks[signal.id] ?? null,
+        });
+        if (unread) bucket = 'done';
+      }
+      if (!bucket) continue;
+      foldWorkspace(signal.workspaceRoot, bucket);
+      foldThread(signal.targetId, bucket);
+    }
+
+    for (const card of workCards) {
+      const linkedSessions = sessionsByCardId.get(card.id) ?? [];
+      let bucket: FoldedSignalBucket | null = null;
+      if (
+        !card.done
+        && card.state.stage !== 'done'
+        && ['waiting_input', 'waiting_approval', 'blocked'].includes(card.state.waitState)
+      ) {
+        bucket = 'needs_you';
+      } else if (
+        !card.done
+        && (
+          card.state.stage === 'in_progress'
+          || card.state.stage === 'verifying'
+          || card.state.waitState === 'waiting_external'
+        )
+      ) {
+        bucket = 'working';
+      } else if (
+        (card.done || card.state.stage === 'done')
+        && (
+          card.state.lastVerifiedAt != null
+          || (card.updatedAt ?? card.createdAt ?? 0) >= recentDoneCutoff
+        )
+      ) {
+        bucket = 'done';
+      }
+      if (!bucket) continue;
+
+      for (const session of linkedSessions) {
+        foldThread(session.nativeSessionId, bucket);
+        foldWorkspace(session.workspaceRoot, bucket);
+      }
+      if (card.state.environmentId) {
+        const envKey = envKeyById.get(card.state.environmentId);
+        if (envKey) {
+          const next = foldSignalBucket(byWorkspace.get(envKey), bucket);
+          if (next) byWorkspace.set(envKey, next);
+        }
+      }
+      if (card.state.projectKey?.trim()) {
+        const matchedKey = workspaceKeyByLabel.get(card.state.projectKey.trim().toLowerCase());
+        if (matchedKey) {
+          const next = foldSignalBucket(byWorkspace.get(matchedKey), bucket);
+          if (next) byWorkspace.set(matchedKey, next);
+        }
+      }
+    }
+
+    for (const session of Object.values(acpSessions)) {
+      const acpBucket: FoldedSignalBucket | null = session.pendingPermissions.length > 0
+        ? 'needs_you'
+        : session.status === 'running'
+          ? 'working'
+          : null;
+      foldWorkspace(session.workspaceRoot, acpBucket);
+    }
+
+    for (const thread of personalThreads) {
+      const runtimeState = threadStates[thread.id];
+      const threadWaiting = runtimeState?.status === 'waiting-input';
+      const threadRunning = runtimeState
+        ? ['connecting', 'running', 'waiting-input'].includes(runtimeState.status)
+          || Boolean(runtimeState.activeTurnId)
+        : thread.status.type === 'active' || (thread.id === activeThreadId && Boolean(activeTurnId));
+      const runtimeBucket: FoldedSignalBucket | null = threadWaiting
+        ? 'needs_you'
+        : threadRunning
+          ? 'working'
+          : null;
+      if (runtimeBucket) {
+        foldThread(thread.id, runtimeBucket);
+        foldWorkspace(thread.cwd, runtimeBucket);
+      }
+    }
+
+    return { byWorkspace, byThread };
+  }, [
+    acpSessions,
+    activeThreadId,
+    activeTurnId,
+    attentionManualUnreadIds,
+    attentionReadWatermarks,
+    environments,
+    hostingProjectPaths,
+    liveAttentionSignals,
+    personalThreads,
+    systemWorkspaceRoots,
+    threadStates,
+    workCards,
+    workSessions,
+  ]);
   const visibleThreads = useMemo(() => {
     const normalized = query.trim();
     if (!normalized) return currentWorkspaceThreads;
@@ -346,6 +545,14 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
               || Boolean(runtimeState.activeTurnId)
             : thread.status.type === 'active' || (selected && Boolean(activeTurnId));
           const waiting = runtimeState?.status === 'waiting-input';
+          const directBucket = foldedSignals.byThread.get(thread.id);
+          const signalBucket = directBucket
+            ?? (selected ? foldedSignals.byWorkspace.get(workspaceKey(thread.cwd)) : undefined);
+          const signalTitle = signalBucket
+            ? (waiting ? t('butler.history.statusWaiting') : signalBucketTitle(signalBucket, t))
+            : running
+              ? t('butler.history.statusRunning')
+              : undefined;
           const title = threadTitle(thread.name, thread.preview, t);
           return (
             <li key={thread.id} className="codex-native-thread-row">
@@ -375,11 +582,22 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
                     aria-current={selected ? 'page' : undefined}
                   >
                     <span
-                      className={`butler-conversation-history-status ${running ? 'is-running' : ''}`}
-                      title={waiting ? t('butler.history.statusWaiting') : running ? t('butler.history.statusRunning') : undefined}
+                      className={signalBucket ? signalDotClass(signalBucket) : `butler-conversation-history-status ${running ? 'is-running' : ''}`}
+                      data-attention-bucket={signalBucket}
+                      title={signalTitle}
                     />
                     <span className="butler-conversation-history-title">{title}</span>
-                    <time dateTime={new Date(thread.updatedAt * 1_000).toISOString()}>{ageLabel(thread.updatedAt, t)}</time>
+                    <span className="inline-flex shrink-0 items-center gap-1.5">
+                      {signalBucket === 'needs_you' ? (
+                        <span
+                          className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-2xs font-medium text-amber-600 dark:text-amber-400"
+                          title={t('agent.attention.bucketNeedsYou')}
+                        >
+                          {t('agent.attention.buttonLabel')}
+                        </span>
+                      ) : null}
+                      <time dateTime={new Date(thread.updatedAt * 1_000).toISOString()}>{ageLabel(thread.updatedAt, t)}</time>
+                    </span>
                   </button>
                   <div className="codex-native-thread-actions">
                     <button
@@ -1001,6 +1219,7 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
         {visibleProjectEntries.map((entry, index) => {
           const active = entry.path === workspaceRoot;
           const expanded = active && collapsedWorkspace !== entry.path;
+          const workspaceBucket = foldedSignals.byWorkspace.get(workspaceKey(entry.path));
           return (
             <Fragment key={entry.path}>
               {index === firstHostingProjectIndex ? (
@@ -1020,7 +1239,17 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
                       ? <Loader2 size={14} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
                       : <FolderOpen size={14} aria-hidden="true" />}
                     <span title={entry.tooltipPath}>{entry.kind === 'hosting' && !findEnvironmentByPath(environments, entry.path)?.enabled ? t('butler.history.projectDisabled', { label: entry.label }) : entry.label}</span>
-                    <small>{threadCounts.get(entry.path) ?? 0}</small>
+                    <small className="inline-flex items-center gap-1.5">
+                      {workspaceBucket ? (
+                        <i
+                          aria-hidden="true"
+                          className={signalDotClass(workspaceBucket)}
+                          data-attention-bucket={workspaceBucket}
+                          title={signalBucketTitle(workspaceBucket, t)}
+                        />
+                      ) : null}
+                      {threadCounts.get(entry.path) ?? 0}
+                    </small>
                   </button>
                   {entry.configurable ? (
                     <div className="butler-codex-workspace-actions">
@@ -1057,7 +1286,17 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
         })}
       </div>
 
-      <div className="border-t border-line px-2.5 py-2">
+      <div className="space-y-1.5 border-t border-line px-2.5 py-2">
+        {desktopRuntime ? (
+          <ButlerQuotaQuickPill
+            className="w-full min-w-0"
+            placement="top"
+            onOpenSettings={() => {
+              setModule('settings');
+              onNavigate?.();
+            }}
+          />
+        ) : null}
         <button
           type="button"
           onClick={() => {

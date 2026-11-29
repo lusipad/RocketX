@@ -14,6 +14,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { useT, type TranslateFn } from '../i18n';
 import {
   buildHookPreviewSnippet,
   CLAUDE_MANAGED_HOOK_EVENTS,
@@ -86,16 +87,19 @@ function healthBadgeStyle(level: ReturnType<typeof summarizeHookInstallHealth>['
   }
 }
 
-function healthBadgeLabel(level: ReturnType<typeof summarizeHookInstallHealth>['level']): string {
+function healthBadgeLabel(
+  level: ReturnType<typeof summarizeHookInstallHealth>['level'],
+  t: TranslateFn,
+): string {
   switch (level) {
     case 'ready':
-      return '全部就绪';
+      return t('agent.hooksSetup.statusReady');
     case 'partial':
-      return '部分已配';
+      return t('agent.hooksSetup.statusPartial');
     case 'error':
-      return '需修复';
+      return t('agent.hooksSetup.statusError');
     default:
-      return '未配置';
+      return t('agent.hooksSetup.statusNone');
   }
 }
 
@@ -110,6 +114,7 @@ export default function AgentHooksSetupModal({
   onUninstall,
   onPretrust,
 }: AgentHooksSetupModalProps) {
+  const t = useT();
   const [expandedPreview, setExpandedPreview] = useState<string | null>(null);
   const dialogRef = useDialogBehavior(onClose, open);
 
@@ -137,7 +142,7 @@ export default function AgentHooksSetupModal({
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
-        aria-label="外部 CLI 状态回调与工作区预信任"
+        aria-label={t('agent.hooksSetup.title')}
         tabIndex={-1}
         style={{ width: 640, maxWidth: 'calc(100vw - 2rem)' }}
         className="flex max-h-[82vh] flex-col overflow-hidden rounded-2xl border border-line-strong bg-surface-2 shadow-pop"
@@ -149,13 +154,13 @@ export default function AgentHooksSetupModal({
             </div>
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-base font-semibold text-ink">外部 CLI 状态回调与工作区预信任</h2>
+                <h2 className="text-base font-semibold text-ink">{t('agent.hooksSetup.title')}</h2>
                 <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-2xs font-medium ${healthBadgeStyle(health.level)}`}>
-                  {healthBadgeLabel(health.level)}
+                  {healthBadgeLabel(health.level, t)}
                 </span>
               </div>
               <p className="mt-1 text-xs leading-relaxed text-ink-3">
-                仅合并 RocketX 托管条目，完整保留你原有的用户配置并自动备份；在 RocketX 之外直接运行命令行时零干扰。
+                {t('agent.hooksSetup.subtitle')}
               </p>
             </div>
           </div>
@@ -164,7 +169,7 @@ export default function AgentHooksSetupModal({
               type="button"
               onClick={() => void onRefresh()}
               disabled={busy}
-              aria-label="刷新回调配置状态"
+              aria-label={t('common.refresh')}
               className="flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-surface-4 text-ink-2 transition hover:bg-fill-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
             >
               <RefreshCw size={14} className={busy ? 'animate-spin' : ''} />
@@ -172,7 +177,7 @@ export default function AgentHooksSetupModal({
             <button
               type="button"
               onClick={onClose}
-              aria-label="关闭窗口"
+              aria-label={t('common.close')}
               className="flex h-8 w-8 items-center justify-center rounded-lg text-ink-2 transition hover:bg-fill-hover hover:text-ink"
             >
               <X size={16} />
@@ -186,7 +191,7 @@ export default function AgentHooksSetupModal({
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2 text-xs font-medium text-ink">
                   <FolderCheck size={15} className="shrink-0 text-primary" />
-                  <span>当前工作区预信任</span>
+                  <span>{t('agent.hooksSetup.pretrustSection')}</span>
                 </div>
                 {resolvedWorkspace ? (
                   <>
@@ -211,7 +216,11 @@ export default function AgentHooksSetupModal({
                   className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-primary/30 bg-primary-light px-3 text-xs font-medium text-primary transition hover:bg-primary hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {busy ? <Loader2 size={13} className="animate-spin" /> : <ShieldCheck size={14} />}
-                  <span>{canPretrustAll ? '一键预信任目录' : '目录均已信任'}</span>
+                  <span>
+                    {canPretrustAll
+                      ? t('agent.hooksSetup.pretrustAllBtn')
+                      : t('agent.hooksSetup.pretrustedAll')}
+                  </span>
                 </button>
               )}
             </div>
@@ -241,7 +250,7 @@ export default function AgentHooksSetupModal({
                         {item.error ? (
                           <span className="inline-flex items-center gap-1 rounded-full border border-danger/25 bg-danger/10 px-2 py-0.5 text-2xs font-medium text-danger">
                             <ShieldAlert size={11} />
-                            配置异常
+                            {t('agent.hooksSetup.statusError')}
                           </span>
                         ) : item.installed ? (
                           <span className="inline-flex items-center gap-1 rounded-full border border-success/25 bg-success/10 px-2 py-0.5 text-2xs font-medium text-success">
@@ -250,11 +259,11 @@ export default function AgentHooksSetupModal({
                           </span>
                         ) : item.partial ? (
                           <span className="inline-flex items-center rounded-full border border-warning/25 bg-warning/10 px-2 py-0.5 text-2xs font-medium text-warning">
-                            部分配置 ({item.installedEvents.length}/{item.expectedEvents.length})
+                            {t('agent.hooksSetup.statusPartial')} ({item.installedEvents.length}/{item.expectedEvents.length})
                           </span>
                         ) : (
                           <span className="inline-flex items-center rounded-full border border-line bg-fill-2 px-2 py-0.5 text-2xs font-medium text-ink-3">
-                            未配置
+                            {t('agent.hooksSetup.statusNone')}
                           </span>
                         )}
 
@@ -296,7 +305,11 @@ export default function AgentHooksSetupModal({
                         className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-3 text-xs font-medium text-white transition hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         {busy && <Loader2 size={12} className="animate-spin" />}
-                        <span>{item.installed ? '重新同步' : '安装回调'}</span>
+                        <span>
+                          {item.installed
+                            ? t('agent.hooksSetup.resyncBtn')
+                            : t('agent.hooksSetup.installBtn')}
+                        </span>
                       </button>
 
                       {(item.installed || item.partial) && (
@@ -307,7 +320,7 @@ export default function AgentHooksSetupModal({
                           className="inline-flex h-8 items-center gap-1 rounded-lg border border-line bg-surface-3 px-2.5 text-xs text-ink-2 transition hover:border-danger/35 hover:text-danger disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           <Trash2 size={12} />
-                          <span>卸载托管项</span>
+                          <span>{t('agent.hooksSetup.uninstallBtn')}</span>
                         </button>
                       )}
 
@@ -357,7 +370,11 @@ export default function AgentHooksSetupModal({
                       className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-ink-2 transition hover:bg-fill-hover hover:text-ink"
                     >
                       <Code2 size={13} />
-                      <span>{previewOpen ? '收起配置预览' : '查看合并预览'}</span>
+                      <span>
+                        {previewOpen
+                          ? t('agent.hooksSetup.previewHide')
+                          : t('agent.hooksSetup.previewShow')}
+                      </span>
                       {previewOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
                     </button>
                   </div>
@@ -385,14 +402,14 @@ export default function AgentHooksSetupModal({
               className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-3.5 text-xs font-medium text-white transition hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
             >
               {busy && <Loader2 size={12} className="animate-spin" />}
-              <span>一键安装全部</span>
+              <span>{t('agent.hooksSetup.installAllBtn')}</span>
             </button>
             <button
               type="button"
               onClick={onClose}
               className="h-8 rounded-lg border border-line bg-surface-4 px-3.5 text-xs font-medium text-ink-2 transition hover:bg-fill-hover hover:text-ink"
             >
-              关闭
+              {t('common.close')}
             </button>
           </div>
         </footer>
