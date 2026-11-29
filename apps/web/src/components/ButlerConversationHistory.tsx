@@ -2,6 +2,7 @@ import {
   Archive,
   ArrowLeft,
   ArrowUpRight,
+  Bell,
   Blocks,
   Bot,
   CalendarClock,
@@ -40,6 +41,7 @@ import {
 } from '../stores/agentEnvironments';
 import { useAuth } from '../stores/auth';
 import { useAcpAgents } from '../stores/acpAgents';
+import { useAgentAttention } from '../stores/agentAttention';
 import { useButlerCognition } from '../stores/butlerCognition';
 import { resolveButlerAccountScope } from '../stores/butlerMemory';
 import { useChat } from '../stores/chat';
@@ -143,6 +145,15 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
   const [query, setQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const [openingCodex, setOpeningCodex] = useState(false);
+  const liveAttentionSignals = useAgentAttention((state) => state.liveSignals);
+  const attentionDrawerOpen = useAgentAttention((state) => state.drawerOpen);
+  const toggleAttentionDrawer = useAgentAttention((state) => state.toggleDrawer);
+  const liveAttentionCount = useMemo(
+    () => Object.values(liveAttentionSignals).filter((item) => item.bucket === 'needs_you').length,
+    [liveAttentionSignals],
+  );
+  const needsYouBadgeCount = acpAttentionCount + liveAttentionCount;
+
   const [menuThreadId, setMenuThreadId] = useState<string | null>(null);
   const [renamingThreadId, setRenamingThreadId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
@@ -728,6 +739,27 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
           </div>
         </div>
         <div className="flex items-center gap-0.5">
+          <button
+            type="button"
+            aria-label={t('agent.attention.drawerTitle')}
+            aria-expanded={attentionDrawerOpen}
+            title={`${t('agent.attention.drawerTitle')} (Alt+Shift+N)`}
+            onClick={() => toggleAttentionDrawer()}
+            className={`relative flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
+              attentionDrawerOpen
+                ? 'bg-fill-active text-ink'
+                : needsYouBadgeCount > 0
+                  ? 'text-warning hover:bg-fill-hover'
+                  : 'text-ink-3 hover:bg-fill-hover hover:text-ink'
+            }`}
+          >
+            <Bell size={14} aria-hidden="true" />
+            {needsYouBadgeCount > 0 ? (
+              <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-warning px-1 text-2xs font-semibold tabular-nums text-white">
+                {needsYouBadgeCount > 9 ? '9+' : needsYouBadgeCount}
+              </span>
+            ) : null}
+          </button>
           <button
             type="button"
             aria-label={t(searchOpen ? 'butler.history.closeSearchAria' : 'butler.history.openSearchAria')}

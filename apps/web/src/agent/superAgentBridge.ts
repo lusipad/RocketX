@@ -16,6 +16,13 @@ import { actionStopReason, createMessageWatermarks, createWorkSupervisor, runWor
 import { getServerBase, rest } from '../lib/client';
 import { desktopNotify } from '../lib/notify';
 import { workContextPathKey } from '../lib/workContext';
+import {
+  assertDispatchDepthAllowed,
+  evaluateBaseDrift,
+  hasLifecycleAuthority,
+  type BaseDriftEvaluation,
+  type LifecycleAuthorityToken,
+} from '../lib/orchestrationFence';
 import { isNativeHostAction, isNativeHostSession, isNativeHostWork, nativeHostControlReason } from '../lib/nativeWorkOwnership';
 import { isTauri } from '../lib/http';
 import { captureButlerRuntimeAccountContext } from '../platform/butlerAccountReady';
@@ -1130,6 +1137,11 @@ export interface ExecuteSuperAgentDispatchOptions {
   repoRootOverride?: string;
   preferredRuntime?: 'codex' | 'pi' | 'acp';
   acpAgentId?: string;
+  dispatchDepth?: number;
+  commitsBehind?: number;
+  allowStaleBase?: boolean;
+  expectedAuthority?: LifecycleAuthorityToken;
+  candidateAuthority?: LifecycleAuthorityToken;
 }
 
 export interface ExecuteSuperAgentDispatchResult {
@@ -1137,7 +1149,36 @@ export interface ExecuteSuperAgentDispatchResult {
   action: NativeDispatchActionRecord;
   session?: NativeWorkSessionRecord;
   worktree?: NativeManagedWorktreeInfo;
+  baseDrift?: BaseDriftEvaluation;
   error?: string;
+}
+
+export interface SuperAgentDispatchPreflightResult {
+  depth: number;
+  baseDrift: BaseDriftEvaluation | null;
+}
+
+/**
+ * Validates nested worker dispatch depth (`NESTED_WORKER_MAX_DEPTH = 4`) and optional
+ * git base-drift (`DISPATCH_STALE_THRESHOLD = 20`) prior to creating or running a dispatch.
+ */
+export function validateSuperAgentDispatchPreflight(input: {
+  dispatchDepth?: number;
+  commitsBehind?: number | null;
+  allowStaleBase?: boolean;
+}): SuperAgentDispatchPreflightResult {
+  const depth = input.dispatchDepth ?? 0;
+  assertDispatchDepthAllowed(depth);
+  let baseDrift: BaseDriftEvaluation | null = null;
+  if (typeof input.commitsBehind === 'number' && Number.isFinite(input.commitsBehind)) {
+    baseDrift = evaluateBaseDrift(input.commitsBehind);
+    if (baseDrift.stale && !input.allowStaleBase) {
+      throw new Error(
+        baseDrift.message ?? `当前分支落后基线 ${baseDrift.commitsBehind} 个提交，已拦截派发。`,
+      );
+    }
+  }
+  return { depth, baseDrift };
 }
 
 function buildBranchNameForCard(card: NativeWorkCard): string {
@@ -1203,8 +1244,50 @@ export async function executeSuperAgentDispatch(
   }
   const stopReason = actionStopReason(card, action, Date.now());
   if (stopReason) return { ok: false, action, error: stopReason };
-  let spec: { workspaceRoot?: string; repoRootOverride?: string; isolateWorktree?: boolean } = {};
+  let spec: {
+    workspaceRoot?: string;
+    repoRootOverride?: string;
+    isolateWorktree?: boolean;
+    dispatchDepth?: number;
+    nestedDepth?: number;
+    commitsBehind?: number;
+    baseDriftCommits?: number;
+    allowStaleBase?: boolean;
+  } = {};
   try { spec = JSON.parse(action.specJson); } catch { /* 版本门禁会拒绝无效快照。 */ }
+  const dispatchDepth = options.dispatchDepth ?? spec.dispatchDepth ?? spec.nestedDepth ?? 0;
+  const commitsBehind = options.commitsBehind ?? spec.commitsBehind ?? spec.baseDriftCommits;
+  const allowStaleBase = options.allowStaleBase ?? spec.allowStaleBase ?? false;
+  let preflightDrift: BaseDriftEvaluation | null = null;
+  try {
+    const preflight = validateSuperAgentDispatchPreflight({
+      dispatchDepth,
+      commitsBehind,
+      allowStaleBase,
+    });
+    preflightDrift = preflight.baseDrift;
+  } catch (error) {
+    const drift = typeof commitsBehind === 'number' && Number.isFinite(commitsBehind)
+      ? evaluateBaseDrift(commitsBehind)
+      : undefined;
+    return {
+      ok: false,
+      action,
+      ...(drift ? { baseDrift: drift } : {}),
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+  if (
+    options.expectedAuthority &&
+    (!options.candidateAuthority ||
+      !hasLifecycleAuthority(options.expectedAuthority, options.candidateAuthority))
+  ) {
+    return {
+      ok: false,
+      action,
+      error: '派发执行权令牌校验未通过，已拦截过期重试或非持有方写入。',
+    };
+  }
   const target = ledger.sessions.find((s) => s.id === action.sessionId);
   // 续发沿用原会话目录，写入锁必须与实际投递目录一致；覆盖值只用于新会话。
   const workspaceRoot = action.actionKind === 'session_create'
@@ -1235,8 +1318,18 @@ export async function executeSuperAgentDispatch(
     if (useCodexWorkspace.getState().scope !== originScope) {
       return { ok: false, action, error: t('agent.superAgent.accountSwitchedNoDispatch') };
     }
-    return executeSuperAgentDispatchNow({ ...options, action,
-      repoRootOverride: workspaceRoot, isolateWorktree });
+    const dispatched = await executeSuperAgentDispatchNow({
+      ...options,
+      action,
+      repoRootOverride: workspaceRoot,
+      isolateWorktree,
+      dispatchDepth,
+      commitsBehind,
+      allowStaleBase,
+    });
+    return preflightDrift && !dispatched.baseDrift
+      ? { ...dispatched, baseDrift: preflightDrift }
+      : dispatched;
   }, async (reason) => {
     const current = useWorkLedger.getState().actions.find((item) => item.id === action.id);
     if (current?.state === 'prepared' && current.errorMessage !== reason) {
@@ -1573,6 +1666,9 @@ export interface SpawnCardWorkerOptions {
   repoRootOverride?: string;
   runtime?: 'codex' | 'pi' | 'acp';
   acpAgentId?: string;
+  dispatchDepth?: number;
+  commitsBehind?: number;
+  allowStaleBase?: boolean;
 }
 
 /**
@@ -1587,6 +1683,11 @@ export async function spawnCardWorkerInWorktree(
     throw new Error(t('agent.superAgent.targetCardMissing'));
   }
   if (isNativeHostWork(card.id, ledger.sessions)) throw new Error(nativeHostControlReason());
+  validateSuperAgentDispatchPreflight({
+    dispatchDepth: options.dispatchDepth,
+    commitsBehind: options.commitsBehind,
+    allowStaleBase: options.allowStaleBase,
+  });
   const workspaceRoot = resolveBaseRepoRoot(card, ledger.sessions, ledger.links, options.repoRootOverride);
   if (!workspaceRoot) throw new Error(t('agent.superAgent.noWorkspaceBound'));
 
@@ -1634,6 +1735,9 @@ export async function spawnCardWorkerInWorktree(
       workspaceRoot,
       ...(options.runtime ? { runtime: options.runtime } : {}),
       ...(options.acpAgentId ? { acpAgentId: options.acpAgentId } : {}),
+      ...(typeof options.dispatchDepth === 'number' ? { dispatchDepth: options.dispatchDepth } : {}),
+      ...(typeof options.commitsBehind === 'number' ? { commitsBehind: options.commitsBehind } : {}),
+      ...(options.allowStaleBase ? { allowStaleBase: true } : {}),
     }),
     requireConfirmation: false,
   });
@@ -1645,6 +1749,9 @@ export async function spawnCardWorkerInWorktree(
     repoRootOverride: options.repoRootOverride,
     preferredRuntime: options.runtime,
     acpAgentId: options.acpAgentId,
+    dispatchDepth: options.dispatchDepth,
+    commitsBehind: options.commitsBehind,
+    allowStaleBase: options.allowStaleBase,
   });
 }
 

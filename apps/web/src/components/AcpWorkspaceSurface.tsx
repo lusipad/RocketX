@@ -1839,6 +1839,16 @@ export default function AcpWorkspaceSurface() {
                         setComposerText((prev) => (prev.trimEnd() ? `${prev.trimEnd()}\n\n${block}\n` : `${block}\n`));
                         requestAnimationFrame(() => acpTextareaRef.current?.focus());
                       }}
+                      onResumeInChat={(handoff) => {
+                        if (handoff.recentOutput.trim()) {
+                          const header = handoff.command
+                            ? `已从终端（${handoff.command}）切回 ACP 会话，以下是近期终端输出上下文：`
+                            : '已从内置终端切回 ACP 会话，以下是近期终端输出上下文：';
+                          const block = `${header}\n\`\`\`\n${handoff.recentOutput.trim()}\n\`\`\`\n`;
+                          setComposerText((prev) => (prev.trimEnd() ? `${prev.trimEnd()}\n\n${block}` : block));
+                        }
+                        requestAnimationFrame(() => acpTextareaRef.current?.focus());
+                      }}
                       onClose={() => setAcpTerminalOpen(false)}
                     />
                   ) : null}
@@ -2072,6 +2082,10 @@ export default function AcpWorkspaceSurface() {
                         workspaceRoot={activeSession.workspaceRoot}
                         open
                         onClose={() => setAuxiliaryPanel(null)}
+                        onSendReviewToAgent={(promptText) => {
+                          setComposerText((prev) => (prev.trimEnd() ? `${prev.trimEnd()}\n\n${promptText}` : promptText));
+                          requestAnimationFrame(() => acpTextareaRef.current?.focus());
+                        }}
                       />
                     </div>
                   </>

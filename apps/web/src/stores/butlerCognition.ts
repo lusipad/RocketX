@@ -5,6 +5,12 @@ import {
 } from '../agent/butlerDream';
 import { t } from '../i18n';
 import { desktopNotify } from '../lib/notify';
+import {
+  evaluatePrWatchpointTrigger,
+  type PrWatchEvaluation,
+  type PrWatchEventKind,
+  type PrWatchIncomingEvent,
+} from '../lib/prWatchpoint';
 import { resolveButlerAccountScope, useButlerMemory } from './butlerMemory';
 import { useButlerSkills } from './butlerSkills';
 import { useCodexWorkspace } from './codexWorkspace';
@@ -61,7 +67,8 @@ export type ButlerWatchpointCondition =
   | { kind: 'after_timestamp'; wakeAt: number }
   | { kind: 'acp_session_settle'; sessionKey: string }
   | { kind: 'room_activity'; rid: string; contains?: string }
-  | { kind: 'work_card_change'; todoId: string };
+  | { kind: 'work_card_change'; todoId: string }
+  | { kind: 'pr_watch'; repo?: string; prNumber?: number };
 
 export interface ButlerWatchpoint {
   id: string;
@@ -71,7 +78,14 @@ export interface ButlerWatchpoint {
   expiresAt: number;
   status: 'armed' | 'fired' | 'cancelled' | 'expired';
   firedAt?: number;
+  once?: boolean;
+  watchEvents?: PrWatchEventKind[];
+  deadlineAt?: number | null;
+  ownerGeneration?: number;
+  selfActorLogin?: string | null;
 }
+
+export type Watchpoint = ButlerWatchpoint;
 
 export type ButlerInsightLevel = 'silent_log' | 'inbox' | 'interrupt';
 export type ButlerInsightKind = 'decision' | 'progress' | 'risk' | 'draft';
@@ -291,6 +305,11 @@ export interface AddWatchpointInput {
   reason: string;
   condition: ButlerWatchpointCondition;
   ttlMs?: number;
+  once?: boolean;
+  watchEvents?: PrWatchEventKind[];
+  deadlineAt?: number | null;
+  ownerGeneration?: number;
+  selfActorLogin?: string | null;
 }
 
 export interface SurfaceInsightInput {
@@ -314,6 +333,11 @@ interface ButlerCognitionState extends PersistedCognition {
   recordUserActivity: (at?: number, channel?: 'chat' | 'butler') => void;
   ingestObservation: (input: IngestObservationInput) => ButlerObservationEvent | null;
   addWatchpoint: (input: AddWatchpointInput) => ButlerWatchpoint;
+  evaluateWatchpointEvent: (
+    id: string,
+    event: PrWatchIncomingEvent,
+    now?: number,
+  ) => PrWatchEvaluation | null;
   cancelWatchpoint: (id: string) => boolean;
   pruneExpiredWatchpoints: (now?: number) => number;
   surfaceInsight: (input: SurfaceInsightInput) => ButlerProactiveInsight;
@@ -461,18 +485,91 @@ export const useButlerCognition = create<ButlerCognitionState>((set, get) => ({
     get().hydrate();
     const now = Date.now();
     const ttlMs = Math.max(60_000, Math.min(input.ttlMs ?? 24 * 60 * 60_000, 7 * 24 * 60 * 60_000));
+    const hasExplicitDeadline =
+      typeof input.deadlineAt === 'number' && Number.isFinite(input.deadlineAt);
     const wp: ButlerWatchpoint = {
       id: `wp-${crypto.randomUUID().slice(0, 8)}`,
       reason: input.reason.trim(),
       condition: input.condition,
       createdAt: now,
-      expiresAt: now + ttlMs,
+      expiresAt: hasExplicitDeadline ? input.deadlineAt! : now + ttlMs,
       status: 'armed',
+      ...(input.once !== undefined ? { once: input.once } : {}),
+      ...(input.watchEvents?.length ? { watchEvents: [...input.watchEvents] } : {}),
+      ...(input.deadlineAt !== undefined ? { deadlineAt: input.deadlineAt } : {}),
+      ...(input.ownerGeneration !== undefined ? { ownerGeneration: input.ownerGeneration } : {}),
+      ...(input.selfActorLogin !== undefined ? { selfActorLogin: input.selfActorLogin } : {}),
     };
     const watchpoints = trimWatchpoints([wp, ...get().watchpoints]);
     set({ watchpoints });
     writePersisted(get().accountScope, snapshotPersisted(get()));
     return wp;
+  },
+
+  evaluateWatchpointEvent: (id, event, now = Date.now()) => {
+    get().hydrate();
+    const state = get();
+    const wp = state.watchpoints.find((item) => item.id === id);
+    if (!wp) return null;
+
+    if (wp.status !== 'armed') {
+      return {
+        triggered: false,
+        shouldDisarm: false,
+        expired: wp.status === 'expired',
+        reason: wp.status === 'expired' ? 'expired' : 'already_disarmed',
+      };
+    }
+
+    const prCond = wp.condition.kind === 'pr_watch' ? wp.condition : null;
+    const evaluation = evaluatePrWatchpointTrigger(
+      {
+        id: wp.id,
+        watchEvents: wp.watchEvents ?? [],
+        once: wp.once,
+        deadlineAt: wp.deadlineAt !== undefined ? wp.deadlineAt : wp.expiresAt,
+        ownerGeneration: wp.ownerGeneration,
+        selfActorLogin: wp.selfActorLogin,
+        repo: prCond?.repo ?? null,
+        prNumber: prCond?.prNumber ?? null,
+      },
+      event,
+      now,
+    );
+
+    if (evaluation.expired) {
+      const nextWatchpoints = state.watchpoints.map((item) =>
+        item.id === id ? { ...item, status: 'expired' as const } : item,
+      );
+      set({ watchpoints: nextWatchpoints });
+      writePersisted(state.accountScope, snapshotPersisted(get()));
+      return evaluation;
+    }
+
+    if (evaluation.triggered) {
+      const firedObs: ButlerObservationEvent = {
+        id: `obs-${crypto.randomUUID()}`,
+        at: now,
+        source: 'watchpoint',
+        kind: 'watchpoint_fired',
+        salience: 'high',
+        summary: `${wp.reason}${event.summary ? ` — ${event.summary}` : ` (${evaluation.matchedEventKind ?? event.kind})`}`.slice(0, 500),
+        ref: { watchpointId: wp.id },
+      };
+      const nextWatchpoints = state.watchpoints.map((item) => {
+        if (item.id !== id) return item;
+        return evaluation.shouldDisarm
+          ? { ...item, status: 'fired' as const, firedAt: now }
+          : { ...item, firedAt: now };
+      });
+      set({
+        watchpoints: nextWatchpoints,
+        observations: trimObservations([firedObs, ...state.observations]),
+      });
+      writePersisted(state.accountScope, snapshotPersisted(get()));
+    }
+
+    return evaluation;
   },
 
   cancelWatchpoint: (id) => {
@@ -495,7 +592,11 @@ export const useButlerCognition = create<ButlerCognitionState>((set, get) => ({
     let pruned = 0;
     const kept: ButlerWatchpoint[] = [];
     for (const wp of get().watchpoints) {
-      if (wp.status === 'armed' && wp.expiresAt <= now) {
+      const effectiveDeadline =
+        typeof wp.deadlineAt === 'number' && Number.isFinite(wp.deadlineAt)
+          ? wp.deadlineAt
+          : wp.expiresAt;
+      if (wp.status === 'armed' && effectiveDeadline <= now) {
         pruned += 1;
         kept.push({ ...wp, status: 'expired' });
         continue;
@@ -586,7 +687,11 @@ export const useButlerCognition = create<ButlerCognitionState>((set, get) => ({
         });
         return { ...wp, status: 'fired' as const, firedAt: now };
       }
-      if (wp.expiresAt <= now) {
+      const effectiveDeadline =
+        typeof wp.deadlineAt === 'number' && Number.isFinite(wp.deadlineAt)
+          ? wp.deadlineAt
+          : wp.expiresAt;
+      if (effectiveDeadline <= now) {
         wpChanged = true;
         return { ...wp, status: 'expired' as const };
       }

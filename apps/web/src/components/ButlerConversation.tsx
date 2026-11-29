@@ -1616,6 +1616,19 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
               setInput(input.trimEnd() ? `${input.trimEnd()}\n\n${block}\n` : `${block}\n`);
               requestAnimationFrame(() => textareaRef.current?.focus());
             }}
+            onResumeInChat={(handoff) => {
+              if (!isPi && activeThreadId) {
+                void refreshCodexThread();
+              }
+              if (handoff.recentOutput.trim()) {
+                const header = handoff.command
+                  ? `已从终端（${handoff.command}）切回对话，以下是近期终端输出上下文：`
+                  : '已从内置终端切回对话，以下是近期终端输出上下文：';
+                const block = `${header}\n\`\`\`\n${handoff.recentOutput.trim()}\n\`\`\`\n`;
+                setInput(input.trimEnd() ? `${input.trimEnd()}\n\n${block}` : block);
+              }
+              requestAnimationFrame(() => textareaRef.current?.focus());
+            }}
             onClose={() => setTerminalOpen(false)}
           />
         ) : null}
@@ -2067,17 +2080,32 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
         </footer>
       </section>
       {diffOpen && workspaceRoot ? (
-        <WorkDiffDrawer
-          workspaceRoot={workspaceRoot}
-          open={diffOpen}
-          onClose={() => setDiffOpen(false)}
-          defaultBranchName={linkedBranch ?? undefined}
-          onWorkspaceChanged={() => void refreshDiffSummary()}
-          onOpenWorktree={(worktreePath) => {
-            void setWorkspaceRoot(worktreePath).then(() => connect()).catch((reason) => toast.error(reason));
-          }}
-        />
-      ) : portalOpen ? (
+        <div className="fixed inset-0 z-40 flex justify-end">
+          <button
+            type="button"
+            aria-label={t('common.close')}
+            onClick={() => setDiffOpen(false)}
+            className="absolute inset-0 bg-black/35 backdrop-blur-[2px]"
+          />
+          <div className="relative z-10 flex h-full w-full max-w-[760px]">
+            <WorkDiffDrawer
+              workspaceRoot={workspaceRoot}
+              open={diffOpen}
+              onClose={() => setDiffOpen(false)}
+              defaultBranchName={linkedBranch ?? undefined}
+              onWorkspaceChanged={() => void refreshDiffSummary()}
+              onOpenWorktree={(worktreePath) => {
+                void setWorkspaceRoot(worktreePath).then(() => connect()).catch((reason) => toast.error(reason));
+              }}
+              onSendReviewToAgent={(promptText) => {
+                setInput(input.trimEnd() ? `${input.trimEnd()}\n\n${promptText}` : promptText);
+                requestAnimationFrame(() => textareaRef.current?.focus());
+              }}
+            />
+          </div>
+        </div>
+      ) : null}
+      {portalOpen && !diffOpen ? (
         <ButlerWorkPortalDock
           onClose={() => {
             setPortalOpen(false);

@@ -44,6 +44,7 @@ import {
   type PersonalAssistantBriefKind,
 } from '../agent/personalAssistant';
 import { executePreparedExternalAction, readExternalActionSpec } from '../agent/externalWorkActions';
+import ButlerMemoryMarkdownPanel, { recordMemoryTombstone } from './ButlerMemoryMarkdownPanel';
 import ButlerSkillsStudio from './ButlerSkillsStudio';
 import ShareToRoomButton from './ShareToRoomButton';
 import { writeButlerShareDrag, type ButlerSharePayload } from '../lib/butlerChatBridge';
@@ -1793,9 +1794,10 @@ export default function ButlerAssistantCenter() {
                             </button>
                             <button
                               type="button"
-                              onClick={() =>
-                                void deleteMemory(entry.id).then(() => toast.info(t('butler.assistant.deletedMemoryToast')))
-                              }
+                              onClick={() => {
+                                recordMemoryTombstone(accountScope, entry.title, entry.content);
+                                void deleteMemory(entry.id).then(() => toast.info(t('butler.assistant.deletedMemoryToast')));
+                              }}
                               title={t('common.delete')}
                               className="rounded-lg p-1.5 text-ink-3 hover:bg-danger/10 hover:text-danger"
                             >
@@ -1860,6 +1862,8 @@ export default function ButlerAssistantCenter() {
                 })}
               </div>
             )}
+
+            <ButlerMemoryMarkdownPanel accountScope={accountScope} />
           </div>
         )}
 

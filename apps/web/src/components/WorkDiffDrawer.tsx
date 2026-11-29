@@ -4,37 +4,55 @@ import {
   ChevronDown,
   ChevronRight,
   Columns2,
+  ExternalLink,
   FolderGit2,
   GitBranch,
   GitCommit,
   GitPullRequest,
   History,
   Loader2,
+  MessageSquarePlus,
   Plus,
   RefreshCw,
   RotateCcw,
   Rows2,
+  Send,
+  Sparkles,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import { useT } from '../i18n';
 import { openExternal } from '../lib/client';
+import {
+  buildExternalFileOpenTarget,
+  formatDiffCommentsForAgent,
+  formatDiffLineAnchor,
+  summarizeDiffComments,
+  type DiffReviewComment,
+  type DiffReviewSide,
+} from '../lib/diffReview';
 import { buildGitHubIssuePrDraft, type LinkedGitHubIssue } from '../lib/githubIssueLoop';
+import { buildPrChecksFixPrompt } from '../lib/prChecksFixPrompt';
 import { buildSplitDiffRows, parseUnifiedPatch, type DiffHunk } from '../lib/workDiff';
 import {
+  butlerGithubDetectWorkspaceRepo,
+  butlerGithubGetPrFailedChecks,
   checkoutGitBranch,
   commitGitChanges,
   createGitCheckpoint,
   createGitPullRequest,
+  detectExternalTools,
   diffGitCheckpoints,
   diffWorkspaceGit,
   discardGitFile,
   listGitBranches,
   listGitCheckpoints,
   listGitWorktrees,
+  openInExternalTool,
   prepareNativeWorktree,
   pushGitBranch,
+  removeNativeWorktree,
   revertGitCheckpoint,
   stageGitFile,
   unstageGitFile,
@@ -53,6 +71,7 @@ export interface WorkDiffDrawerProps {
   linkedIssue?: LinkedGitHubIssue | null;
   onWorkspaceChanged?: () => void;
   onOpenWorktree?: (worktreePath: string, branch: string) => void;
+  onSendReviewToAgent?: (promptText: string) => void;
 }
 
 type DiffViewMode = 'unified' | 'split';
@@ -73,6 +92,7 @@ export default function WorkDiffDrawer({
   linkedIssue = null,
   onWorkspaceChanged,
   onOpenWorktree,
+  onSendReviewToAgent,
 }: WorkDiffDrawerProps) {
   const t = useT();
   const [diff, setDiff] = useState<GitWorkspaceDiff | null>(null);
@@ -98,7 +118,20 @@ export default function WorkDiffDrawer({
   const [prBody, setPrBody] = useState('');
   const [prBase, setPrBase] = useState(defaultBranchName || 'main');
   const [prResultUrl, setPrResultUrl] = useState<string | null>(null);
+  const [fixPrNumber, setFixPrNumber] = useState('');
+  const [fetchingPrCi, setFetchingPrCi] = useState(false);
   const [newBranchName, setNewBranchName] = useState('');
+  const [forceCleanupPath, setForceCleanupPath] = useState<string | null>(null);
+  const [comments, setComments] = useState<DiffReviewComment[]>([]);
+  const [activeCommentTarget, setActiveCommentTarget] = useState<{
+    key: string;
+    filePath: string;
+    side: DiffReviewSide;
+    oldLine: number | null;
+    newLine: number | null;
+    lineText: string;
+  } | null>(null);
+  const [commentDraft, setCommentDraft] = useState('');
 
   const refreshAll = useCallback(async (checkpointSelection = selectedCheckpointId) => {
     if (!workspaceRoot.trim()) return;
@@ -166,7 +199,121 @@ export default function WorkDiffDrawer({
     [activeFile],
   );
 
+  const commentSummary = useMemo(() => summarizeDiffComments(comments), [comments]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !activeCommentTarget) {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeCommentTarget, onClose, open]);
+
   if (!open) return null;
+
+  const addLineComment = () => {
+    if (!activeCommentTarget || !commentDraft.trim()) return;
+    const next: DiffReviewComment = {
+      id: `diff-note-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      filePath: activeCommentTarget.filePath,
+      side: activeCommentTarget.side,
+      oldLine: activeCommentTarget.oldLine,
+      newLine: activeCommentTarget.newLine,
+      lineText: activeCommentTarget.lineText,
+      note: commentDraft.trim(),
+      createdAt: Date.now(),
+      sentAt: null,
+    };
+    setComments((prev) => [...prev, next]);
+    setCommentDraft('');
+    setActiveCommentTarget(null);
+  };
+
+  const handleSendAllComments = () => {
+    if (!onSendReviewToAgent || commentSummary.pending === 0) return;
+    const formatted = formatDiffCommentsForAgent(comments, {
+      workspaceRoot,
+      branch: diff?.branch ?? null,
+    });
+    if (!formatted) return;
+    const sentCount = commentSummary.pending;
+    const sentAt = Date.now();
+    setComments((prev) => prev.map((item) => (item.sentAt == null ? { ...item, sentAt } : item)));
+    onSendReviewToAgent(formatted);
+    toast.success(t('agent.diff.reviewSentToast', { count: sentCount }));
+    onClose();
+  };
+
+  const handleOpenFileInEditor = async (relativePath: string) => {
+    const absTarget = buildExternalFileOpenTarget(workspaceRoot, relativePath);
+    if (!absTarget) return;
+    try {
+      const tools = await detectExternalTools();
+      const preferred = tools.find((tool) => tool.available && (tool.id === 'cursor' || tool.id === 'vscode' || tool.id === 'windsurf' || tool.id === 'zed'))
+        ?? tools.find((tool) => tool.available && tool.kind === 'editor')
+        ?? { id: 'file_explorer' };
+      await openInExternalTool({
+        toolId: preferred.id,
+        workspaceRoot,
+        filePath: absTarget,
+      });
+    } catch (err) {
+      toast.error(err, t('agent.diff.openInEditorFailed'));
+    }
+  };
+
+  const handleRemoveWorktree = async (worktreePath: string, force: boolean) => {
+    setBusy(true);
+    try {
+      await removeNativeWorktree(workspaceRoot, worktreePath, { force });
+      setForceCleanupPath(null);
+      toast.success(t('agent.diff.worktreeCleanedToast', { path: worktreePath }));
+      await refreshAll(selectedCheckpointId);
+      onWorkspaceChanged?.();
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      if (!force) {
+        setForceCleanupPath(worktreePath);
+      }
+      toast.error(t('agent.diff.worktreeCleanBlocked', { reason }));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleFetchPrFailedChecks = async () => {
+    const num = Number.parseInt(fixPrNumber.trim(), 10);
+    if (!Number.isInteger(num) || num <= 0 || !onSendReviewToAgent) return;
+    setFetchingPrCi(true);
+    try {
+      const detected = await butlerGithubDetectWorkspaceRepo(workspaceRoot);
+      if (!detected) {
+        toast.error('当前仓库未检测到 GitHub 远程地址');
+        return;
+      }
+      const bundle = await butlerGithubGetPrFailedChecks({
+        owner: detected.owner,
+        repo: detected.repo,
+        number: num,
+      });
+      if (bundle.failedChecks.length === 0) {
+        toast.info(t('agent.diff.fixPrCiNoFailures', { number: num }));
+        return;
+      }
+      const prompt = buildPrChecksFixPrompt(bundle);
+      onSendReviewToAgent(prompt);
+      toast.success(t('agent.diff.fixPrCiLoadedToast', { number: num, count: bundle.failedChecks.length }));
+      onClose();
+    } catch (err) {
+      toast.error(err, t('agent.diff.actionFailed'));
+    } finally {
+      setFetchingPrCi(false);
+    }
+  };
 
   const runAction = async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -260,7 +407,7 @@ export default function WorkDiffDrawer({
   return (
     <aside
       aria-label={t('agent.diff.drawerAria')}
-      className="flex h-full w-full max-w-[680px] shrink-0 flex-col border-l border-line bg-surface-3 shadow-card"
+      className="flex h-full w-full max-w-[760px] shrink-0 flex-col border-l border-line-strong bg-surface-2 shadow-pop"
     >
       {/* Top Bar */}
       <header className="flex h-[52px] min-h-[52px] items-center justify-between gap-2 border-b border-line px-3">
@@ -536,6 +683,29 @@ export default function WorkDiffDrawer({
               {t('agent.diff.openPrUrlBtn', { url: prResultUrl })}
             </button>
           ) : null}
+          {onSendReviewToAgent ? (
+            <div className="flex flex-wrap items-center gap-2 border-t border-line-soft pt-2">
+              <Sparkles size={12} className="shrink-0 text-ink-3" aria-hidden="true" />
+              <span className="text-ink-2">{t('agent.diff.fixPrCiTitle')}</span>
+              <input
+                type="number"
+                min={1}
+                value={fixPrNumber}
+                onChange={(e) => setFixPrNumber(e.target.value)}
+                placeholder={t('agent.diff.fixPrCiNumberPlaceholder')}
+                className="w-24 rounded border border-line bg-surface-3 px-2 py-1 text-xs text-ink outline-none focus:border-primary"
+              />
+              <button
+                type="button"
+                disabled={fetchingPrCi || !fixPrNumber.trim()}
+                onClick={() => void handleFetchPrFailedChecks()}
+                className="inline-flex items-center gap-1 rounded bg-ink px-2.5 py-1 text-xs font-medium text-surface-1 transition hover:opacity-90 disabled:opacity-45"
+              >
+                {fetchingPrCi ? <Loader2 size={12} className="animate-spin" /> : <Send size={11} />}
+                <span>{t('agent.diff.fixPrCiBtn')}</span>
+              </button>
+            </div>
+          ) : null}
         </div>
       )}
 
@@ -596,15 +766,48 @@ export default function WorkDiffDrawer({
                   <div className="flex shrink-0 items-center gap-1">
                     {wt.isCurrent ? (
                       <span className="rounded bg-success/15 px-1.5 py-0.5 text-xs text-success">{t('agent.diff.currentBadge')}</span>
-                    ) : onOpenWorktree ? (
-                      <button
-                        type="button"
-                        onClick={() => onOpenWorktree(wt.path, wt.branch ?? '')}
-                        className="rounded border border-line px-1.5 py-0.5 text-xs text-primary hover:bg-fill-hover"
-                      >
-                        {t('agent.diff.switchWorktreeBtn')}
-                      </button>
-                    ) : null}
+                    ) : (
+                      <>
+                        {onOpenWorktree ? (
+                          <button
+                            type="button"
+                            onClick={() => onOpenWorktree(wt.path, wt.branch ?? '')}
+                            className="rounded border border-line px-1.5 py-0.5 text-xs text-ink-2 hover:bg-fill-hover hover:text-ink"
+                          >
+                            {t('agent.diff.switchWorktreeBtn')}
+                          </button>
+                        ) : null}
+                        {forceCleanupPath === wt.path ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleRemoveWorktree(wt.path, true)}
+                              className="rounded bg-danger px-1.5 py-0.5 text-xs font-medium text-white disabled:opacity-50"
+                            >
+                              {t('agent.diff.forceCleanWorktreeBtn')}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setForceCleanupPath(null)}
+                              className="rounded border border-line px-1.5 py-0.5 text-xs text-ink-3 hover:text-ink"
+                            >
+                              {t('common.cancel')}
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleRemoveWorktree(wt.path, false)}
+                            className="inline-flex items-center gap-1 rounded border border-line px-1.5 py-0.5 text-xs text-ink-3 hover:border-danger/40 hover:text-danger disabled:opacity-50"
+                          >
+                            <Trash2 size={11} />
+                            <span>{t('agent.diff.cleanWorktreeBtn')}</span>
+                          </button>
+                        )}
+                      </>
+                    )}
                   </div>
                 </div>
               ))}
@@ -678,6 +881,11 @@ export default function WorkDiffDrawer({
                       <span className="truncate font-mono">{fileName}</span>
                     </button>
                     <span className="shrink-0 font-mono text-xs text-ink-3">
+                      {commentSummary.byFile[file.path] ? (
+                        <span className="mr-1.5 rounded-full bg-primary/15 px-1.5 py-0.5 text-2xs font-medium text-primary">
+                          {commentSummary.byFile[file.path]}
+                        </span>
+                      ) : null}
                       +{file.additions}/-{file.deletions}
                     </span>
                   </div>
@@ -702,8 +910,17 @@ export default function WorkDiffDrawer({
                   </span>
                   <span className="truncate font-mono font-medium text-ink">{activeFile.path}</span>
                 </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenFileInEditor(activeFile.path)}
+                    className="inline-flex items-center gap-1 rounded border border-line bg-surface-3 px-2 py-1 text-xs text-ink-2 transition hover:bg-fill-hover hover:text-ink"
+                  >
+                    <ExternalLink size={11} aria-hidden="true" />
+                    <span>{t('agent.diff.openInEditorBtn')}</span>
+                  </button>
                 {selectedCheckpointId === 'working' ? (
-                  <div className="flex items-center gap-1.5">
+                  <>
                     {activeFile.unstaged || activeFile.status === '?' ? (
                       <button
                         type="button"
@@ -753,9 +970,40 @@ export default function WorkDiffDrawer({
                         {t('agent.diff.discardBtn')}
                       </button>
                     )}
-                  </div>
+                  </>
                 ) : null}
+                </div>
               </div>
+
+              {commentSummary.total > 0 ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/25 bg-primary/5 px-3 py-2 text-xs">
+                  <span className="font-medium text-ink">
+                    {t('agent.diff.reviewSummaryLabel', {
+                      pending: commentSummary.pending,
+                      total: commentSummary.total,
+                    })}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {onSendReviewToAgent && commentSummary.pending > 0 ? (
+                      <button
+                        type="button"
+                        onClick={handleSendAllComments}
+                        className="inline-flex items-center gap-1 rounded-lg bg-ink px-2.5 py-1 text-xs font-medium text-surface-1 shadow-raise transition hover:opacity-90 active:scale-[0.97]"
+                      >
+                        <Send size={11} />
+                        <span>{t('agent.diff.sendReviewToAgentBtn', { count: commentSummary.pending })}</span>
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() => setComments([])}
+                      className="rounded-lg border border-line bg-surface-4 px-2 py-1 text-xs text-ink-3 hover:text-ink"
+                    >
+                      {t('agent.diff.clearCommentsBtn')}
+                    </button>
+                  </div>
+                </div>
+              ) : null}
 
               {activeFile.binary ? (
                 <div className="rounded-lg border border-line bg-surface-2 p-4 text-center text-xs text-ink-3">
@@ -783,52 +1031,208 @@ export default function WorkDiffDrawer({
                       {!collapsed && (
                         viewMode === 'unified' ? (
                           <div className="overflow-x-auto font-mono text-xs leading-5">
-                            {hunk.lines.map((line, idx) => (
-                              <div
-                                key={idx}
-                                className={`flex whitespace-pre ${
-                                  line.type === 'add'
-                                    ? 'bg-success/10 text-ink'
-                                    : line.type === 'del'
-                                      ? 'bg-danger/10 text-ink'
-                                      : 'text-ink-2'
-                                }`}
-                              >
-                                <span className="w-10 shrink-0 select-none border-r border-line/50 px-1.5 text-right text-ink-3">
-                                  {line.oldLine ?? ''}
-                                </span>
-                                <span className="w-10 shrink-0 select-none border-r border-line/50 px-1.5 text-right text-ink-3">
-                                  {line.newLine ?? ''}
-                                </span>
-                                <span className="w-5 shrink-0 select-none text-center text-ink-3">
-                                  {line.type === 'add' ? '+' : line.type === 'del' ? '-' : ' '}
-                                </span>
-                                <span className="min-w-0 flex-1 pr-3">{line.text}</span>
-                              </div>
-                            ))}
+                            {hunk.lines.map((line, idx) => {
+                              const lineKey = `${key}:u:${idx}`;
+                              const lineNotes = comments.filter(
+                                (item) =>
+                                  item.filePath === activeFile.path
+                                  && item.side === line.type
+                                  && item.oldLine === (line.oldLine ?? null)
+                                  && item.newLine === (line.newLine ?? null),
+                              );
+                              const draftingHere = activeCommentTarget?.key === lineKey;
+                              return (
+                                <div key={idx}>
+                                  <div
+                                    className={`group flex whitespace-pre ${
+                                      line.type === 'add'
+                                        ? 'bg-success/10 text-ink'
+                                        : line.type === 'del'
+                                          ? 'bg-danger/10 text-ink'
+                                          : 'text-ink-2'
+                                    }`}
+                                  >
+                                    <span className="w-10 shrink-0 select-none border-r border-line/50 px-1.5 text-right text-ink-3">
+                                      {line.oldLine ?? ''}
+                                    </span>
+                                    <span className="w-10 shrink-0 select-none border-r border-line/50 px-1.5 text-right text-ink-3">
+                                      {line.newLine ?? ''}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      title={t('agent.diff.addCommentTitle')}
+                                      aria-label={t('agent.diff.addCommentTitle')}
+                                      onClick={() => {
+                                        setActiveCommentTarget({
+                                          key: lineKey,
+                                          filePath: activeFile.path,
+                                          side: line.type === 'meta' ? 'context' : line.type,
+                                          oldLine: line.oldLine ?? null,
+                                          newLine: line.newLine ?? null,
+                                          lineText: line.text,
+                                        });
+                                        setCommentDraft('');
+                                      }}
+                                      className="flex w-5 shrink-0 select-none items-center justify-center text-ink-3 opacity-70 transition hover:bg-primary/15 hover:text-primary hover:opacity-100"
+                                    >
+                                      <span className="group-hover:hidden">
+                                        {line.type === 'add' ? '+' : line.type === 'del' ? '-' : ' '}
+                                      </span>
+                                      <MessageSquarePlus size={11} className="hidden group-hover:block" />
+                                    </button>
+                                    <span className="min-w-0 flex-1 pr-3">{line.text}</span>
+                                  </div>
+                                  {lineNotes.map((note) => (
+                                    <div
+                                      key={note.id}
+                                      className="flex items-start justify-between gap-2 border-y border-primary/20 bg-surface-4 px-3 py-2 font-sans text-xs"
+                                    >
+                                      <div className="min-w-0 flex-1">
+                                        <div className="flex items-center gap-1.5 text-ink-3">
+                                          <span className="font-mono text-ink-2">{formatDiffLineAnchor(note)}</span>
+                                          {note.sentAt ? (
+                                            <span className="rounded-full bg-success/15 px-1.5 py-0.5 text-2xs text-success">
+                                              {t('agent.diff.sentBadge')}
+                                            </span>
+                                          ) : null}
+                                        </div>
+                                        <p className="mt-1 whitespace-pre-wrap text-ink">{note.note}</p>
+                                      </div>
+                                      <button
+                                        type="button"
+                                        onClick={() => setComments((prev) => prev.filter((item) => item.id !== note.id))}
+                                        className="rounded p-1 text-ink-3 hover:bg-fill-hover hover:text-danger"
+                                        aria-label={t('common.delete')}
+                                      >
+                                        <X size={12} />
+                                      </button>
+                                    </div>
+                                  ))}
+                                  {draftingHere ? (
+                                    <div className="border-y border-primary/30 bg-surface-4 p-2.5 font-sans text-xs">
+                                      <textarea
+                                        autoFocus
+                                        rows={2}
+                                        value={commentDraft}
+                                        onChange={(e) => setCommentDraft(e.target.value)}
+                                        onKeyDown={(e) => {
+                                          if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                                            e.preventDefault();
+                                            addLineComment();
+                                          } else if (e.key === 'Escape') {
+                                            e.preventDefault();
+                                            setActiveCommentTarget(null);
+                                          }
+                                        }}
+                                        placeholder={t('agent.diff.commentPlaceholder')}
+                                        className="w-full resize-none rounded-lg border border-line bg-surface-2 px-2.5 py-1.5 text-xs text-ink outline-none focus:border-primary"
+                                      />
+                                      <div className="mt-1.5 flex justify-end gap-1.5">
+                                        <button
+                                          type="button"
+                                          onClick={() => setActiveCommentTarget(null)}
+                                          className="rounded-md border border-line px-2 py-1 text-xs text-ink-3 hover:text-ink"
+                                        >
+                                          {t('common.cancel')}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={!commentDraft.trim()}
+                                          onClick={addLineComment}
+                                          className="rounded-md bg-ink px-2.5 py-1 text-xs font-medium text-surface-1 disabled:opacity-45"
+                                        >
+                                          {t('agent.diff.saveCommentBtn')}
+                                        </button>
+                                      </div>
+                                    </div>
+                                  ) : null}
+                                </div>
+                              );
+                            })}
                           </div>
                         ) : (
                           <div className="overflow-x-auto font-mono text-xs leading-5">
-                            {splitRows.map((row, idx) => (
-                              <div key={idx} className="grid grid-cols-2 border-b border-line/30 last:border-b-0">
-                                <div className={`flex min-w-0 border-r border-line/60 whitespace-pre ${row.left?.type === 'del' ? 'bg-danger/10 text-ink' : 'text-ink-2'}`}>
-                                  <span className="w-9 shrink-0 select-none border-r border-line/40 px-1 text-right text-ink-3">
-                                    {row.left?.oldLine ?? ''}
-                                  </span>
-                                  <span className="min-w-0 flex-1 overflow-hidden text-ellipsis px-2">
-                                    {row.left?.text ?? ''}
-                                  </span>
+                            {splitRows.map((row, idx) => {
+                              const targetLine = row.right ?? row.left;
+                              const lineKey = `${key}:s:${idx}`;
+                              const draftingHere = activeCommentTarget?.key === lineKey;
+                              return (
+                                <div key={idx} className="border-b border-line/30 last:border-b-0">
+                                  <div className="group grid grid-cols-2">
+                                    <div className={`flex min-w-0 border-r border-line/60 whitespace-pre ${row.left?.type === 'del' ? 'bg-danger/10 text-ink' : 'text-ink-2'}`}>
+                                      <span className="w-9 shrink-0 select-none border-r border-line/40 px-1 text-right text-ink-3">
+                                        {row.left?.oldLine ?? ''}
+                                      </span>
+                                      <span className="min-w-0 flex-1 overflow-hidden text-ellipsis px-2">
+                                        {row.left?.text ?? ''}
+                                      </span>
+                                    </div>
+                                    <div className={`flex min-w-0 whitespace-pre ${row.right?.type === 'add' ? 'bg-success/10 text-ink' : 'text-ink-2'}`}>
+                                      <button
+                                        type="button"
+                                        title={t('agent.diff.addCommentTitle')}
+                                        onClick={() => {
+                                          if (!targetLine) return;
+                                          setActiveCommentTarget({
+                                            key: lineKey,
+                                            filePath: activeFile.path,
+                                            side: targetLine.type === 'meta' ? 'context' : targetLine.type,
+                                            oldLine: targetLine.oldLine ?? null,
+                                            newLine: targetLine.newLine ?? null,
+                                            lineText: targetLine.text,
+                                          });
+                                          setCommentDraft('');
+                                        }}
+                                        className="w-9 shrink-0 select-none border-r border-line/40 px-1 text-right text-ink-3 hover:bg-primary/15 hover:text-primary"
+                                      >
+                                        {row.right?.newLine ?? ''}
+                                      </button>
+                                      <span className="min-w-0 flex-1 overflow-hidden text-ellipsis px-2">
+                                        {row.right?.text ?? ''}
+                                      </span>
+                                    </div>
+                                  </div>
+                                  {draftingHere ? (
+                                    <div className="border-t border-primary/30 bg-surface-4 p-2.5 font-sans text-xs">
+                                      <textarea
+                                        autoFocus
+                                        rows={2}
+                                        value={commentDraft}
+                                        onChange={(e) => setCommentDraft(e.target.value)}
+                                        onKeyDown={(e) => {
+                                          if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                                            e.preventDefault();
+                                            addLineComment();
+                                          } else if (e.key === 'Escape') {
+                                            e.preventDefault();
+                                            setActiveCommentTarget(null);
+                                          }
+                                        }}
+                                        placeholder={t('agent.diff.commentPlaceholder')}
+                                        className="w-full resize-none rounded-lg border border-line bg-surface-2 px-2.5 py-1.5 text-xs text-ink outline-none focus:border-primary"
+                                      />
+                                      <div className="mt-1.5 flex justify-end gap-1.5">
+                                        <button
+                                          type="button"
+                                          onClick={() => setActiveCommentTarget(null)}
+                                          className="rounded-md border border-line px-2 py-1 text-xs text-ink-3 hover:text-ink"
+                                        >
+                                          {t('common.cancel')}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={!commentDraft.trim()}
+                                          onClick={addLineComment}
+                                          className="rounded-md bg-ink px-2.5 py-1 text-xs font-medium text-surface-1 disabled:opacity-45"
+                                        >
+                                          {t('agent.diff.saveCommentBtn')}
+                                        </button>
+                                      </div>
+                                    </div>
+                                  ) : null}
                                 </div>
-                                <div className={`flex min-w-0 whitespace-pre ${row.right?.type === 'add' ? 'bg-success/10 text-ink' : 'text-ink-2'}`}>
-                                  <span className="w-9 shrink-0 select-none border-r border-line/40 px-1 text-right text-ink-3">
-                                    {row.right?.newLine ?? ''}
-                                  </span>
-                                  <span className="min-w-0 flex-1 overflow-hidden text-ellipsis px-2">
-                                    {row.right?.text ?? ''}
-                                  </span>
-                                </div>
-                              </div>
-                            ))}
+                              );
+                            })}
                           </div>
                         )
                       )}

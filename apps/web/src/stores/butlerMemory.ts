@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { t } from '../i18n';
 import { LOCAL_ACCOUNT_OWNER } from '../lib/accountScope';
+import { formatSoulAndMemoryPreamble } from '../lib/butlerMemoryMarkdown';
 import { getServerBase, isTauriRuntime } from '../lib/client';
 import { captureButlerAccountGeneration } from '../platform/butlerAccountReady';
 import {
@@ -148,21 +149,48 @@ function tokenizeQuery(query: string): string[] {
     .filter((token) => token.length >= 2);
 }
 
-export function formatMemoryRecallPromptBlock(entries: readonly ButlerMemoryEntry[]): string {
-  entries = entries.filter((entry) => isMemoryCurrent(entry));
-  if (entries.length === 0) return '';
-  const lines = [
-    '<rocketx_long_term_memory>',
-    t('agent.memory.promptIntro1'),
-    t('agent.memory.promptIntro2'),
-    ...entries.map((entry) => {
-      const scopeTag = entry.workspaceRoot ? t('agent.memory.scopeWorkspace', { path: entry.workspaceRoot }) : t('agent.memory.scopeGlobal');
-      const source = `${entry.sourceKind}${entry.sourceRef ? ` / ${entry.sourceRef}` : ''}`;
-      return t('agent.memory.promptEntry', { category: entry.category, scopeTag, title: entry.title, content: entry.content, source });
-    }),
-    '</rocketx_long_term_memory>',
-  ];
-  return lines.join('\n');
+export interface MemoryRecallPromptOptions {
+  soulMarkdown?: string | null;
+  memoryMarkdown?: string | null;
+}
+
+/**
+ * Builds the live `SOUL.md` + `MEMORY.md` reference-note preamble using the DP1
+ * injection-hardened formatter from `lib/butlerMemoryMarkdown`.
+ */
+export function buildButlerSoulMemoryPreamble(
+  soulMarkdown?: string | null,
+  memoryMarkdown?: string | null,
+): string {
+  return formatSoulAndMemoryPreamble(soulMarkdown ?? '', memoryMarkdown ?? '');
+}
+
+export function formatMemoryRecallPromptBlock(
+  entries: readonly ButlerMemoryEntry[],
+  options?: MemoryRecallPromptOptions,
+): string {
+  const preamble = options
+    ? buildButlerSoulMemoryPreamble(options.soulMarkdown, options.memoryMarkdown)
+    : '';
+  const currentEntries = entries.filter((entry) => isMemoryCurrent(entry));
+  const memoryBlock = currentEntries.length === 0
+    ? ''
+    : [
+        '<rocketx_long_term_memory>',
+        t('agent.memory.promptIntro1'),
+        t('agent.memory.promptIntro2'),
+        ...currentEntries.map((entry) => {
+          const scopeTag = entry.workspaceRoot ? t('agent.memory.scopeWorkspace', { path: entry.workspaceRoot }) : t('agent.memory.scopeGlobal');
+          const source = `${entry.sourceKind}${entry.sourceRef ? ` / ${entry.sourceRef}` : ''}`;
+          return t('agent.memory.promptEntry', { category: entry.category, scopeTag, title: entry.title, content: entry.content, source });
+        }),
+        '</rocketx_long_term_memory>',
+      ].join('\n');
+
+  if (preamble && memoryBlock) {
+    return `${preamble}\n\n${memoryBlock}`;
+  }
+  return preamble || memoryBlock;
 }
 
 export function isMemoryCurrent(entry: ButlerMemoryEntry, now = Date.now()): boolean {

@@ -240,6 +240,7 @@ test('新任务先启用原生 Memory，再更新设置和开始 Turn', async ()
       'github_list_prs',
       'github_list_issues',
       'github_get_pr_diff',
+      'github_get_pr_failed_checks',
       'github_get_issue',
       'github_create_comment',
       'browser_inspect_url',

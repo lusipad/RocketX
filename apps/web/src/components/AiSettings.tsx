@@ -43,6 +43,7 @@ import { toast } from '../stores/toast';
 import { useUI } from '../stores/ui';
 import ReverseMcpSettings from './ReverseMcpSettings';
 import AgentBotSettings from './AgentBotSettings';
+import AgentHooksAndQuotaSection from './AgentHooksAndQuotaSection';
 import { RadioGroup, Row } from './SettingControls';
 import { useI18n, useT, type MessageKey, type TranslateParams } from '../i18n';
 
@@ -748,6 +749,8 @@ export default function AiSettings() {
       ) : null}
 
       <AcpClientsSettingsSection />
+
+      <AgentHooksAndQuotaSection />
 
       {activeAiRuntime !== 'none' ? <section>
         <h2 className="mb-2 text-sm font-semibold text-ink">{t('settings.ai.externalIntegrations')}</h2>

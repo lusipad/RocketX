@@ -39,6 +39,7 @@ import {
   butlerGithubCreateComment,
   butlerGithubGetIssueDetail,
   butlerGithubGetPrDiff,
+  butlerGithubGetPrFailedChecks,
   butlerGithubListIssues,
   butlerGithubListPrs,
   butlerPolicyEvaluate,
@@ -483,6 +484,21 @@ export const ROCKETX_DYNAMIC_TOOLS: DynamicToolSpec[] = [
     type: 'function',
     name: 'github_get_pr_diff',
     get description() { return t('agent.hostTools.tool.github_get_pr_diff'); },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        owner: { type: 'string' },
+        repo: { type: 'string' },
+        number: { type: 'integer', minimum: 1 },
+      },
+      required: ['owner', 'repo', 'number'],
+      additionalProperties: false,
+    },
+  },
+  {
+    type: 'function',
+    name: 'github_get_pr_failed_checks',
+    get description() { return t('agent.hostTools.tool.github_get_pr_failed_checks'); },
     inputSchema: {
       type: 'object',
       properties: {
@@ -1403,6 +1419,17 @@ export async function executeRocketxDynamicTool(params: unknown): Promise<Dynami
         throw new Error(t('agent.hostTools.invalidPrNumber'));
       }
       const result = await butlerGithubGetPrDiff({ owner, repo, number });
+      return response(result);
+    }
+    if (tool === 'github_get_pr_failed_checks') {
+      if (!isTauriRuntime()) throw new Error(t('agent.hostTools.desktopOnly'));
+      const owner = requiredString(args, 'owner');
+      const repo = requiredString(args, 'repo');
+      const number = args.number;
+      if (typeof number !== 'number' || !Number.isInteger(number) || number <= 0) {
+        throw new Error(t('agent.hostTools.invalidPrNumber'));
+      }
+      const result = await butlerGithubGetPrFailedChecks({ owner, repo, number });
       return response(result);
     }
     if (tool === 'github_get_issue') {

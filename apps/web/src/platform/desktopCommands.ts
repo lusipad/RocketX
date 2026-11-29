@@ -1,5 +1,22 @@
 import { invoke } from '@tauri-apps/api/core';
 import { t } from '../i18n';
+import type {
+  AgentHooksInstallStatus,
+  ManagedHookProvider,
+  ManagedHookProviderTarget,
+  WorkspacePretrustResult,
+} from '../lib/agentHookInstall';
+import type {
+  AgentAccountProfilesSnapshot,
+  AgentAccountProvider,
+  AgentProfileUpsertInput,
+  ProviderQuotaSnapshot,
+} from '../lib/agentQuota';
+import type {
+  SetupScriptPhase,
+  WorkspaceSetupInspection,
+  WorkspaceSetupRunResult,
+} from '../lib/workspaceSetup';
 import { isTauri } from '../lib/http';
 import {
   beginButlerAccountSelection,
@@ -1763,6 +1780,215 @@ export async function butlerGithubGetPrDiff(input: {
   number: number;
 }): Promise<GitHubPrDiffResult> {
   return invoke<GitHubPrDiffResult>('butler_github_get_pr_diff', input);
+}
+
+export interface GitHubPrFailedCheckItem {
+  name: string;
+  conclusion: string;
+  status: string;
+  detailsUrl?: string | null;
+  summary?: string | null;
+  logTail: string;
+  logTruncated: boolean;
+}
+
+export interface GitHubPrFailedChecksResult {
+  owner: string;
+  repo: string;
+  prNumber: number;
+  prTitle: string;
+  headRef: string;
+  headSha: string;
+  totalChecks: number;
+  failedChecks: GitHubPrFailedCheckItem[];
+}
+
+export async function butlerGithubGetPrFailedChecks(input: {
+  owner: string;
+  repo: string;
+  number: number;
+}): Promise<GitHubPrFailedChecksResult> {
+  return invoke<GitHubPrFailedChecksResult>('butler_github_get_pr_failed_checks', input);
+}
+
+export interface AgentHookServerInfo {
+  active: boolean;
+  port: number;
+  url: string;
+  permissionUrl: string;
+  tokenHeader: string;
+  token: string;
+}
+
+export async function getAgentHookServerInfo(): Promise<AgentHookServerInfo> {
+  return invoke<AgentHookServerInfo>('butler_agent_hook_server_info');
+}
+
+export async function resolveAgentHookPermission(input: {
+  requestId: string;
+  allow: boolean;
+  reason?: string | null;
+}): Promise<boolean> {
+  return invoke<boolean>('butler_agent_hook_resolve_permission', {
+    requestId: input.requestId,
+    allow: input.allow,
+    reason: input.reason ?? null,
+  });
+}
+
+export async function getAgentHooksStatus(
+  workspaceRoot?: string | null,
+): Promise<AgentHooksInstallStatus> {
+  return invoke<AgentHooksInstallStatus>('butler_agent_hooks_status', {
+    workspaceRoot: workspaceRoot ?? null,
+  });
+}
+
+export async function installAgentHooks(
+  provider: ManagedHookProviderTarget,
+  workspaceRoot?: string | null,
+): Promise<AgentHooksInstallStatus> {
+  return invoke<AgentHooksInstallStatus>('butler_agent_hooks_install', {
+    provider,
+    workspaceRoot: workspaceRoot ?? null,
+  });
+}
+
+export async function uninstallAgentHooks(
+  provider: ManagedHookProviderTarget,
+): Promise<AgentHooksInstallStatus> {
+  return invoke<AgentHooksInstallStatus>('butler_agent_hooks_uninstall', {
+    provider,
+  });
+}
+
+export async function pretrustWorkspace(
+  workspaceRoot: string,
+  providers: ManagedHookProvider[] = ['claude', 'codex'],
+): Promise<WorkspacePretrustResult> {
+  return invoke<WorkspacePretrustResult>('butler_workspace_pretrust', {
+    workspaceRoot,
+    providers,
+  });
+}
+
+export async function listAgentAccountProfiles(): Promise<AgentAccountProfilesSnapshot> {
+  return invoke<AgentAccountProfilesSnapshot>('butler_agent_profiles_list');
+}
+
+export async function upsertAgentAccountProfile(
+  input: AgentProfileUpsertInput,
+): Promise<AgentAccountProfilesSnapshot> {
+  return invoke<AgentAccountProfilesSnapshot>('butler_agent_profile_upsert', {
+    input: {
+      provider: input.provider,
+      id: input.id ?? null,
+      label: input.label,
+      accountHint: input.accountHint ?? null,
+      selectAfterSave: input.selectAfterSave ?? true,
+    },
+  });
+}
+
+export async function selectAgentAccountProfile(
+  provider: AgentAccountProvider,
+  profileId: string,
+): Promise<AgentAccountProfilesSnapshot> {
+  return invoke<AgentAccountProfilesSnapshot>('butler_agent_profile_select', {
+    provider,
+    profileId,
+  });
+}
+
+export async function deleteAgentAccountProfile(
+  provider: AgentAccountProvider,
+  profileId: string,
+): Promise<AgentAccountProfilesSnapshot> {
+  return invoke<AgentAccountProfilesSnapshot>('butler_agent_profile_delete', {
+    provider,
+    profileId,
+  });
+}
+
+export async function probeAgentQuotas(
+  provider?: AgentAccountProvider | null,
+): Promise<ProviderQuotaSnapshot[]> {
+  const res = await invoke<ProviderQuotaSnapshot[] | null>('butler_agent_quota_probe', {
+    provider: provider ?? null,
+  });
+  return Array.isArray(res) ? res : [];
+}
+
+export async function inspectWorkspaceSetup(
+  workspaceRoot: string,
+): Promise<WorkspaceSetupInspection> {
+  return invoke<WorkspaceSetupInspection>('butler_workspace_setup_inspect', {
+    workspaceRoot,
+  });
+}
+
+export async function setWorkspaceSetupTrust(
+  workspaceRoot: string,
+  scriptSha256: string,
+  trusted: boolean,
+): Promise<WorkspaceSetupInspection> {
+  return invoke<WorkspaceSetupInspection>('butler_workspace_setup_trust', {
+    workspaceRoot,
+    scriptSha256,
+    trusted,
+  });
+}
+
+export async function runWorkspaceSetup(
+  workspaceRoot: string,
+  phase: SetupScriptPhase,
+): Promise<WorkspaceSetupRunResult> {
+  return invoke<WorkspaceSetupRunResult>('butler_workspace_setup_run', {
+    workspaceRoot,
+    phase,
+  });
+}
+
+export interface ButlerMemoryMarkdownSnapshot {
+  dirPath: string;
+  soulPath: string;
+  memoryPath: string;
+  soulContent: string;
+  memoryContent: string;
+  undoCount: number;
+  lastUpdatedAt: number;
+}
+
+export async function readButlerMemoryMarkdown(
+  accountScope: string,
+): Promise<ButlerMemoryMarkdownSnapshot> {
+  return invoke<ButlerMemoryMarkdownSnapshot>('butler_memory_markdown_read', {
+    accountScope,
+  });
+}
+
+export async function writeButlerMemoryMarkdown(input: {
+  accountScope: string;
+  soulContent?: string | null;
+  memoryContent?: string | null;
+  reason?: string | null;
+}): Promise<ButlerMemoryMarkdownSnapshot> {
+  return invoke<ButlerMemoryMarkdownSnapshot>('butler_memory_markdown_write', {
+    input: {
+      accountScope: input.accountScope,
+      soulContent: input.soulContent ?? null,
+      memoryContent: input.memoryContent ?? null,
+      reason: input.reason ?? null,
+    },
+  });
+}
+
+export async function undoButlerMemoryMarkdown(
+  accountScope: string,
+): Promise<ButlerMemoryMarkdownSnapshot> {
+  return invoke<ButlerMemoryMarkdownSnapshot>('butler_memory_markdown_undo', {
+    accountScope,
+  });
 }
 
 export async function butlerGithubCreateComment(input: {

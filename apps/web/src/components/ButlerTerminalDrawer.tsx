@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal as XTerm } from '@xterm/xterm';
 import {
+  ArrowUpLeft,
   Check,
   Copy,
   Eraser,
@@ -16,6 +17,7 @@ import { useT } from '../i18n';
 import { isTauriRuntime } from '../lib/client';
 import {
   killButlerPty,
+  pretrustWorkspace,
   resizeButlerPty,
   snapshotButlerPty,
   startButlerPty,
@@ -42,12 +44,32 @@ interface TerminalTabState {
   error?: string;
 }
 
+export interface TerminalChatHandoff {
+  command?: string;
+  recentOutput: string;
+  exited: boolean;
+}
+
 export interface ButlerTerminalDrawerProps {
   workspaceRoot: string;
   open: boolean;
   onClose: () => void;
   initialCommand?: PtyCommandSpec | null;
   onQuoteSelection?: (selectedText: string) => void;
+  onResumeInChat?: (handoff: TerminalChatHandoff) => void;
+}
+
+function isPretrustCliCommand(command?: string | null): boolean {
+  if (!command) return false;
+  const base = command.trim().split(/[\\/]/).pop()?.toLowerCase() ?? '';
+  return (
+    base === 'claude'
+    || base === 'claude.exe'
+    || base === 'claude.cmd'
+    || base === 'codex'
+    || base === 'codex.exe'
+    || base === 'codex.cmd'
+  );
 }
 
 export default function ButlerTerminalDrawer({
@@ -56,6 +78,7 @@ export default function ButlerTerminalDrawer({
   onClose,
   initialCommand = null,
   onQuoteSelection,
+  onResumeInChat,
 }: ButlerTerminalDrawerProps) {
   const t = useT();
   const [tabs, setTabs] = useState<TerminalTabState[]>([]);
@@ -96,6 +119,9 @@ export default function ButlerTerminalDrawer({
     setActiveTabId(localId);
 
     try {
+      if (isPretrustCliCommand(spec?.command)) {
+        void pretrustWorkspace(workspaceRoot, ['claude', 'codex']).catch(() => undefined);
+      }
       const terminalId = await startButlerPty({
         workspaceRoot,
         command: spec?.command ?? null,
@@ -369,6 +395,9 @@ export default function ButlerTerminalDrawer({
     const inst = xtermMapRef.current.get(tab.id);
     inst?.term.clear();
     try {
+      if (isPretrustCliCommand(tab.command)) {
+        void pretrustWorkspace(workspaceRoot, ['claude', 'codex']).catch(() => undefined);
+      }
       const cols = inst?.term.cols ?? 100;
       const rows = inst?.term.rows ?? 18;
       const newId = await startButlerPty({
@@ -403,6 +432,42 @@ export default function ButlerTerminalDrawer({
     } catch {
       // ignore clipboard errors
     }
+  };
+
+  const handleResumeInChat = async () => {
+    if (!onResumeInChat) return;
+    let recentOutput = selectedText.trim();
+    const isCliWriter = Boolean(
+      activeTab?.command && ['claude', 'codex', 'pi'].some((bin) => activeTab.command?.toLowerCase().includes(bin)),
+    );
+    if (!recentOutput && activeTab?.terminalId) {
+      try {
+        const snap = await snapshotButlerPty(activeTab.terminalId);
+        // Strip ANSI escape codes & take last 35 lines for clean chat handoff
+        // eslint-disable-next-line no-control-regex
+        const plain = snap.bufferedOutput.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
+        recentOutput = plain
+          .split(/\r?\n/)
+          .map((line) => line.trimEnd())
+          .filter(Boolean)
+          .slice(-35)
+          .join('\n')
+          .slice(-2400);
+      } catch {
+        // fallback cleanly with empty excerpt
+      }
+    }
+    // Enforce single-writer exclusivity when returning from a live CLI tab
+    if (isCliWriter && activeTab && !activeTab.exited && activeTab.terminalId) {
+      await killButlerPty(activeTab.terminalId).catch(() => undefined);
+    }
+    onResumeInChat({
+      command: activeTab?.command,
+      recentOutput,
+      exited: Boolean(activeTab?.exited || isCliWriter),
+    });
+    toast.success(t('agent.terminal.resumeInChatToast'));
+    onClose();
   };
 
   return (
@@ -465,6 +530,17 @@ export default function ButlerTerminalDrawer({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {onResumeInChat && activeTab ? (
+            <button
+              type="button"
+              title={t('agent.terminal.resumeInChatTitle')}
+              onClick={() => void handleResumeInChat()}
+              className="inline-flex h-6 items-center gap-1 rounded border border-line bg-surface-4 px-2 text-xs font-medium text-ink transition hover:border-line-hover hover:bg-surface-hover active:scale-[0.97]"
+            >
+              <ArrowUpLeft size={12} aria-hidden="true" />
+              <span>{t('agent.terminal.resumeInChatBtn')}</span>
+            </button>
+          ) : null}
           {selectedText && onQuoteSelection ? (
             <button
               type="button"

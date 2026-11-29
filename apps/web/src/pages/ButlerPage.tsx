@@ -10,6 +10,7 @@ import ButlerConversationBrief, { type ConversationWorkTarget } from '../compone
 import ButlerConversationHistory from '../components/ButlerConversationHistory';
 import ButlerPluginsPage from '../components/ButlerPluginsPage';
 import ButlerRoutines from '../components/ButlerRoutines';
+import NeedsYouDrawer, { useGlobalAttentionBridge } from '../components/NeedsYouDrawer';
 import WorkKanbanBoard from '../components/WorkKanbanBoard';
 import { useT } from '../i18n';
 import { getAiRuntimeStartupResolution } from '../lib/aiRuntimeBootstrap';
@@ -160,6 +161,7 @@ function AiDisabledSurface() {
 /** 固定展示单一原生会话面；provider 只决定具体执行引擎。 */
 export default function ButlerPage() {
   const t = useT();
+  useGlobalAttentionBridge();
   const activeView = useUI((state) => state.butlerView);
   const scope = useAuth(() => resolveButlerAccountScope());
   const [initialWork, setInitialWork] = useState<(ConversationWorkTarget & { scope: string }) | null>(null);
@@ -234,6 +236,7 @@ export default function ButlerPage() {
           </section>
         )}
       </main>
+      <NeedsYouDrawer />
     </div>
   );
 }

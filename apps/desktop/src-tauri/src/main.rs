@@ -2,10 +2,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod acp;
+mod agent_accounts;
 mod agent_bot;
+mod agent_hook_installer;
+mod agent_hooks;
 mod browser_tool;
 mod business_mcp;
 mod butler_db;
+mod butler_memory_files;
 mod butler_policy;
 mod butler_worktree;
 mod credential_scope;
@@ -28,6 +32,7 @@ mod pi;
 mod proc;
 mod pty_terminal;
 mod winauth;
+mod workspace_setup;
 
 // OnceLock 被上传取消注册表（全平台）使用，必须无条件导入；
 // VecDeque 仅用于 Windows 通知点击队列。
@@ -1694,6 +1699,7 @@ fn main() {
             github_connector::butler_github_list_issues,
             github_connector::butler_github_get_issue_detail,
             github_connector::butler_github_get_pr_diff,
+            github_connector::butler_github_get_pr_failed_checks,
             github_connector::butler_github_create_comment,
             github_connector::butler_github_detect_workspace_repo,
             browser_tool::butler_browser_inspect,
@@ -1780,6 +1786,23 @@ fn main() {
             external_bridge::butler_external_tools_detect,
             external_bridge::butler_open_in_external_tool,
             external_bridge::butler_workspace_external_pulse,
+            agent_hooks::butler_agent_hook_server_info,
+            agent_hooks::butler_agent_hook_resolve_permission,
+            agent_hook_installer::butler_agent_hooks_status,
+            agent_hook_installer::butler_agent_hooks_install,
+            agent_hook_installer::butler_agent_hooks_uninstall,
+            agent_hook_installer::butler_workspace_pretrust,
+            agent_accounts::butler_agent_profiles_list,
+            agent_accounts::butler_agent_profile_upsert,
+            agent_accounts::butler_agent_profile_select,
+            agent_accounts::butler_agent_profile_delete,
+            agent_accounts::butler_agent_quota_probe,
+            workspace_setup::butler_workspace_setup_inspect,
+            workspace_setup::butler_workspace_setup_trust,
+            workspace_setup::butler_workspace_setup_run,
+            butler_memory_files::butler_memory_markdown_read,
+            butler_memory_files::butler_memory_markdown_write,
+            butler_memory_files::butler_memory_markdown_undo,
             mcp::mcp_config_enable,
             mcp::mcp_config_status,
             mcp::mcp_config_disable,
@@ -1815,6 +1838,7 @@ fn main() {
         .manage(pi::PiAppServerState::default())
         .manage(acp::AcpSupervisorState::default())
         .manage(pty_terminal::PtyManagerState::default())
+        .manage(agent_hooks::AgentHookServerState::default())
         .manage(mcp::McpConfigLock(Mutex::new(())))
         .manage(mcp_registry::McpRegistryLock(Mutex::new(())))
         .manage(business_mcp::BusinessMcpConfigLock(Mutex::new(())))
@@ -1881,6 +1905,9 @@ fn main() {
                 .map_err(|error| std::io::Error::other(format!("无法获取应用数据目录：{error}")))?;
             let db = butler_db::init_db(data_dir).map_err(std::io::Error::other)?;
             app.manage(db);
+            if let Err(error) = agent_hooks::ensure_started(app.handle()) {
+                log::warn!("failed to start loopback agent hook server: {error}");
+            }
 
             // 系统托盘：显示 / 退出（issue #3）；无托盘环境（如极简 X11 / Xvfb）降级为直接关闭退出，不阻断启动。
             match setup_system_tray(app) {
@@ -1938,6 +1965,7 @@ fn main() {
                 pi::shutdown_all_pi_processes(app);
                 acp::shutdown_all_acp_processes(app);
                 pty_terminal::shutdown_all_pty_sessions(app);
+                agent_hooks::shutdown_hook_server(app);
                 butler_db::shutdown_native_work_runtime(app);
                 app.state::<native::host::NativeHost>().shutdown(app);
             }

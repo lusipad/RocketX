@@ -368,7 +368,23 @@ pub async fn butler_pty_start(
             })
             .map_err(|error| format!("创建原生 PTY 失败：{error}"))?;
 
-        let cmd = build_pty_command(&program, &args, &canonical_cwd);
+        let terminal_id = format!("butler-pty-{term_num}");
+        let mut cmd = build_pty_command(&program, &args, &canonical_cwd);
+        cmd.env("ROCKETX_TERMINAL_ID", &terminal_id);
+        cmd.env(
+            "ROCKETX_WORKSPACE_ROOT",
+            crate::native::process::host_path(&canonical_cwd),
+        );
+        if let Some((hook_url, perm_url, hook_token)) =
+            crate::agent_hooks::current_hook_env(&app_handle)
+        {
+            cmd.env("ROCKETX_HOOK_URL", hook_url);
+            cmd.env("ROCKETX_HOOK_PERMISSION_URL", perm_url);
+            cmd.env("ROCKETX_HOOK_TOKEN", hook_token);
+        }
+        for (env_key, env_val) in crate::agent_accounts::active_profile_env_for_pty(&app_handle) {
+            cmd.env(env_key, env_val);
+        }
         let mut child = pair
             .slave
             .spawn_command(cmd)
@@ -386,7 +402,7 @@ pub async fn butler_pty_start(
             .try_clone_reader()
             .map_err(|error| format!("获取 PTY 读取流失败：{error}"))?;
 
-        let terminal_id = format!("butler-pty-{term_num}");
+        let reader_workspace = crate::native::process::host_path(&canonical_cwd);
         let ring = Arc::new(Mutex::new(PtyRingBuffer::new(DEFAULT_PTY_RING_BYTES)));
         let exited = Arc::new(AtomicBool::new(false));
         let exit_code = Arc::new(Mutex::new(None));
@@ -430,6 +446,7 @@ pub async fn butler_pty_start(
             let mut buf = [0u8; 4096];
             let mut pending = Vec::new();
             let mut seq: u64 = 0;
+            let mut osc_scanner = crate::agent_hooks::Osc7501Scanner::new();
 
             loop {
                 match reader.read(&mut buf) {
@@ -442,6 +459,16 @@ pub async fn butler_pty_start(
                         pending.extend_from_slice(slice);
                         let chunk_str = drain_valid_utf8_chunks(&mut pending);
                         if !chunk_str.is_empty() {
+                            for osc_event in
+                                osc_scanner.feed(&chunk_str, &reader_id, &reader_workspace)
+                            {
+                                if crate::agent_hooks::should_accept_osc_fallback(
+                                    &app_handle,
+                                    &osc_event,
+                                ) {
+                                    let _ = app_handle.emit("butler-agent-hook-event", osc_event);
+                                }
+                            }
                             seq = seq.saturating_add(1);
                             let _ = app_handle.emit(
                                 "butler-pty-output",

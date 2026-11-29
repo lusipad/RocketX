@@ -103,6 +103,35 @@ pub struct GitHubPrDiffResult {
     pub truncated: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubPrFailedCheckItem {
+    pub name: String,
+    pub conclusion: String,
+    pub status: String,
+    pub details_url: Option<String>,
+    pub summary: Option<String>,
+    pub log_tail: String,
+    pub log_truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubPrFailedChecksResult {
+    pub owner: String,
+    pub repo: String,
+    pub pr_number: u64,
+    pub pr_title: String,
+    pub head_ref: String,
+    pub head_sha: String,
+    pub total_checks: usize,
+    pub failed_checks: Vec<GitHubPrFailedCheckItem>,
+}
+
+const MAX_PR_FAILED_CHECKS: usize = 5;
+const MAX_PR_CHECK_LOG_LINES: usize = 150;
+const MAX_PR_CHECK_LOG_BYTES: usize = 16 * 1024;
+
 pub(crate) use crate::native::git_remote::{parse_github_remote_url, validate_repo_segment};
 
 fn config_path(data_dir: &Path) -> PathBuf {
@@ -749,6 +778,193 @@ pub async fn butler_github_get_issue_detail(
     })
 }
 
+fn is_failing_check_conclusion(conclusion: &str) -> bool {
+    matches!(
+        conclusion.trim().to_ascii_lowercase().as_str(),
+        "failure" | "timed_out" | "cancelled" | "action_required" | "startup_failure"
+    )
+}
+
+fn truncate_log_tail_lines(raw: &str, max_lines: usize, max_bytes: usize) -> (String, bool) {
+    let normalized = raw.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let mut truncated = false;
+    let slice = if lines.len() > max_lines {
+        truncated = true;
+        &lines[lines.len() - max_lines..]
+    } else {
+        &lines[..]
+    };
+    let joined = slice.join("\n");
+    if joined.len() <= max_bytes {
+        return (joined.trim().to_string(), truncated);
+    }
+    let mut start = joined.len() - max_bytes;
+    while start < joined.len() && !joined.is_char_boundary(start) {
+        start += 1;
+    }
+    (joined[start..].trim().to_string(), true)
+}
+
+#[tauri::command]
+pub async fn butler_github_get_pr_failed_checks(
+    app: tauri::AppHandle,
+    owner: String,
+    repo: String,
+    number: u64,
+) -> Result<GitHubPrFailedChecksResult, String> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let api_base = load_api_base(&data_dir);
+    let owner = validate_repo_segment(&owner, "owner")?;
+    let repo = validate_repo_segment(&repo, "repo")?;
+    if number == 0 {
+        return Err("PR 编号无效".to_string());
+    }
+    let token = resolve_effective_token()?;
+    let client = build_client(token.as_deref())?;
+
+    let pr_resp = client
+        .get(format!("{api_base}/repos/{owner}/{repo}/pulls/{number}"))
+        .send()
+        .await
+        .map_err(|error| format!("读取 PR 信息失败：{error}"))?;
+    if !pr_resp.status().is_success() {
+        return Err(format!("读取 PR 信息失败（HTTP {}）", pr_resp.status()));
+    }
+    let pr_json: serde_json::Value = pr_resp
+        .json()
+        .await
+        .map_err(|error| format!("解析 PR 信息失败：{error}"))?;
+    let pr_title = pr_json
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let head_ref = pr_json
+        .pointer("/head/ref")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let head_sha = pr_json
+        .pointer("/head/sha")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if head_sha.is_empty() {
+        return Err("未找到 PR 的 head commit SHA".to_string());
+    }
+
+    let checks_resp = client
+        .get(format!(
+            "{api_base}/repos/{owner}/{repo}/commits/{head_sha}/check-runs?per_page=50"
+        ))
+        .send()
+        .await
+        .map_err(|error| format!("读取 PR Check Runs 失败：{error}"))?;
+    if !checks_resp.status().is_success() {
+        return Err(format!(
+            "读取 PR Check Runs 失败（HTTP {}）",
+            checks_resp.status()
+        ));
+    }
+    let checks_json: serde_json::Value = checks_resp
+        .json()
+        .await
+        .map_err(|error| format!("解析 PR Check Runs 失败：{error}"))?;
+    let runs = checks_json
+        .get("check_runs")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let total_checks = runs.len();
+
+    let mut failed_checks = Vec::new();
+    for run in runs {
+        let conclusion = run
+            .get("conclusion")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if !is_failing_check_conclusion(&conclusion) {
+            continue;
+        }
+        let name = run
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unnamed-check")
+            .to_string();
+        let status = run
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("completed")
+            .to_string();
+        let details_url = run
+            .get("html_url")
+            .or_else(|| run.get("details_url"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let summary = run
+            .pointer("/output/summary")
+            .or_else(|| run.pointer("/output/title"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let output_text = run
+            .pointer("/output/text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let mut raw_log = output_text;
+        if let Some(job_id) = run.get("id").and_then(|v| v.as_u64()) {
+            if let Ok(log_resp) = client
+                .get(format!(
+                    "{api_base}/repos/{owner}/{repo}/actions/jobs/{job_id}/logs"
+                ))
+                .send()
+                .await
+            {
+                if log_resp.status().is_success() {
+                    if let Ok(text) = log_resp.text().await {
+                        if !text.trim().is_empty() {
+                            raw_log = text;
+                        }
+                    }
+                }
+            }
+        }
+        if raw_log.trim().is_empty() {
+            raw_log = summary.clone().unwrap_or_default();
+        }
+        let (log_tail, log_truncated) =
+            truncate_log_tail_lines(&raw_log, MAX_PR_CHECK_LOG_LINES, MAX_PR_CHECK_LOG_BYTES);
+
+        failed_checks.push(GitHubPrFailedCheckItem {
+            name,
+            conclusion,
+            status,
+            details_url,
+            summary,
+            log_tail,
+            log_truncated,
+        });
+        if failed_checks.len() >= MAX_PR_FAILED_CHECKS {
+            break;
+        }
+    }
+
+    Ok(GitHubPrFailedChecksResult {
+        owner,
+        repo,
+        pr_number: number,
+        pr_title,
+        head_ref,
+        head_sha,
+        total_checks,
+        failed_checks,
+    })
+}
+
 pub(crate) async fn create_pull_request_via_api(
     app: &tauri::AppHandle,
     owner: &str,
@@ -842,5 +1058,22 @@ mod tests {
             parse_github_remote_url("https://dev.azure.com/org/proj/_git/RocketX"),
             None
         );
+    }
+
+    #[test]
+    fn filters_failing_check_conclusions_and_caps_log_tails() {
+        assert!(is_failing_check_conclusion("failure"));
+        assert!(is_failing_check_conclusion("TIMED_OUT"));
+        assert!(!is_failing_check_conclusion("success"));
+        assert!(!is_failing_check_conclusion("neutral"));
+
+        let many_lines = (1..=220)
+            .map(|i| format!("line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (tail, truncated) = truncate_log_tail_lines(&many_lines, 150, 16 * 1024);
+        assert!(truncated);
+        assert!(tail.starts_with("line-71"));
+        assert!(tail.ends_with("line-220"));
     }
 }

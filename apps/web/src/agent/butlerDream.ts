@@ -1,4 +1,5 @@
 import { t } from '../i18n';
+import { isProtectedMemoryLine } from '../lib/butlerMemoryMarkdown';
 import type { ButlerMemoryEntry, ButlerSkillApprovalPolicy, ButlerSkillEntry } from '../platform/desktopCommands';
 import { useAcpAgents } from '../stores/acpAgents';
 import {
@@ -112,18 +113,112 @@ function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
   return union === 0 ? 0 : intersection / union;
 }
 
+/**
+ * Orca-parity single-pass information-loss cap: nightly tidy-up / Dream consolidation
+ * may retire at most 25% of active memories in a single cycle (minimum 1 when >= 2 active).
+ */
+export const TIDY_UP_OPS_MAX_LOSS = 0.25;
+
+/**
+ * Determines whether a Butler memory entry represents a protected owner rule that
+ * automated consolidation / Dream cycles must never delete or expire.
+ */
+export function isProtectedMemoryEntry(
+  entry: Pick<ButlerMemoryEntry, 'pinned' | 'title' | 'content' | 'tags'>,
+): boolean {
+  if (entry.pinned) return true;
+  if (entry.tags?.some((tag) => tag.trim().toLowerCase() === 'protected')) return true;
+  const lines = `${entry.title}\n${entry.content}`.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (/\[protected\]/i.test(trimmed)) return true;
+    if (trimmed.startsWith('- ') && isProtectedMemoryLine(trimmed)) return true;
+  }
+  return false;
+}
+
+/**
+ * Computes the bounded maximum number of memories that may be retired in a single
+ * consolidation pass under `TIDY_UP_OPS_MAX_LOSS`.
+ */
+export function computeTidyUpMaxRetirements(
+  activeCount: number,
+  maxLossRatio: number = TIDY_UP_OPS_MAX_LOSS,
+): number {
+  if (!Number.isFinite(activeCount) || activeCount < 2) return 0;
+  if (!Number.isFinite(maxLossRatio) || maxLossRatio <= 0) return 0;
+  const clamped = Math.min(1, maxLossRatio);
+  return Math.max(1, Math.floor(activeCount * clamped));
+}
+
+export interface BoundedRetirementPlan {
+  allowedIds: string[];
+  skippedProtectedIds: string[];
+  skippedCapIds: string[];
+  maxRetirements: number;
+}
+
+/**
+ * Filters proposed retirement IDs against both protected owner-rule preservation
+ * and the single-pass `TIDY_UP_OPS_MAX_LOSS` cap.
+ */
+export function selectBoundedRetirementIds(
+  activeEntries: readonly ButlerMemoryEntry[],
+  candidateIds: readonly string[],
+  maxLossRatio: number = TIDY_UP_OPS_MAX_LOSS,
+): BoundedRetirementPlan {
+  const maxRetirements = computeTidyUpMaxRetirements(activeEntries.length, maxLossRatio);
+  const byId = new Map(activeEntries.map((entry) => [entry.id, entry]));
+  const seen = new Set<string>();
+  const allowedIds: string[] = [];
+  const skippedProtectedIds: string[] = [];
+  const skippedCapIds: string[] = [];
+
+  for (const id of candidateIds) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const entry = byId.get(id);
+    if (!entry) continue;
+    if (isProtectedMemoryEntry(entry)) {
+      skippedProtectedIds.push(id);
+      continue;
+    }
+    if (allowedIds.length >= maxRetirements) {
+      skippedCapIds.push(id);
+      continue;
+    }
+    allowedIds.push(id);
+  }
+
+  return {
+    allowedIds,
+    skippedProtectedIds,
+    skippedCapIds,
+    maxRetirements,
+  };
+}
+
 function memoryScore(entry: ButlerMemoryEntry): number {
-  return (entry.pinned ? 1_000_000 : 0)
+  return (isProtectedMemoryEntry(entry) ? 1_000_000 : 0)
     + entry.recallCount * 100
     + Math.floor(entry.updatedAt / 10_000);
 }
 
-export async function consolidateDuplicateMemories(): Promise<number> {
+export async function consolidateDuplicateMemories(
+  options: { maxLossRatio?: number } = {},
+): Promise<number> {
   const memState = useButlerMemory.getState();
   const active = memState.memories.filter(
     (m) => m.accountScope === memState.accountScope && isMemoryCurrent(m),
   );
   if (active.length < 2) return 0;
+
+  const maxRetirements = computeTidyUpMaxRetirements(
+    active.length,
+    options.maxLossRatio ?? TIDY_UP_OPS_MAX_LOSS,
+  );
+  if (maxRetirements <= 0) return 0;
 
   // Group by category + workspaceRoot to avoid cross-context collisions.
   const buckets = new Map<string, ButlerMemoryEntry[]>();
@@ -138,9 +233,11 @@ export async function consolidateDuplicateMemories(): Promise<number> {
   const expiredIds = new Set<string>();
 
   for (const bucket of buckets.values()) {
+    if (consolidated >= maxRetirements) break;
     if (bucket.length < 2) continue;
     const sorted = [...bucket].sort((a, b) => memoryScore(b) - memoryScore(a));
     for (let i = 0; i < sorted.length; i += 1) {
+      if (consolidated >= maxRetirements) break;
       const keeper = sorted[i];
       if (expiredIds.has(keeper.id)) continue;
       const keeperTitle = normalizeTitleKey(keeper.title);
@@ -149,8 +246,11 @@ export async function consolidateDuplicateMemories(): Promise<number> {
       let tagsAdded = false;
 
       for (let j = i + 1; j < sorted.length; j += 1) {
+        if (consolidated >= maxRetirements) break;
         const candidate = sorted[j];
         if (expiredIds.has(candidate.id)) continue;
+        // Protected owner rules (pinned / `[protected]` / undated markdown bullets) are never retired.
+        if (isProtectedMemoryEntry(candidate)) continue;
         const candTitle = normalizeTitleKey(candidate.title);
         const similarity = jaccardSimilarity(
           keeperTokens,
@@ -272,8 +372,9 @@ export function buildDreamReflectionPrompt(input: {
     '',
     'Your Dream Objectives (keep edits durable, high-signal, and secret-free):',
     '1. Replay today\'s wins, blockers, errors, and human decisions. Save genuinely reusable project facts, preferences, or failure lessons via `memory_save` (delete stale contradictions via `memory_delete` if needed).',
-    '2. If a recurring workflow or multi-step recovery pattern appeared today, crystallize or refine an actionable playbook via `skill_evolve` (always `confirm_write`).',
-    '3. Keep output crisp: summarize 2-5 concrete self-improvements from today\'s Dream in markdown.',
+    `2. NEVER delete protected/pinned owner rules, and never retire more than ${Math.round(TIDY_UP_OPS_MAX_LOSS * 100)}% of active memories in a single consolidation pass.`,
+    '3. If a recurring workflow or multi-step recovery pattern appeared today, crystallize or refine an actionable playbook via `skill_evolve` (always `confirm_write`).',
+    '4. Keep output crisp: summarize 2-5 concrete self-improvements from today\'s Dream in markdown.',
   ].join('\n');
 }
 
@@ -358,6 +459,51 @@ export async function executeButlerDreamCycle(
     llmReflection = res.text.trim();
   } catch {
     // Offline or web-mode: deterministic consolidation above still completes cleanly.
+  }
+
+  // Post-cycle safety guard: restore any protected owner rule or excess retirements above TIDY_UP_OPS_MAX_LOSS.
+  const allAfterScope = useButlerMemory.getState().memories.filter(
+    (m) => m.accountScope === useButlerMemory.getState().accountScope,
+  );
+  const initialAfterList = allAfterScope.filter((m) => isMemoryCurrent(m));
+  const initialAfterIds = new Set(initialAfterList.map((m) => m.id));
+  const supersededIds = new Set(
+    allAfterScope.filter((m) => Boolean(m.supersededBy)).map((m) => m.id),
+  );
+  const disappearedIds: string[] = [];
+  for (const beforeId of memBeforeMap.keys()) {
+    if (!initialAfterIds.has(beforeId) && !supersededIds.has(beforeId)) {
+      disappearedIds.push(beforeId);
+    }
+  }
+  if (disappearedIds.length > 0) {
+    const plan = selectBoundedRetirementIds(
+      [...memBeforeMap.values()],
+      disappearedIds,
+      TIDY_UP_OPS_MAX_LOSS,
+    );
+    const restoreIds = [...plan.skippedProtectedIds, ...plan.skippedCapIds];
+    const memStore = useButlerMemory.getState();
+    for (const restoreId of restoreIds) {
+      const prev = memBeforeMap.get(restoreId);
+      if (!prev) continue;
+      await memStore
+        .upsertMemory({
+          id: prev.id,
+          category: prev.category,
+          title: prev.title,
+          content: prev.content,
+          tags: prev.tags,
+          workspaceRoot: prev.workspaceRoot,
+          sourceKind: prev.sourceKind,
+          sourceRef: prev.sourceRef,
+          pinned: prev.pinned,
+          confidence: prev.confidence,
+          enabled: true,
+          expiresAt: prev.expiresAt,
+        })
+        .catch(() => undefined);
+    }
   }
 
   const memAfterList = useButlerMemory.getState().memories.filter(
