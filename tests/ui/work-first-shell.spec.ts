@@ -81,7 +81,7 @@ test('管家直达当前工作与同版证据，切回保留输入和手动侧�
   await notices.getByRole('button', { name: /待补充.*确认发布范围/ }).click();
   await expect(host.getByRole('complementary', { name: '工作详情' })).toContainText('确认发布范围');
   await host.getByRole('button', { name: '返回我的工作', exact: true }).click();
-  await expect(host.locator('.butler-surface-layout > aside')).toHaveCSS('width', '172px');
+  await expect(host.locator('.butler-surface-layout > aside')).toHaveCSS('width', '248px');
   await host.getByRole('button', { name: '收起会话列表', exact: true }).click();
   await host.getByRole('button', { name: '返回管家', exact: true }).click();
   await expect(input).toHaveValue('先保留这段草稿。');

@@ -28,27 +28,52 @@ export interface AgentHookEventPayload {
   timestampMs: number;
 }
 
+function hasTauriEventRuntime(): boolean {
+  if (typeof window === 'undefined') return false;
+  const internals = (window as unknown as {
+    __TAURI_EVENT_PLUGIN_INTERNALS__?: { unregisterListener?: unknown };
+  }).__TAURI_EVENT_PLUGIN_INTERNALS__;
+  return typeof internals?.unregisterListener === 'function';
+}
+
+async function safeListen<T>(
+  event: string,
+  handler: (event: Event<T>) => void,
+): Promise<UnlistenFn> {
+  if (!hasTauriEventRuntime()) {
+    return () => {};
+  }
+  const unlisten = await listen<T>(event, handler);
+  return () => {
+    try {
+      unlisten();
+    } catch {
+      // ignore teardown errors when event plugin internals are torn down
+    }
+  };
+}
+
 export function listenDesktopEvent<T>(
   event: string,
   handler: (event: Event<T>) => void,
 ): Promise<UnlistenFn> {
-  return listen<T>(event, handler);
+  return safeListen<T>(event, handler);
 }
 
 export function listenButlerPtyOutput(
   handler: (payload: ButlerPtyOutputPayload) => void,
 ): Promise<UnlistenFn> {
-  return listen<ButlerPtyOutputPayload>('butler-pty-output', (event) => handler(event.payload));
+  return safeListen<ButlerPtyOutputPayload>('butler-pty-output', (event) => handler(event.payload));
 }
 
 export function listenButlerPtyExit(
   handler: (payload: ButlerPtyExitPayload) => void,
 ): Promise<UnlistenFn> {
-  return listen<ButlerPtyExitPayload>('butler-pty-exit', (event) => handler(event.payload));
+  return safeListen<ButlerPtyExitPayload>('butler-pty-exit', (event) => handler(event.payload));
 }
 
 export function listenAgentHookEvent(
   handler: (payload: AgentHookEventPayload) => void,
 ): Promise<UnlistenFn> {
-  return listen<AgentHookEventPayload>('butler-agent-hook-event', (event) => handler(event.payload));
+  return safeListen<AgentHookEventPayload>('butler-agent-hook-event', (event) => handler(event.payload));
 }

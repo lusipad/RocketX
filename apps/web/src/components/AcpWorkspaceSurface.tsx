@@ -815,7 +815,7 @@ export default function AcpWorkspaceSurface() {
                 sessionId={activeSession.acpSessionId ?? activeSession.nativeSessionId ?? null}
                 onOpenInPty={() => {
                   const sid = activeSession.nativeSessionId ?? activeSession.acpSessionId;
-                  const preset = activeSession.preset.toLowerCase();
+                  const preset = (activeSession.preset ?? '').toLowerCase();
                   if (sid && (preset.includes('claude') || preset.includes('codex') || preset === 'pi')) {
                     const cliBin = preset.includes('claude') ? 'claude' : preset === 'pi' ? 'pi' : 'codex';
                     const cliArgs = preset.includes('claude')
@@ -1857,7 +1857,13 @@ export default function AcpWorkspaceSurface() {
                       <div className="mx-auto max-w-[760px]">
                         <ExternalContinuationBanner
                           workspaceRoot={activeSession.workspaceRoot}
-                          provider={activeSession.preset.includes('claude') ? 'claude' : activeSession.preset.includes('codex') ? 'codex' : activeSession.preset}
+                          provider={
+                            (activeSession.preset ?? '').toLowerCase().includes('claude')
+                              ? 'claude'
+                              : (activeSession.preset ?? '').toLowerCase().includes('codex')
+                                ? 'codex'
+                                : (activeSession.preset ?? '')
+                          }
                           sessionId={activeSession.nativeSessionId ?? activeSession.acpSessionId ?? null}
                           knownMessageIds={activeSession.messages.map((m) => m.id)}
                           onComposerLockChange={(locked) => setAcpExternalLocked(locked)}

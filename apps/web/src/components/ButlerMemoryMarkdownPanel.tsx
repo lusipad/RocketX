@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   ArrowDownToLine,
   ArrowUpFromLine,
+  ChevronDown,
+  ChevronRight,
   ExternalLink,
   FileText,
   Loader2,
@@ -67,6 +69,7 @@ export default function ButlerMemoryMarkdownPanel({
   const memories = useButlerMemory((s) => s.memories);
   const upsertMemory = useButlerMemory((s) => s.upsertMemory);
 
+  const [expanded, setExpanded] = useState(false);
   const [activeDoc, setActiveDoc] = useState<'soul' | 'memory'>('memory');
   const [snapshot, setSnapshot] = useState<ButlerMemoryMarkdownSnapshot | null>(null);
   const [soulText, setSoulText] = useState(DEFAULT_SOUL_MARKDOWN);
@@ -94,8 +97,9 @@ export default function ButlerMemoryMarkdownPanel({
   }, [accountScope, memories]);
 
   useEffect(() => {
+    if (!expanded) return;
     void refreshFiles();
-  }, [refreshFiles]);
+  }, [expanded, refreshFiles]);
 
   const handleSaveFiles = async () => {
     const soulCheck = validateMemoryNoSecrets(soulText);
@@ -233,35 +237,47 @@ export default function ButlerMemoryMarkdownPanel({
   return (
     <section className="rcx-machined-card space-y-3 rounded-2xl border border-line bg-surface-4 p-4 shadow-raise">
       <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="min-w-0">
+        <button
+          type="button"
+          onClick={() => setExpanded((prev) => !prev)}
+          aria-expanded={expanded}
+          className="min-w-0 flex-1 text-left"
+        >
           <h3 className="flex items-center gap-1.5 text-xs font-semibold text-ink">
+            {expanded ? <ChevronDown size={14} className="text-ink-3" aria-hidden="true" /> : <ChevronRight size={14} className="text-ink-3" aria-hidden="true" />}
             <FileText size={14} className="text-ink-2" aria-hidden="true" />
             <span>{t('agent.memoryMd.panelTitle')}</span>
           </h3>
           <p className="mt-0.5 text-xs text-ink-3">{t('agent.memoryMd.panelSubtitle')}</p>
-        </div>
+        </button>
         <div className="flex flex-wrap items-center gap-1">
           <div className="inline-flex rounded-lg border border-line-soft bg-surface-2 p-0.5">
             <button
               type="button"
-              onClick={() => setActiveDoc('memory')}
+              onClick={() => {
+                setActiveDoc('memory');
+                setExpanded(true);
+              }}
               className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
-                activeDoc === 'memory' ? 'bg-surface-4 text-ink shadow-raise' : 'text-ink-3 hover:text-ink'
+                expanded && activeDoc === 'memory' ? 'bg-surface-4 text-ink shadow-raise' : 'text-ink-3 hover:text-ink'
               }`}
             >
               MEMORY.md
             </button>
             <button
               type="button"
-              onClick={() => setActiveDoc('soul')}
+              onClick={() => {
+                setActiveDoc('soul');
+                setExpanded(true);
+              }}
               className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
-                activeDoc === 'soul' ? 'bg-surface-4 text-ink shadow-raise' : 'text-ink-3 hover:text-ink'
+                expanded && activeDoc === 'soul' ? 'bg-surface-4 text-ink shadow-raise' : 'text-ink-3 hover:text-ink'
               }`}
             >
               SOUL.md
             </button>
           </div>
-          {snapshot?.dirPath ? (
+          {expanded && snapshot?.dirPath ? (
             <button
               type="button"
               onClick={() => void handleOpenFolder()}
@@ -274,69 +290,73 @@ export default function ButlerMemoryMarkdownPanel({
         </div>
       </div>
 
-      {secretWarning ? (
-        <div role="alert" className="flex items-center gap-2 rounded-lg border border-danger/35 bg-danger/10 px-3 py-2 text-xs text-danger">
-          <ShieldAlert size={13} className="shrink-0" />
-          <span>{secretWarning}</span>
-        </div>
-      ) : null}
+      {expanded ? (
+        <>
+          {secretWarning ? (
+            <div role="alert" className="flex items-center gap-2 rounded-lg border border-danger/35 bg-danger/10 px-3 py-2 text-xs text-danger">
+              <ShieldAlert size={13} className="shrink-0" />
+              <span>{secretWarning}</span>
+            </div>
+          ) : null}
 
-      <textarea
-        value={activeDoc === 'soul' ? soulText : memoryText}
-        onChange={(e) => {
-          setSecretWarning(null);
-          if (activeDoc === 'soul') setSoulText(e.target.value);
-          else setMemoryText(e.target.value);
-        }}
-        rows={9}
-        disabled={loading}
-        spellCheck={false}
-        className="w-full resize-y rounded-xl border border-line bg-surface-2 p-3 font-mono text-xs leading-relaxed text-ink outline-none transition focus:border-primary"
-      />
+          <textarea
+            value={activeDoc === 'soul' ? soulText : memoryText}
+            onChange={(e) => {
+              setSecretWarning(null);
+              if (activeDoc === 'soul') setSoulText(e.target.value);
+              else setMemoryText(e.target.value);
+            }}
+            rows={9}
+            disabled={loading}
+            spellCheck={false}
+            className="w-full resize-y rounded-xl border border-line bg-surface-2 p-3 font-mono text-xs leading-relaxed text-ink outline-none transition focus:border-primary"
+          />
 
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            disabled={saving}
-            onClick={() => void handleSyncFromDb()}
-            className="inline-flex h-8 items-center gap-1 rounded-lg border border-line bg-surface-2 px-2.5 text-xs text-ink-2 transition hover:border-line-hover hover:text-ink disabled:opacity-50"
-          >
-            <ArrowDownToLine size={12} />
-            <span>{t('agent.memoryMd.syncFromDbBtn')}</span>
-          </button>
-          <button
-            type="button"
-            disabled={saving}
-            onClick={() => void handleImportToDb()}
-            className="inline-flex h-8 items-center gap-1 rounded-lg border border-line bg-surface-2 px-2.5 text-xs text-ink-2 transition hover:border-line-hover hover:text-ink disabled:opacity-50"
-          >
-            <ArrowUpFromLine size={12} />
-            <span>{t('agent.memoryMd.importToDbBtn')}</span>
-          </button>
-          {snapshot && snapshot.undoCount > 0 ? (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void handleSyncFromDb()}
+                className="inline-flex h-8 items-center gap-1 rounded-lg border border-line bg-surface-2 px-2.5 text-xs text-ink-2 transition hover:border-line-hover hover:text-ink disabled:opacity-50"
+              >
+                <ArrowDownToLine size={12} />
+                <span>{t('agent.memoryMd.syncFromDbBtn')}</span>
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void handleImportToDb()}
+                className="inline-flex h-8 items-center gap-1 rounded-lg border border-line bg-surface-2 px-2.5 text-xs text-ink-2 transition hover:border-line-hover hover:text-ink disabled:opacity-50"
+              >
+                <ArrowUpFromLine size={12} />
+                <span>{t('agent.memoryMd.importToDbBtn')}</span>
+              </button>
+              {snapshot && snapshot.undoCount > 0 ? (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void handleUndo()}
+                  className="inline-flex h-8 items-center gap-1 rounded-lg border border-line bg-surface-2 px-2.5 text-xs text-ink-2 transition hover:border-line-hover hover:text-ink disabled:opacity-50"
+                >
+                  <RotateCcw size={12} />
+                  <span>{t('agent.memoryMd.undoBtn', { count: snapshot.undoCount })}</span>
+                </button>
+              ) : null}
+            </div>
+
             <button
               type="button"
               disabled={saving}
-              onClick={() => void handleUndo()}
-              className="inline-flex h-8 items-center gap-1 rounded-lg border border-line bg-surface-2 px-2.5 text-xs text-ink-2 transition hover:border-line-hover hover:text-ink disabled:opacity-50"
+              onClick={() => void handleSaveFiles()}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-ink px-3 text-xs font-medium text-surface-1 shadow-raise transition hover:opacity-90 active:scale-[0.98] disabled:opacity-50"
             >
-              <RotateCcw size={12} />
-              <span>{t('agent.memoryMd.undoBtn', { count: snapshot.undoCount })}</span>
+              {saving ? <Loader2 size={12} className="animate-spin" /> : <Save size={12} />}
+              <span>{t('agent.memoryMd.saveFilesBtn')}</span>
             </button>
-          ) : null}
-        </div>
-
-        <button
-          type="button"
-          disabled={saving}
-          onClick={() => void handleSaveFiles()}
-          className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-ink px-3 text-xs font-medium text-surface-1 shadow-raise transition hover:opacity-90 active:scale-[0.98] disabled:opacity-50"
-        >
-          {saving ? <Loader2 size={12} className="animate-spin" /> : <Save size={12} />}
-          <span>{t('agent.memoryMd.saveFilesBtn')}</span>
-        </button>
-      </div>
+          </div>
+        </>
+      ) : null}
     </section>
   );
 }
