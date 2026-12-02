@@ -78,7 +78,7 @@ export default function WorkInspectionStrip({
     return true;
   });
 
-  const visibleBlindSpots = extraItems.slice(0, 2);
+  const visibleBlindSpots = extraItems.slice(0, 3);
 
   return (
     <section
@@ -170,9 +170,9 @@ export default function WorkInspectionStrip({
           >
             {visibleBlindSpots.map((item) => {
               const Icon =
-                item.kind === 'needs_decision'
+                item.kind === 'needs_decision' || (item.kind === 'remote_risk' && item.severity === 'high')
                   ? AlertTriangle
-                  : item.kind === 'uncommitted_changes'
+                  : item.kind === 'uncommitted_changes' || item.kind === 'remote_risk'
                     ? GitBranch
                     : item.kind === 'ready_to_close'
                       ? CheckCircle2

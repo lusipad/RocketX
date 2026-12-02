@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { workContextPathKey } from '../lib/workContext';
+import type { GitHubWorkRadarSnapshot } from '../platform/desktopCommands';
 import type {
   ManualStatusOverride,
   WorkPanelViewMode,
@@ -84,6 +85,7 @@ function currentOwnerScope(): string {
 export interface WorkPanelViewState extends PersistedWorkPanelScopeState {
   scope: string;
   gitBriefs: Record<string, WorkspaceGitBrief>;
+  githubRadar: GitHubWorkRadarSnapshot | null;
   syncing: boolean;
   lastSyncedAt: number | null;
   focusWorkId: string | null;
@@ -94,6 +96,7 @@ export interface WorkPanelViewState extends PersistedWorkPanelScopeState {
   setCustomSummary: (cardId: string, summary: string | null) => void;
   dismissInspection: (id: string) => void;
   setGitBrief: (brief: WorkspaceGitBrief) => void;
+  setGithubRadar: (snapshot: GitHubWorkRadarSnapshot | null) => void;
   setSyncStatus: (patch: { syncing?: boolean; lastSyncedAt?: number | null }) => void;
   setFocusWorkId: (workId: string | null) => void;
 }
@@ -120,6 +123,7 @@ export const useWorkPanelView = create<WorkPanelViewState>((set, get) => {
     scope: initialScope,
     ...initial,
     gitBriefs: {},
+    githubRadar: null,
     syncing: false,
     lastSyncedAt: null,
     focusWorkId: null,
@@ -131,6 +135,7 @@ export const useWorkPanelView = create<WorkPanelViewState>((set, get) => {
         scope: nextScope,
         ...loaded,
         gitBriefs: get().scope === nextScope ? get().gitBriefs : {},
+        githubRadar: get().scope === nextScope ? get().githubRadar : null,
       });
     },
 
@@ -187,6 +192,8 @@ export const useWorkPanelView = create<WorkPanelViewState>((set, get) => {
         },
       }));
     },
+
+    setGithubRadar: (githubRadar) => set({ githubRadar }),
 
     setSyncStatus: (patch) => {
       set((state) => ({

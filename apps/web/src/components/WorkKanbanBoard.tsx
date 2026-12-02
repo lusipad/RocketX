@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent } from 'react';
-import { History, Inbox, LayoutList, PanelLeft, Plus, Search, SquareKanban } from 'lucide-react';
+import { GitPullRequest, History, Inbox, LayoutList, PanelLeft, Plus, Search, SquareKanban } from 'lucide-react';
 import { openOrResumeWorkSession, parseWorkSessionProviderMeta, promoteWorkSessionToCard } from '../agent/superAgentBridge';
 import { manualTransitionWorkCard, reconcileAutoTrackedCardStages, runWorkPanelSyncCycle } from '../agent/workPanelTracker';
+import { analyzeRemoteCandidateWithButler, formatRemoteRadarForButlerReview, importRemoteCandidateToWorkCard } from '../agent/workRemoteRadar';
 import type { NativeWorkSessionRecord, WorkCardWaitState } from '../platform/desktopCommands';
 import type { NativeWorkSnapshot } from '../platform/nativeWorkRuntime';
 import { handoffToButlerTask } from '../lib/butlerTaskHandoff';
 import { isTauriRuntime } from '../lib/http';
 import { findWorkResultReply, pendingInvestigation, unresolvedWorkDelivery } from '../lib/nativeWorkResult';
 import { analyzeWorkInspection, distillWorkCardDigest, extractConciseSentences, resolveQuickStatusFromCard, type WorkInspectionItem, type WorkPanelViewMode, type WorkQuickStatusKey } from '../lib/workCardDigest';
+import { buildRemoteInspectionItems, buildRemoteRadarSummary, formatRemoteCardPulseText } from '../lib/workRemoteRadar';
 import { workContextPathKey } from '../lib/workContext';
 import { captureButlerAccountGeneration, captureButlerRuntimeAccountContext, subscribeButlerAccountSelection } from '../platform/butlerAccountReady';
 import { openDesktopDialog } from '../platform/desktopDialog';
@@ -22,6 +24,7 @@ import { newWorkDraftKey, useNewWorkDraft, useNewWorkDrafts } from '../stores/ne
 import { toast, useToast } from '../stores/toast';
 import { todayKey, useTodos } from '../stores/todos';
 import { useUI } from '../stores/ui';
+import { useWorkbench } from '../stores/workbench';
 import { useWorkLedger } from '../stores/workLedger';
 import { useWorkPanelView } from '../stores/workPanelView';
 import { canAnswerWorkDecision } from './NativeWorkCardControls';
@@ -31,6 +34,7 @@ import WorkInspectionStrip from './WorkInspectionStrip';
 import { AUTONOMY_MODE_LABELS, decisionHeadline, ISSUE_DESCRIPTION_KEYS, PENDING_DESCRIPTION_KEYS, SESSION_CONTROL_BADGES, shortWorkspaceName, WAIT_STATE_LABELS, WORK_GROUPS, WORK_KANBAN_STAGES, type WorkGroup } from './workKanbanConstants';
 import WorkNewForm from './WorkNewForm';
 import WorkPanelRow from './WorkPanelRow';
+import WorkRemoteRadarDrawer from './WorkRemoteRadarDrawer';
 import WorkSessionHistoryPreview from './WorkSessionHistoryPreview';
 import WorkSessionImport from './WorkSessionImport';
 import { areNativeWorkSnapshotsEqual, nativeObservationKey } from './workSnapshotEquality';
@@ -61,16 +65,24 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
   const manualOverrides = useWorkPanelView((state) => state.manualOverrides);
   const customSummaries = useWorkPanelView((state) => state.customSummaries);
   const gitBriefs = useWorkPanelView((state) => state.gitBriefs);
+  const githubRadar = useWorkPanelView((state) => state.githubRadar);
   const dismissedInspectionIds = useWorkPanelView((state) => state.dismissedInspectionIds);
   const dismissInspection = useWorkPanelView((state) => state.dismissInspection);
   const trackerSyncing = useWorkPanelView((state) => state.syncing);
   const lastSyncedAt = useWorkPanelView((state) => state.lastSyncedAt);
+  const adoConfig = useWorkbench((state) => state.config);
+  const adoError = useWorkbench((state) => state.error);
+  const adoLastRefresh = useWorkbench((state) => state.lastRefresh);
+  const adoWorkItems = useWorkbench((state) => state.workItems);
+  const adoPrs = useWorkbench((state) => state.prs);
+  const adoBuilds = useWorkbench((state) => state.builds);
 
   const [waitFilter, setWaitFilter] = useState<'all' | 'attention' | WorkCardWaitState>('all');
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
   const [resultEntry, setResultEntry] = useState<WorkEntry | null>(null);
   const consumedEntry = useRef<WorkEntry | null>(null);
   const [poolOpen, setPoolOpen] = useState(false);
+  const [remoteOpen, setRemoteOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [compactLayout, setCompactLayout] = useState(false);
   const [dropGroupKey, setDropGroupKey] = useState<string | null>(null);
@@ -335,7 +347,12 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
     mutations.observe(content, { childList: true, subtree: true });
     updateOverlay();
     return () => { observer.disconnect(); mutations.disconnect(); restore(); };
-  }, [selectedCardId, searchOpen, poolOpen, newWorkOpen]);
+  }, [selectedCardId, searchOpen, poolOpen, remoteOpen, newWorkOpen]);
+
+  const remoteRadar = useMemo(() => buildRemoteRadarSummary({
+    adoConfigured: Boolean(adoConfig?.adoBase), adoAccount: adoConfig?.account ?? '', adoError, adoLastRefresh,
+    adoWorkItems, adoPrs, adoBuilds, githubRadar, cards, links, sessions, gitBriefs, todayKey: todayKey(),
+  }), [adoConfig, adoError, adoLastRefresh, adoWorkItems, adoPrs, adoBuilds, githubRadar, cards, links, sessions, gitBriefs]);
 
   const rows = useMemo(() => cards.map((card) => {
     const cardSessions = sessions.filter((session) => session.todoId === card.id).sort((a, b) => b.updatedAt - a.updatedAt);
@@ -370,13 +387,24 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
         && cardSessions.some((newer) => newer.updatedAt > item.updatedAt && ['idle', 'ended', 'running'].includes(newer.runtimeStatus));
       return !recovered;
     });
+    const manualLock = manualOverrides[card.id];
+    const remotePulse = remoteRadar.cardPulses[card.id];
+    const remotePulseText = formatRemoteCardPulseText(remotePulse, {
+      ciFailed: (ref, checks) => t('agent.workPanel.remote.cardDigestCiFailed', { ref, checks }),
+      changesRequested: (ref) => t('agent.workPanel.remote.cardDigestChangesRequested', { ref }),
+      reviewNeeded: (ref) => t('agent.workPanel.remote.cardDigestReviewNeeded', { ref }),
+      overdue: (ref, date) => t('agent.workPanel.remote.cardDigestOverdue', { ref, date }),
+      merged: (ref) => t('agent.workPanel.remote.cardDigestMerged', { ref }),
+      closed: (ref) => t('agent.workPanel.remote.cardDigestClosed', { ref }),
+      approved: (ref) => t('agent.workPanel.remote.cardDigestApproved', { ref }),
+    });
+    const remoteBlocked = Boolean(remotePulse?.attention && !manualLock && !card.done && card.state.stage !== 'done' && card.state.waitState !== 'paused');
     const attention = Boolean(uncertain || startIssue) || ['waiting_input', 'waiting_approval', 'blocked'].includes(card.state.waitState)
-      || pending.length > 0 || Boolean(observedIssue)
+      || pending.length > 0 || Boolean(observedIssue) || remoteBlocked
       || Boolean(snapshot && (['waiting_input', 'waiting_approval'].includes(snapshot.runtimeStatus) || snapshot.error
         || snapshot.decisions.some((decision) => decision.state === 'pending' || decision.state === 'unknown')))
       || Boolean(verifiedRecord && !latestEvidence.passed);
     const liveRunning = snapshot ? snapshot.connectionStatus === 'connected' && snapshot.runtimeStatus === 'running' : cardSessions.some((item) => item.runtimeStatus === 'running');
-    const manualLock = manualOverrides[card.id];
     let group: WorkGroup = 'saved';
     if (attention) group = 'attention';
     else if (card.done || card.state.stage === 'done') group = 'history';
@@ -389,7 +417,7 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
     else if (card.state.waitState !== 'canceled') {
       if (snapshot?.admissionWait) group = 'saved';
       else if (card.state.waitState === 'waiting_external' || liveRunning) group = 'active';
-      else if (latestEvidence || (snapshot?.runtimeStatus === 'idle' && resultReply)) group = 'results';
+      else if (latestEvidence || remotePulse?.readyToClose || (snapshot?.runtimeStatus === 'idle' && resultReply)) group = 'results';
     }
     const boundRoot = links.find((link) => link.todoId === card.id && link.kind === 'kanban_card' && link.stateSnapshot === 'workspace')?.repo;
     const roots = [...new Set([...cardSessions.map((item) => item.workspaceRoot), boundRoot].filter((value): value is string => Boolean(value)))];
@@ -397,8 +425,8 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
     const project = card.state.projectKey || card.adoProject || (roots.length === 1 ? shortWorkspaceName(roots[0], t) : roots.length > 1 ? t('agent.kanban.projectMultiple') : t('agent.kanban.projectPersonal'));
     const sessionMetas = cardSessions.map((s) => parseWorkSessionProviderMeta(s));
     const sessionSourceLabels = [...new Set(sessionMetas.map((m) => m.label))].join(' / ');
-    const hasDisplaySource = Boolean(sessionSourceLabels || card.adoWorkItemId || card.source === 'message');
-    const source = sessionSourceLabels || (card.adoWorkItemId ? 'ADO' : card.source === 'message' ? t('agent.kanban.sourceMessage') : t('agent.kanban.sourceManual'));
+    const hasDisplaySource = Boolean(sessionSourceLabels || remotePulse?.sourceLabel || card.adoWorkItemId || card.source === 'message');
+    const source = sessionSourceLabels || remotePulse?.sourceLabel || (card.adoWorkItemId ? 'ADO' : card.source === 'message' ? t('agent.kanban.sourceMessage') : t('agent.kanban.sourceManual'));
     const rawAssistantText = snapshot?.messages.filter((message) => message.role === 'assistant').at(-1)?.text;
     const sessionPreview = sessionMetas.map((m) => m.preview).find((preview) => preview?.trim() && preview.trim() !== card.title.trim() && preview.trim() !== card.state.goal?.trim());
     const updatedAt = Math.max(card.updatedAt || card.createdAt, ...cardSessions.map((s) => s.updatedAt));
@@ -411,12 +439,13 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
       || (snapshot?.decisions.some((item) => item.state === 'pending') ? t('agent.kanban.reasonPendingDecision') : null)
       || (card.state.waitState !== 'none' ? card.state.waitReason : null)
       || (pending.length ? (pendingKey ? t(pendingKey) : t('agent.kanban.reasonPendingActionFallback')) : null)
-      || (issueKey ? t(issueKey) : null);
+      || (issueKey ? t(issueKey) : null)
+      || (remoteBlocked ? remotePulseText : null);
 
     const waiting = card.state.waitState !== 'none';
     const waitingLabel = t(WAIT_STATE_LABELS[card.state.waitState].labelKey);
     const isUnverifiedStatus = Boolean(
-      !manualLock && !snapshot?.admissionWait && group !== 'active' && group !== 'history' && !waiting && !observedIssue && !pending.length
+      !manualLock && !snapshot?.admissionWait && group !== 'active' && group !== 'history' && !waiting && !observedIssue && !pending.length && !remotePulse?.readyToClose
       && (snapshot?.runtimeStatus === 'unknown' || snapshot?.connectionStatus === 'unknown' || (!snapshot && (session?.runtimeStatus === 'unknown' || card.state.stage === 'in_progress'))),
     );
     const statusBadgeText = isUnverifiedStatus ? t('agent.kanban.status.unverifiedExecution') : null;
@@ -426,6 +455,7 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
     const pendingStart = pendingInvestigation(snapshot);
     const stoppedText = group === 'stopped' && card.state.waitState !== 'paused' ? t('agent.kanban.situation.stopped') : null;
     const fallbackText = group === 'history' ? t('agent.kanban.situation.noCurrentEvidence')
+      : (!remoteBlocked && remotePulseText) ? remotePulseText
       : !session && roots.length ? t('agent.kanban.situation.boundWaitingExecutor') : null;
     const digest = distillWorkCardDigest({
       title: card.title, customSummary: customSummaries[card.id], blockerReason: reason,
@@ -450,7 +480,7 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
       resultReply, uncertain, opening, attention, liveRunning, quickStatus, isManualLocked: Boolean(manualLock),
     };
   }).sort((a, b) => b.updatedAt - a.updatedAt || compareLocaleText(a.card.id, b.card.id, locale)), [
-    cards, sessions, links, evidences, actions, nativeSnapshots, nativeEventVersions, startTrials, selectedAccountScope, manualOverrides, customSummaries, gitBriefs, locale, t,
+    cards, sessions, links, evidences, actions, nativeSnapshots, nativeEventVersions, startTrials, selectedAccountScope, manualOverrides, customSummaries, gitBriefs, remoteRadar, locale, t,
   ]);
 
   const effectiveLayout = compactLayout || viewMode === 'list' ? 'list' : 'kanban';
@@ -493,29 +523,52 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
     if (featured.group === 'results') viewResult(featured); else selectWork(featured.card.id);
   };
 
-  const inspectionItems = useMemo(() => analyzeWorkInspection({
-    cards, sessions, evidences, actions, todos, gitBriefs, dismissedIds: dismissedInspectionIds, todayKey: todayKey(),
-    labels: {
-      needsDecisionTitle: (title) => t('agent.workPanel.inspect.needsDecisionTitle', { title }),
-      needsDecisionAction: t('agent.workPanel.inspect.needsDecisionAction'),
-      uncommittedTitle: (repo, count) => t('agent.workPanel.inspect.uncommittedTitle', { repo, count }),
-      uncommittedDetail: (branch) => t('agent.workPanel.inspect.uncommittedDetail', { branch }),
-      uncommittedOpenCardAction: t('agent.workPanel.inspect.uncommittedOpenCardAction'),
-      uncommittedAskButlerAction: t('agent.workPanel.inspect.uncommittedAskButlerAction'),
-      stalledTitle: (title) => t('agent.workPanel.inspect.stalledTitle', { title }),
-      stalledDetail: (hours) => t('agent.workPanel.inspect.stalledDetail', { hours }),
-      stalledAction: t('agent.workPanel.inspect.stalledAction'),
-      readyToCloseTitle: (title) => t('agent.workPanel.inspect.readyToCloseTitle', { title }),
-      readyToCloseDetail: t('agent.workPanel.inspect.readyToCloseDetail'),
-      readyToCloseAction: t('agent.workPanel.inspect.readyToCloseAction'),
-      untrackedSessionTitle: (title) => t('agent.workPanel.inspect.untrackedSessionTitle', { title }),
-      untrackedSessionDetail: (provider) => t('agent.workPanel.inspect.untrackedSessionDetail', { provider }),
-      untrackedSessionAction: t('agent.workPanel.inspect.untrackedSessionAction'),
-      overdueTodoTitle: (count) => t('agent.workPanel.inspect.overdueTodoTitle', { count }),
-      overdueTodoDetail: (sample) => t('agent.workPanel.inspect.overdueTodoDetail', { sample }),
-      overdueTodoAction: t('agent.workPanel.inspect.overdueTodoAction'),
-    },
-  }), [cards, sessions, evidences, actions, todos, gitBriefs, dismissedInspectionIds, t]);
+  const inspectionItems = useMemo(() => {
+    const remoteItems = buildRemoteInspectionItems({
+      summary: remoteRadar, cards, dismissedIds: dismissedInspectionIds, maxItems: 3,
+      labels: {
+        ciFailedTitle: (ref, title) => t('agent.workPanel.remote.inspectCiFailedTitle', { ref, title }),
+        ciFailedDetail: (checks) => t('agent.workPanel.remote.inspectCiFailedDetail', { checks }),
+        changesRequestedTitle: (ref, title) => t('agent.workPanel.remote.inspectChangesTitle', { ref, title }),
+        changesRequestedDetail: (reviewer) => t('agent.workPanel.remote.inspectChangesDetail', { reviewer }),
+        reviewNeededTitle: (ref, title) => t('agent.workPanel.remote.inspectReviewTitle', { ref, title }),
+        reviewNeededDetail: (repo, hours) => t('agent.workPanel.remote.inspectReviewDetail', { repo, hours }),
+        overdueTitle: (ref, title) => t('agent.workPanel.remote.inspectOverdueTitle', { ref, title }),
+        overdueDetail: (date, project) => t('agent.workPanel.remote.inspectOverdueDetail', { date, project }),
+        mergedReadyTitle: (title, ref) => t('agent.workPanel.remote.inspectMergedTitle', { title, ref }),
+        mergedReadyDetail: (repo) => t('agent.workPanel.remote.inspectMergedDetail', { repo }),
+        actionAiAnalyze: t('agent.workPanel.remote.aiFixCiBtn'),
+        actionAiReviewDiff: t('agent.workPanel.remote.aiReviewDiffBtn'),
+        actionImportWork: t('agent.workPanel.remote.importBtn'),
+        actionMarkDone: t('agent.workPanel.inspect.readyToCloseAction'),
+      },
+    });
+    const localItems = analyzeWorkInspection({
+      cards, sessions, evidences, actions, todos, gitBriefs, dismissedIds: dismissedInspectionIds, todayKey: todayKey(),
+      labels: {
+        needsDecisionTitle: (title) => t('agent.workPanel.inspect.needsDecisionTitle', { title }),
+        needsDecisionAction: t('agent.workPanel.inspect.needsDecisionAction'),
+        uncommittedTitle: (repo, count) => t('agent.workPanel.inspect.uncommittedTitle', { repo, count }),
+        uncommittedDetail: (branch) => t('agent.workPanel.inspect.uncommittedDetail', { branch }),
+        uncommittedOpenCardAction: t('agent.workPanel.inspect.uncommittedOpenCardAction'),
+        uncommittedAskButlerAction: t('agent.workPanel.inspect.uncommittedAskButlerAction'),
+        stalledTitle: (title) => t('agent.workPanel.inspect.stalledTitle', { title }),
+        stalledDetail: (hours) => t('agent.workPanel.inspect.stalledDetail', { hours }),
+        stalledAction: t('agent.workPanel.inspect.stalledAction'),
+        readyToCloseTitle: (title) => t('agent.workPanel.inspect.readyToCloseTitle', { title }),
+        readyToCloseDetail: t('agent.workPanel.inspect.readyToCloseDetail'),
+        readyToCloseAction: t('agent.workPanel.inspect.readyToCloseAction'),
+        untrackedSessionTitle: (title) => t('agent.workPanel.inspect.untrackedSessionTitle', { title }),
+        untrackedSessionDetail: (provider) => t('agent.workPanel.inspect.untrackedSessionDetail', { provider }),
+        untrackedSessionAction: t('agent.workPanel.inspect.untrackedSessionAction'),
+        overdueTodoTitle: (count) => t('agent.workPanel.inspect.overdueTodoTitle', { count }),
+        overdueTodoDetail: (sample) => t('agent.workPanel.inspect.overdueTodoDetail', { sample }),
+        overdueTodoAction: t('agent.workPanel.inspect.overdueTodoAction'),
+      },
+    });
+    const sevRank = { high: 3, medium: 2, info: 1 } as const;
+    return [...remoteItems, ...localItems].sort((a, b) => sevRank[b.severity] - sevRank[a.severity]).slice(0, 5);
+  }, [remoteRadar, cards, sessions, evidences, actions, todos, gitBriefs, dismissedInspectionIds, t]);
 
   const handleRunInspectionAction = async (item: WorkInspectionItem) => {
     try {
@@ -532,6 +585,12 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
         toast.success(t('agent.workPanel.toastSessionPromoted'));
       } else if (item.primaryAction === 'ask_butler_commit' && item.workspaceRoot) {
         await handoffToButlerTask(t('agent.workPanel.askButlerCommitPrompt', { path: item.workspaceRoot }), t('agent.workPanel.askButlerCommitTitle', { repo: shortWorkspaceName(item.workspaceRoot, t) }));
+      } else if (item.primaryAction === 'ai_analyze_remote' && item.remoteKey) {
+        const cand = remoteRadar.items.find((c) => c.key === item.remoteKey);
+        if (cand) await analyzeRemoteCandidateWithButler(cand);
+      } else if (item.primaryAction === 'import_remote' && item.remoteKey) {
+        const cand = remoteRadar.items.find((c) => c.key === item.remoteKey);
+        if (cand) { const card = await importRemoteCandidateToWorkCard(cand); selectWork(card.id); toast.success(t('agent.workPanel.remote.toastImported', { title: card.title })); }
       } else if (item.primaryAction === 'open_todos') setModule('todos');
     } catch (error) { toast.error(error instanceof Error ? error.message : String(error)); }
   };
@@ -539,7 +598,8 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
   const handleAskButlerReview = () => {
     const summaryLines = rows.filter((r) => r.group !== 'history').slice(0, 10).map((r) => `- [${r.group}] ${r.card.title} (${r.project})${r.digest ? `：${r.digest}` : ''}`);
     const dirtyLines = Object.values(gitBriefs).filter((g) => g.dirtyCount > 0).map((g) => `- ${shortWorkspaceName(g.workspaceRoot, t)} (${g.branch ?? 'HEAD'}): ${g.dirtyCount} uncommitted`);
-    const prompt = [t('agent.workPanel.butlerInspectPromptIntro'), ...(summaryLines.length ? summaryLines : [t('agent.workPanel.butlerInspectNoActive')]), ...(dirtyLines.length ? ['', t('agent.workPanel.butlerInspectDirtyHeading'), ...dirtyLines] : [])].join('\n');
+    const remoteLines = formatRemoteRadarForButlerReview(remoteRadar);
+    const prompt = [t('agent.workPanel.butlerInspectPromptIntro'), ...(summaryLines.length ? summaryLines : [t('agent.workPanel.butlerInspectNoActive')]), ...(dirtyLines.length ? ['', t('agent.workPanel.butlerInspectDirtyHeading'), ...dirtyLines] : []), ...(remoteLines.length ? ['', t('agent.workPanel.remote.butlerInspectHeading'), ...remoteLines] : [])].join('\n');
     void handoffToButlerTask(prompt, t('agent.workPanel.butlerInspectTaskTitle')).catch((err) => toast.error(err instanceof Error ? err.message : String(err)));
   };
 
@@ -615,8 +675,12 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
           <h1 className="text-base font-semibold text-ink">{t('agent.kanban.headerTitle')}</h1>
           <span className="rounded-full border border-line bg-surface-4 px-2 py-0.5 text-2xs font-medium tabular-nums text-ink-3 shadow-raise">{cards.length}</span>
         </div>
-        {!poolOpen && !selectedCard && (
+        {!poolOpen && !remoteOpen && !selectedCard && (
           <div className="work-board-entry-actions">
+            <button type="button" aria-label={t('agent.workPanel.remote.entryBtnAria')} className="work-first-secondary-button" onClick={() => { setRemoteOpen(true); if (!remoteRadar.fetchedAt) void runWorkPanelSyncCycle({ forceRemote: true }); }}>
+              <GitPullRequest size={14} />{t('agent.workPanel.remote.entryBtn')}
+              {remoteRadar.actionableCount > 0 ? <span className="rounded-full bg-primary/15 px-1.5 py-0.5 text-2xs font-semibold tabular-nums text-primary">{remoteRadar.actionableCount}</span> : null}
+            </button>
             <button type="button" className="work-first-secondary-button" onClick={() => setPoolOpen(true)}><History size={14} />{t('agent.kanban.addExistingSession')}</button>
             <button type="button" aria-expanded={newWorkOpen} className="work-first-primary-button" onClick={() => showNewWork(!newWorkOpen)}><Plus size={14} />{t('agent.kanban.newWorkBtn')}</button>
           </div>
@@ -639,6 +703,10 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
             <div className="min-h-0 flex-1 overflow-auto p-5">
               <WorkSessionImport scanning={scanningSessions} scanError={sessionSyncError} onRefresh={() => refreshSessions(false)} onSelectWork={(id) => { selectWork(id); setPoolOpen(false); }} onClose={() => setPoolOpen(false)} />
             </div>
+          ) : remoteOpen ? (
+            <div className="min-h-0 flex-1 overflow-auto p-5">
+              <WorkRemoteRadarDrawer summary={remoteRadar} syncing={trackerSyncing} onRefresh={() => void runWorkPanelSyncCycle({ forceRemote: true })} onSelectWork={(id) => { selectWork(id); setRemoteOpen(false); }} onClose={() => setRemoteOpen(false)} />
+            </div>
           ) : (
             <>
               {!newWorkOpen && (rows.length > 0 || inspectionItems.length > 0) && (
@@ -651,7 +719,7 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
                   visibleCardIds={new Set(filteredRows.filter((r) => r.group !== 'history').map((r) => r.card.id))}
                   featured={featured ? { group: featured.group, cardTitle: featured.card.title, verifiedRecord: featured.verifiedRecord, text: featureText, actionLabel: featureAction, onOpen: openFeatured } : null}
                   inspectionItems={inspectionItems} onRunInspectionAction={(item) => void handleRunInspectionAction(item)}
-                  onDismissInspection={dismissInspection} onSyncNow={() => void runWorkPanelSyncCycle({ forceGit: true })}
+                  onDismissInspection={dismissInspection} onSyncNow={() => void runWorkPanelSyncCycle({ forceGit: true, forceRemote: true })}
                   onAskButlerReview={handleAskButlerReview}
                 />
               )}

@@ -39,7 +39,8 @@ export type WorkInspectionKind =
   | 'uncommitted_changes'
   | 'stalled_work'
   | 'ready_to_close'
-  | 'untracked_activity';
+  | 'untracked_activity'
+  | 'remote_risk';
 
 export type WorkInspectionActionKind =
   | 'open_card'
@@ -47,7 +48,9 @@ export type WorkInspectionActionKind =
   | 'mark_done'
   | 'promote_session'
   | 'ask_butler_commit'
-  | 'open_todos';
+  | 'open_todos'
+  | 'ai_analyze_remote'
+  | 'import_remote';
 
 export interface WorkInspectionItem {
   id: string;
@@ -61,6 +64,7 @@ export interface WorkInspectionItem {
   sessionId?: string;
   workspaceRoot?: string;
   todoId?: string;
+  remoteKey?: string;
 }
 
 const BOILERPLATE_OPENING_RE =

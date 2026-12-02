@@ -15,6 +15,11 @@ import { useWorkPanelView } from '../stores/workPanelView';
 import { observeWorkArtifacts } from './workArtifacts';
 import { evaluateCardCompletionGate, isFollowedWork } from './workCoordinator';
 import {
+  pollRemoteWorkSources,
+  reconcileRemoteLinkedCards,
+  resetWorkRemoteRadarForTests,
+} from './workRemoteRadar';
+import {
   AUTO_BOARDED_SESSIONS_STORAGE_KEY,
   getSuperAgentRuntimeDrivers,
   promoteWorkSessionToCard,
@@ -274,6 +279,7 @@ async function inspectActiveWorkspacesGit(
 
 export async function runWorkPanelSyncCycle(options: {
   forceGit?: boolean;
+  forceRemote?: boolean;
   autoPromoteRecent?: boolean;
 } = {}): Promise<void> {
   if (syncInFlight) return syncInFlight;
@@ -325,6 +331,12 @@ export async function runWorkPanelSyncCycle(options: {
       await inspectActiveWorkspacesGit(scope, Boolean(options.forceGit));
       if (resolveButlerAccountScope() !== scope) return;
 
+      await pollRemoteWorkSources(scope, Boolean(options.forceRemote ?? options.forceGit));
+      if (resolveButlerAccountScope() !== scope) return;
+
+      await reconcileRemoteLinkedCards(scope);
+      if (resolveButlerAccountScope() !== scope) return;
+
       useWorkPanelView.getState().setSyncStatus({
         syncing: false,
         lastSyncedAt: Date.now(),
@@ -344,6 +356,7 @@ export async function runWorkPanelSyncCycle(options: {
 
 export function resetWorkPanelTrackerForTests(): void {
   lastGitInspectedAt.clear();
+  resetWorkRemoteRadarForTests();
   syncInFlight = null;
 }
 

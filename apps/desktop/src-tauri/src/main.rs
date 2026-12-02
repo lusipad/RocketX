@@ -1772,6 +1772,7 @@ fn main() {
             github_connector::butler_github_get_pr_failed_checks,
             github_connector::butler_github_create_comment,
             github_connector::butler_github_detect_workspace_repo,
+            github_connector::butler_github_work_radar,
             browser_tool::butler_browser_inspect,
             butler_worktree::butler_workspace_git_inspect,
             butler_worktree::butler_worktree_prepare,

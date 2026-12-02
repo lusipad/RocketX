@@ -1892,6 +1892,71 @@ export async function butlerGithubGetPrFailedChecks(input: {
   return invoke<GitHubPrFailedChecksResult>('butler_github_get_pr_failed_checks', input);
 }
 
+export interface GitHubRadarRepoInput {
+  owner: string;
+  repo: string;
+}
+
+export interface GitHubRadarRepoBinding {
+  owner: string;
+  repo: string;
+  workspaceRoots: string[];
+}
+
+export interface GitHubRadarPull {
+  owner: string;
+  repo: string;
+  number: number;
+  title: string;
+  state: string;
+  merged: boolean;
+  author: string;
+  headRef: string;
+  headSha: string;
+  baseRef: string;
+  draft: boolean;
+  requestedReviewers: string[];
+  reviewState: 'changes_requested' | 'approved' | 'review_required' | 'none' | string;
+  ciState: 'failing' | 'passing' | 'pending' | 'none' | string;
+  failedCheckNames: string[];
+  htmlUrl: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GitHubRadarIssue {
+  owner: string;
+  repo: string;
+  number: number;
+  title: string;
+  state: string;
+  author: string;
+  assignees: string[];
+  labels: string[];
+  htmlUrl: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GitHubWorkRadarSnapshot {
+  configured: boolean;
+  viewerLogin: string | null;
+  repos: GitHubRadarRepoBinding[];
+  prs: GitHubRadarPull[];
+  issues: GitHubRadarIssue[];
+  fetchedAt: number;
+}
+
+export async function butlerGithubWorkRadar(input?: {
+  workspaceRoots?: string[];
+  explicitRepos?: GitHubRadarRepoInput[];
+}): Promise<GitHubWorkRadarSnapshot> {
+  return invoke<GitHubWorkRadarSnapshot>('butler_github_work_radar', {
+    workspaceRoots: input?.workspaceRoots ?? [],
+    explicitRepos: input?.explicitRepos ?? [],
+  });
+}
+
 export interface AgentHookServerInfo {
   active: boolean;
   port: number;

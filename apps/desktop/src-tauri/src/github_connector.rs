@@ -128,6 +128,71 @@ pub struct GitHubPrFailedChecksResult {
     pub failed_checks: Vec<GitHubPrFailedCheckItem>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubRadarRepoInput {
+    pub owner: String,
+    pub repo: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubRadarRepoBinding {
+    pub owner: String,
+    pub repo: String,
+    pub workspace_roots: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubRadarPull {
+    pub owner: String,
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub state: String,
+    pub merged: bool,
+    pub author: String,
+    pub head_ref: String,
+    pub head_sha: String,
+    pub base_ref: String,
+    pub draft: bool,
+    pub requested_reviewers: Vec<String>,
+    pub review_state: String,
+    pub ci_state: String,
+    pub failed_check_names: Vec<String>,
+    pub html_url: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubRadarIssue {
+    pub owner: String,
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub state: String,
+    pub author: String,
+    pub assignees: Vec<String>,
+    pub labels: Vec<String>,
+    pub html_url: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubWorkRadarSnapshot {
+    pub configured: bool,
+    pub viewer_login: Option<String>,
+    pub repos: Vec<GitHubRadarRepoBinding>,
+    pub prs: Vec<GitHubRadarPull>,
+    pub issues: Vec<GitHubRadarIssue>,
+    pub fetched_at: u64,
+}
+
 const MAX_PR_FAILED_CHECKS: usize = 5;
 const MAX_PR_CHECK_LOG_LINES: usize = 150;
 const MAX_PR_CHECK_LOG_BYTES: usize = 16 * 1024;
@@ -1008,6 +1073,442 @@ pub(crate) async fn create_pull_request_via_api(
         .map(str::to_string))
 }
 
+fn summarize_check_runs_status(runs: &[serde_json::Value]) -> (String, Vec<String>) {
+    if runs.is_empty() {
+        return ("none".to_string(), Vec::new());
+    }
+    let mut failed_names = Vec::new();
+    let mut any_pending = false;
+    for run in runs {
+        let status = run
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("completed");
+        let conclusion = run.get("conclusion").and_then(|v| v.as_str()).unwrap_or("");
+        if status.eq_ignore_ascii_case("completed") {
+            if is_failing_check_conclusion(conclusion) {
+                let name = run
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("check")
+                    .to_string();
+                if !failed_names.contains(&name) && failed_names.len() < 4 {
+                    failed_names.push(name);
+                }
+            }
+        } else {
+            any_pending = true;
+        }
+    }
+    if !failed_names.is_empty() {
+        ("failing".to_string(), failed_names)
+    } else if any_pending {
+        ("pending".to_string(), Vec::new())
+    } else {
+        ("passing".to_string(), Vec::new())
+    }
+}
+
+fn summarize_pr_reviews_state(
+    reviews: &[serde_json::Value],
+    has_requested_reviewers: bool,
+) -> String {
+    let mut latest_by_author: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for rev in reviews {
+        let state = rev
+            .get("state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if state != "APPROVED" && state != "CHANGES_REQUESTED" && state != "DISMISSED" {
+            continue;
+        }
+        let author = rev
+            .pointer("/user/login")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if author.is_empty() {
+            continue;
+        }
+        latest_by_author.insert(author, state);
+    }
+    if latest_by_author.values().any(|s| s == "CHANGES_REQUESTED") {
+        "changes_requested".to_string()
+    } else if latest_by_author.values().any(|s| s == "APPROVED") {
+        "approved".to_string()
+    } else if has_requested_reviewers {
+        "review_required".to_string()
+    } else {
+        "none".to_string()
+    }
+}
+
+#[tauri::command]
+pub async fn butler_github_work_radar(
+    app: tauri::AppHandle,
+    workspace_roots: Option<Vec<String>>,
+    explicit_repos: Option<Vec<GitHubRadarRepoInput>>,
+) -> Result<GitHubWorkRadarSnapshot, String> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let roots = workspace_roots.unwrap_or_default();
+    let explicit = explicit_repos.unwrap_or_default();
+
+    let (api_base, token, repos) = tauri::async_runtime::spawn_blocking(move || {
+        let api_base = load_api_base(&data_dir);
+        let token = resolve_effective_token().ok().flatten();
+        let mut repo_map: Vec<GitHubRadarRepoBinding> = Vec::new();
+
+        let mut push_repo = |owner: String, repo: String, root: Option<String>| {
+            let Ok(valid_owner) = validate_repo_segment(&owner, "owner") else {
+                return;
+            };
+            let Ok(valid_repo) = validate_repo_segment(&repo, "repo") else {
+                return;
+            };
+            if let Some(existing) = repo_map.iter_mut().find(|entry| {
+                entry.owner.eq_ignore_ascii_case(&valid_owner)
+                    && entry.repo.eq_ignore_ascii_case(&valid_repo)
+            }) {
+                if let Some(r) = root {
+                    if !existing.workspace_roots.contains(&r) {
+                        existing.workspace_roots.push(r);
+                    }
+                }
+                return;
+            }
+            if repo_map.len() >= 4 {
+                return;
+            }
+            repo_map.push(GitHubRadarRepoBinding {
+                owner: valid_owner,
+                repo: valid_repo,
+                workspace_roots: root.into_iter().collect(),
+            });
+        };
+
+        for raw_root in roots.into_iter().take(8) {
+            let trimmed = raw_root.trim().to_string();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(Some(remote_url)) =
+                crate::native::git_remote::read_workspace_origin_url(&trimmed)
+            {
+                if let Some((owner, repo)) = parse_github_remote_url(&remote_url) {
+                    push_repo(owner, repo, Some(trimmed));
+                }
+            }
+        }
+
+        for item in explicit.into_iter().take(6) {
+            push_repo(item.owner, item.repo, None);
+        }
+
+        (api_base, token, repo_map)
+    })
+    .await
+    .map_err(|error| format!("探测 GitHub 雷达上下文失败：{error}"))?;
+
+    let fetched_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let configured = token.is_some();
+    if repos.is_empty() || !configured {
+        return Ok(GitHubWorkRadarSnapshot {
+            configured,
+            viewer_login: None,
+            repos,
+            prs: Vec::new(),
+            issues: Vec::new(),
+            fetched_at,
+        });
+    }
+
+    let client = build_client(token.as_deref())?;
+
+    let mut viewer_login: Option<String> = None;
+    if let Ok(user_resp) = client.get(format!("{api_base}/user")).send().await {
+        if user_resp.status().is_success() {
+            if let Ok(body) = user_resp.json::<serde_json::Value>().await {
+                let login = body
+                    .get("login")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !login.is_empty() {
+                    viewer_login = Some(login);
+                }
+            }
+        }
+    }
+
+    let mut prs: Vec<GitHubRadarPull> = Vec::new();
+    let mut issues: Vec<GitHubRadarIssue> = Vec::new();
+
+    for binding in &repos {
+        let owner = &binding.owner;
+        let repo = &binding.repo;
+
+        let pr_url = format!(
+            "{api_base}/repos/{owner}/{repo}/pulls?state=all&sort=updated&direction=desc&per_page=15"
+        );
+        let issue_url = format!(
+            "{api_base}/repos/{owner}/{repo}/issues?state=all&sort=updated&direction=desc&per_page=20"
+        );
+
+        let (pr_res, issue_res) =
+            tokio::join!(client.get(pr_url).send(), client.get(issue_url).send());
+
+        if let Ok(resp) = pr_res {
+            if resp.status().is_success() {
+                if let Ok(items) = resp.json::<Vec<serde_json::Value>>().await {
+                    for item in items {
+                        let number = item.get("number").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if number == 0 {
+                            continue;
+                        }
+                        let requested_reviewers: Vec<String> = item
+                            .get("requested_reviewers")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|u| {
+                                        u.get("login").and_then(|l| l.as_str()).map(str::to_string)
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let state = item
+                            .get("state")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("open")
+                            .to_string();
+                        let merged = item.get("merged_at").is_some_and(|v| {
+                            !v.is_null() && v.as_str().is_some_and(|s| !s.is_empty())
+                        });
+                        let review_state = if state == "open" && !requested_reviewers.is_empty() {
+                            "review_required".to_string()
+                        } else {
+                            "none".to_string()
+                        };
+                        prs.push(GitHubRadarPull {
+                            owner: owner.clone(),
+                            repo: repo.clone(),
+                            number,
+                            title: item
+                                .get("title")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            state,
+                            merged,
+                            author: item
+                                .pointer("/user/login")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            head_ref: item
+                                .pointer("/head/ref")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            head_sha: item
+                                .pointer("/head/sha")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            base_ref: item
+                                .pointer("/base/ref")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            draft: item.get("draft").and_then(|v| v.as_bool()).unwrap_or(false),
+                            requested_reviewers,
+                            review_state,
+                            ci_state: "none".to_string(),
+                            failed_check_names: Vec::new(),
+                            html_url: item
+                                .get("html_url")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            created_at: item
+                                .get("created_at")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            updated_at: item
+                                .get("updated_at")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Ok(resp) = issue_res {
+            if resp.status().is_success() {
+                if let Ok(items) = resp.json::<Vec<serde_json::Value>>().await {
+                    for item in items {
+                        if item.get("pull_request").is_some() {
+                            continue;
+                        }
+                        let number = item.get("number").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if number == 0 {
+                            continue;
+                        }
+                        let assignees = item
+                            .get("assignees")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|u| {
+                                        u.get("login").and_then(|l| l.as_str()).map(str::to_string)
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let labels = item
+                            .get("labels")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|l| {
+                                        l.get("name").and_then(|n| n.as_str()).map(str::to_string)
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        issues.push(GitHubRadarIssue {
+                            owner: owner.clone(),
+                            repo: repo.clone(),
+                            number,
+                            title: item
+                                .get("title")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            state: item
+                                .get("state")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("open")
+                                .to_string(),
+                            author: item
+                                .pointer("/user/login")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            assignees,
+                            labels,
+                            html_url: item
+                                .get("html_url")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            created_at: item
+                                .get("created_at")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            updated_at: item
+                                .get("updated_at")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Enrich up to 4 priority open PRs with lightweight check-run + review status
+    let mut candidate_indices: Vec<(usize, u8)> = prs
+        .iter()
+        .enumerate()
+        .filter(|(_, pr)| pr.state == "open" && !pr.head_sha.is_empty())
+        .map(|(idx, pr)| {
+            let is_mine = viewer_login
+                .as_deref()
+                .is_some_and(|me| pr.author.eq_ignore_ascii_case(me));
+            let reviews_me = viewer_login.as_deref().is_some_and(|me| {
+                pr.requested_reviewers
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(me))
+            });
+            let priority = if is_mine {
+                0
+            } else if reviews_me {
+                1
+            } else if !pr.draft {
+                2
+            } else {
+                3
+            };
+            (idx, priority)
+        })
+        .collect();
+    candidate_indices.sort_by_key(|(_, prio)| *prio);
+
+    for (idx, _) in candidate_indices.into_iter().take(4) {
+        let owner = prs[idx].owner.clone();
+        let repo = prs[idx].repo.clone();
+        let number = prs[idx].number;
+        let head_sha = prs[idx].head_sha.clone();
+        let has_req_rev = !prs[idx].requested_reviewers.is_empty();
+
+        let checks_url =
+            format!("{api_base}/repos/{owner}/{repo}/commits/{head_sha}/check-runs?per_page=30");
+        let reviews_url =
+            format!("{api_base}/repos/{owner}/{repo}/pulls/{number}/reviews?per_page=30");
+
+        let (checks_res, reviews_res) = tokio::join!(
+            client.get(checks_url).send(),
+            client.get(reviews_url).send()
+        );
+
+        if let Ok(resp) = checks_res {
+            if resp.status().is_success() {
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                    let runs = json
+                        .get("check_runs")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let (ci_state, failed_names) = summarize_check_runs_status(&runs);
+                    prs[idx].ci_state = ci_state;
+                    prs[idx].failed_check_names = failed_names;
+                }
+            }
+        }
+
+        if let Ok(resp) = reviews_res {
+            if resp.status().is_success() {
+                if let Ok(reviews) = resp.json::<Vec<serde_json::Value>>().await {
+                    prs[idx].review_state = summarize_pr_reviews_state(&reviews, has_req_rev);
+                }
+            }
+        }
+    }
+
+    Ok(GitHubWorkRadarSnapshot {
+        configured,
+        viewer_login,
+        repos,
+        prs,
+        issues,
+        fetched_at,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1075,5 +1576,33 @@ mod tests {
         assert!(truncated);
         assert!(tail.starts_with("line-71"));
         assert!(tail.ends_with("line-220"));
+    }
+
+    #[test]
+    fn summarizes_check_runs_and_review_states_accurately() {
+        let failing_runs = vec![
+            serde_json::json!({ "name": "lint", "status": "completed", "conclusion": "success" }),
+            serde_json::json!({ "name": "test-ui", "status": "completed", "conclusion": "failure" }),
+        ];
+        let (ci_state, failed) = summarize_check_runs_status(&failing_runs);
+        assert_eq!(ci_state, "failing");
+        assert_eq!(failed, vec!["test-ui".to_string()]);
+
+        let pending_runs = vec![
+            serde_json::json!({ "name": "build", "status": "in_progress", "conclusion": null }),
+        ];
+        assert_eq!(summarize_check_runs_status(&pending_runs).0, "pending");
+
+        let reviews = vec![
+            serde_json::json!({ "state": "CHANGES_REQUESTED", "user": { "login": "alice" } }),
+            serde_json::json!({ "state": "APPROVED", "user": { "login": "alice" } }),
+            serde_json::json!({ "state": "CHANGES_REQUESTED", "user": { "login": "bob" } }),
+        ];
+        assert_eq!(
+            summarize_pr_reviews_state(&reviews, false),
+            "changes_requested"
+        );
+        assert_eq!(summarize_pr_reviews_state(&reviews[..2], false), "approved");
+        assert_eq!(summarize_pr_reviews_state(&[], true), "review_required");
     }
 }
