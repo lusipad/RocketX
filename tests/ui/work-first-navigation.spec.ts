@@ -46,7 +46,7 @@ async function mountConversation(page: Page, options: { history?: boolean; view?
 test('默认导航突出管家与我的工作，管理按需展开且没有空分组', async ({ page }) => {
   const surface = await mountConversation(page);
   const nav = surface.getByRole('navigation', { name: 'AI 协作', exact: true });
-  expect(await nav.getByRole('button').allTextContents()).toEqual(['管家', '我的工作']);
+  expect(await nav.getByRole('button').allTextContents()).toEqual(['管家', '我的工作', 'Token 用量']);
   await expect(surface.getByRole('button', { name: '执行器与会话', exact: true })).toBeHidden();
   await expect(surface.getByText('系统工作区', { exact: true })).toHaveCount(0);
   await expect(surface.getByText('个人项目', { exact: true })).toHaveCount(0);
