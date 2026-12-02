@@ -6,4 +6,5 @@ export type ButlerWorkspaceView =
   | 'plugins'
   | 'kanban'
   | 'assistant'
-  | 'acp-hub';
+  | 'acp-hub'
+  | 'token-usage';

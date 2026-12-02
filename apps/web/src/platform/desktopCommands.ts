@@ -1258,6 +1258,10 @@ export async function acpLocalSessionsDiscover(
   return Array.isArray(res) ? res : [];
 }
 
+export async function queryButlerTokenUsage(): Promise<import('../lib/tokenUsage').TokenUsageReport> {
+  return invoke<import('../lib/tokenUsage').TokenUsageReport>('butler_token_usage_query');
+}
+
 export async function acpLocalSessionMessages(input: {
   provider: string;
   sessionId: string;

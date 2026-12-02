@@ -55,34 +55,122 @@ if (typeof process.env.ROCKETX_PI_MCP_SECRETS === 'string' && process.env.ROCKET
 }
 delete process.env.ROCKETX_PI_MCP_SECRETS;
 
-async function loadPiModules(piPackageDir) {
-  const root = piPackageDir
-    ? path.resolve(piPackageDir)
-    : path.resolve(process.cwd(), 'node_modules', '@earendil-works', 'pi-coding-agent');
-  const indexUrl = pathToFileURL(path.join(root, 'dist', 'index.js')).href;
-  const guardUrl = pathToFileURL(path.join(root, 'dist', 'core', 'output-guard.js')).href;
-  const sdk = await import(indexUrl);
-  const guard = await import(guardUrl);
-  return { sdk, guard, root };
+const piPackageRoot = cliOptions.piPackageDir
+  ? path.resolve(cliOptions.piPackageDir)
+  : path.resolve(process.cwd(), 'node_modules', '@earendil-works', 'pi-coding-agent');
+
+function readPiPackageVersion(root) {
+  try {
+    const pkgPath = path.join(root, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      if (typeof parsed?.version === 'string' && parsed.version.trim()) {
+        return parsed.version.trim();
+      }
+    }
+  } catch {
+    // Fallback to verified baseline version below.
+  }
+  return '1.5.0';
 }
 
-const { sdk, guard } = await loadPiModules(cliOptions.piPackageDir);
-const {
-  DefaultResourceLoader,
-  ModelRegistry,
-  ModelRuntime,
-  SessionManager,
-  SettingsManager,
-  VERSION,
-  createAgentSession,
-  loadSkillsFromDir,
-} = sdk;
+let PI_VERSION = readPiPackageVersion(piPackageRoot);
+
+const guardUrl = pathToFileURL(path.join(piPackageRoot, 'dist', 'core', 'output-guard.js')).href;
+const guard = await import(guardUrl);
 const { takeOverStdout, writeRawStdout } = guard;
 
 // Prevent extensions or accidental console.log calls from corrupting JSON-RPC stdout.
 takeOverStdout();
 
-const PI_VERSION = typeof VERSION === 'string' && VERSION.trim() ? VERSION.trim() : '1.5.0';
+let DefaultResourceLoader;
+let ModelRegistry;
+let ModelRuntime;
+let SessionManager;
+let SettingsManager;
+let createAgentSession;
+let loadSkillsFromDir;
+
+let catalogModulesPromise = null;
+let agentModulesPromise = null;
+
+function ensureCatalogModules() {
+  if (!catalogModulesPromise) {
+    catalogModulesPromise = (async () => {
+      const coreDir = path.join(piPackageRoot, 'dist', 'core');
+      const hasSplitCore =
+        fs.existsSync(path.join(coreDir, 'model-runtime.js'))
+        && fs.existsSync(path.join(coreDir, 'model-registry.js'))
+        && fs.existsSync(path.join(coreDir, 'skills.js'))
+        && fs.existsSync(path.join(coreDir, 'session-manager.js'));
+      if (hasSplitCore) {
+        const [cfgMod, mrMod, mrtMod, skillsMod, smMod] = await Promise.all([
+          import(pathToFileURL(path.join(piPackageRoot, 'dist', 'config.js')).href).catch(() => ({})),
+          import(pathToFileURL(path.join(coreDir, 'model-registry.js')).href),
+          import(pathToFileURL(path.join(coreDir, 'model-runtime.js')).href),
+          import(pathToFileURL(path.join(coreDir, 'skills.js')).href),
+          import(pathToFileURL(path.join(coreDir, 'session-manager.js')).href),
+        ]);
+        if (typeof cfgMod.VERSION === 'string' && cfgMod.VERSION.trim()) {
+          PI_VERSION = cfgMod.VERSION.trim();
+        }
+        ModelRegistry = mrMod.ModelRegistry;
+        ModelRuntime = mrtMod.ModelRuntime;
+        loadSkillsFromDir = skillsMod.loadSkillsFromDir;
+        SessionManager = smMod.SessionManager;
+      } else {
+        const sdk = await import(pathToFileURL(path.join(piPackageRoot, 'dist', 'index.js')).href);
+        if (typeof sdk.VERSION === 'string' && sdk.VERSION.trim()) {
+          PI_VERSION = sdk.VERSION.trim();
+        }
+        DefaultResourceLoader = sdk.DefaultResourceLoader;
+        ModelRegistry = sdk.ModelRegistry;
+        ModelRuntime = sdk.ModelRuntime;
+        SessionManager = sdk.SessionManager;
+        SettingsManager = sdk.SettingsManager;
+        createAgentSession = sdk.createAgentSession;
+        loadSkillsFromDir = sdk.loadSkillsFromDir;
+      }
+    })();
+    catalogModulesPromise.catch(() => {});
+  }
+  return catalogModulesPromise;
+}
+
+function ensureAgentModules() {
+  if (!agentModulesPromise) {
+    agentModulesPromise = (async () => {
+      await ensureCatalogModules();
+      if (DefaultResourceLoader && SettingsManager && createAgentSession) return;
+      const coreDir = path.join(piPackageRoot, 'dist', 'core');
+      const [rlMod, setMod, sdkMod] = await Promise.all([
+        import(pathToFileURL(path.join(coreDir, 'resource-loader.js')).href),
+        import(pathToFileURL(path.join(coreDir, 'settings-manager.js')).href),
+        import(pathToFileURL(path.join(coreDir, 'sdk.js')).href),
+      ]);
+      DefaultResourceLoader = rlMod.DefaultResourceLoader;
+      SettingsManager = setMod.SettingsManager;
+      createAgentSession = sdkMod.createAgentSession;
+    })();
+    agentModulesPromise.catch(() => {});
+  }
+  return agentModulesPromise;
+}
+
+let backgroundWarmupScheduled = false;
+function scheduleBackgroundWarmup() {
+  if (backgroundWarmupScheduled) return;
+  backgroundWarmupScheduled = true;
+  const timer = setTimeout(() => {
+    if (cliOptions.modelOnly) {
+      void ensureCatalogModules();
+    } else {
+      void ensureAgentModules();
+    }
+  }, 25);
+  timer.unref?.();
+}
+
 const agentDir = cliOptions.agentDir
   ? path.resolve(cliOptions.agentDir)
   : path.join(os.homedir(), '.pi', 'rocketx-agent');
@@ -1431,6 +1519,7 @@ function computeRuntimeFingerprint(config) {
 }
 
 async function ensureAgentSession(record) {
+  await ensureAgentModules();
   const runtimeBundle = await createConfiguredModelRuntime(record.model);
   if (!runtimeBundle.hasRealCredentials) {
     throw new Error(
@@ -1889,6 +1978,7 @@ async function handleRpcRequest(method, params = {}) {
   }
   switch (method) {
     case 'initialize':
+      scheduleBackgroundWarmup();
       return { userAgent: `rocketx/${PI_VERSION}` };
 
     case 'skills/extraRoots/set': {
@@ -1897,9 +1987,6 @@ async function handleRpcRequest(method, params = {}) {
         : [];
       return {};
     }
-
-    case 'skills/list':
-      return { data: listSkillsForCwds(params.cwds) };
 
     case 'skills/config/write': {
       const disabled = loadDisabledSkills();
@@ -1931,6 +2018,23 @@ async function handleRpcRequest(method, params = {}) {
         ],
       };
 
+    case 'app/list':
+      return { data: [], nextCursor: null };
+
+    case 'plugin/list':
+      return {
+        marketplaces: [],
+        marketplaceLoadErrors: [],
+        featuredPluginIds: [],
+      };
+  }
+
+  await ensureCatalogModules();
+
+  switch (method) {
+    case 'skills/list':
+      return { data: listSkillsForCwds(params.cwds) };
+
     case 'model/list':
       return {
         data: await listRocketxModels(),
@@ -1956,18 +2060,28 @@ async function handleRpcRequest(method, params = {}) {
         }
         throw new Error('Model did not complete a text response');
       }
+      if (answer.usage && typeof answer.usage === 'object') {
+        try {
+          fs.mkdirSync(agentDir, { recursive: true });
+          const recordLine = JSON.stringify({
+            timestamp: Date.now(),
+            scene: 'message_followup',
+            provider: config.provider,
+            model: config.defaultModel,
+            usage: {
+              input: Number(answer.usage.input) || 0,
+              output: Number(answer.usage.output) || 0,
+              cacheRead: Number(answer.usage.cacheRead) || 0,
+              cacheWrite: Number(answer.usage.cacheWrite) || 0,
+            },
+          });
+          fs.appendFileSync(path.join(agentDir, 'rocketx-followup-usage.jsonl'), `${recordLine}\n`, 'utf8');
+        } catch {
+          // Never fail message followup on telemetry write error.
+        }
+      }
       return { text: answer.content.filter((block) => block.type === 'text').map((block) => block.text).join('') };
     }
-
-    case 'app/list':
-      return { data: [], nextCursor: null };
-
-    case 'plugin/list':
-      return {
-        marketplaces: [],
-        marketplaceLoadErrors: [],
-        featuredPluginIds: [],
-      };
 
     case 'thread/list': {
       const cwds = Array.isArray(params.cwd)

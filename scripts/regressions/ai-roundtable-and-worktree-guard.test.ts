@@ -10,6 +10,11 @@ import {
   useRoundtableLiveState,
 } from '../../apps/web/src/agent/roomAiParticipantRuntime';
 import {
+  setSharedCodexAutomationTransportFactoryForTests,
+  shutdownSharedCodexAutomation,
+} from '../../apps/web/src/agent/codexAutomation';
+import { CODEX_APP_SERVER_VERSION, type CodexTransport } from '../../apps/web/src/agent/protocol';
+import {
   cleanupCardManagedWorktree,
   IDLE_WORKTREE_TTL_MS,
   planSafeExecutionWorkspace,
@@ -623,4 +628,192 @@ test('4 层防 Worktree 爆炸守护：默认原位快照、并发切换 Worktre
   assert.ok(sent.some((m) => m.text.includes('原位快改')));
 
   setWorktreeLifecycleDriversForTests(null);
+});
+
+test('AI 讨论组圆桌多席位与追问默认复用同一个常驻 App-Server 进程，不再每席位重复 initialize', async () => {
+  installMemoryStorage();
+  setRoomAiButlerRunner(null);
+  await shutdownSharedCodexAutomation();
+
+  let transportStarts = 0;
+  let transportStops = 0;
+  let initializeCount = 0;
+  let nextThreadNum = 1;
+  let nextTurnNum = 1;
+  const threadOutputs = new Map<string, string>();
+  const threadCwds = new Map<string, string>();
+
+  const sharedMockTransport: CodexTransport = {
+    start: async (handlers) => {
+      transportStarts += 1;
+      (sharedMockTransport as unknown as { handlers: typeof handlers }).handlers = handlers;
+      return {
+        processId: 'shared-pi-proc-1',
+        version: CODEX_APP_SERVER_VERSION,
+        runtimeSource: 'bundled',
+        managedSkillRoots: ['D:/rocketx-skills'],
+      };
+    },
+    write: async (frame) => {
+      const handlers = (sharedMockTransport as unknown as { handlers?: Parameters<CodexTransport['start']>[0] }).handlers;
+      if (!handlers || !('id' in frame) || !('method' in frame)) return;
+      const id = frame.id;
+      const method = String(frame.method);
+      const params = (frame.params ?? {}) as Record<string, unknown>;
+      const reply = (result: unknown) => queueMicrotask(() => handlers.onLine(JSON.stringify({ id, result })));
+
+      if (method === 'initialize') {
+        initializeCount += 1;
+        reply({ userAgent: `rocketx/${CODEX_APP_SERVER_VERSION}` });
+        return;
+      }
+      if (method === 'skills/extraRoots/set' || method === 'thread/memoryMode/set' || method === 'thread/settings/update' || method === 'thread/name/set') {
+        reply({});
+        return;
+      }
+      if (method === 'model/list') {
+        reply({
+          data: [{
+            id: 'deepseek/deepseek-chat',
+            model: 'deepseek/deepseek-chat',
+            upgrade: null,
+            upgradeInfo: null,
+            availabilityNux: null,
+            displayName: 'DeepSeek Chat',
+            description: 'test',
+            hidden: false,
+            supportedReasoningEfforts: [{ reasoningEffort: 'medium', description: 'balanced' }],
+            defaultReasoningEffort: 'medium',
+            inputModalities: ['text'],
+            supportsPersonality: false,
+            additionalSpeedTiers: [],
+            serviceTiers: [],
+            defaultServiceTier: null,
+            isDefault: true,
+          }],
+          nextCursor: null,
+        });
+        return;
+      }
+      if (method === 'permissionProfile/list') {
+        reply({
+          data: [
+            { id: ':workspace', description: null, allowed: true },
+            { id: ':danger-full-access', description: null, allowed: true },
+          ],
+          nextCursor: null,
+        });
+        return;
+      }
+      if (method === 'skills/list') {
+        reply({ data: [{ cwd: String(params.cwds ? (params.cwds as string[])[0] : ''), skills: [], errors: [] }] });
+        return;
+      }
+      if (method === 'app/list') {
+        reply({ data: [], nextCursor: null });
+        return;
+      }
+      if (method === 'plugin/list') {
+        reply({ marketplaces: [], marketplaceLoadErrors: [], featuredPluginIds: [] });
+        return;
+      }
+      if (method === 'thread/start') {
+        const tid = `rt-thread-${nextThreadNum++}`;
+        const cwd = String(params.cwd ?? '');
+        threadCwds.set(tid, cwd);
+        reply({ thread: { id: tid } });
+        return;
+      }
+      if (method === 'thread/resume') {
+        const tid = String(params.threadId ?? '');
+        if (params.cwd) threadCwds.set(tid, String(params.cwd));
+        reply({ thread: { id: tid } });
+        return;
+      }
+      if (method === 'turn/start') {
+        const tid = String(params.threadId ?? '');
+        const turnId = `rt-turn-${nextTurnNum++}`;
+        threadOutputs.set(tid, `席位结论 ${turnId} (${threadCwds.get(tid)})`);
+        reply({ turn: { id: turnId } });
+        setTimeout(() => {
+          handlers.onLine(JSON.stringify({
+            method: 'turn/completed',
+            params: { threadId: tid, turn: { id: turnId, status: 'completed' } },
+          }));
+        }, 5);
+        return;
+      }
+      if (method === 'thread/read') {
+        const tid = String(params.threadId ?? '');
+        const text = threadOutputs.get(tid) ?? 'ok';
+        reply({
+          thread: {
+            id: tid,
+            turns: [{
+              id: 't-1',
+              status: 'completed',
+              error: null,
+              items: [{ type: 'agentMessage', id: 'm-1', text, phase: 'final_answer', memoryCitation: null }],
+            }],
+          },
+        });
+      }
+    },
+    stop: async () => {
+      transportStops += 1;
+    },
+  };
+
+  setSharedCodexAutomationTransportFactoryForTests(() => sharedMockTransport);
+  const sent: string[] = [];
+  useChat.setState({
+    rooms: { 'disc-warm': { _id: 'disc-warm', name: 'warm-disc', fname: '性能圆桌', t: 'p', prid: 'parent-1' } as never },
+    subscriptions: { 'disc-warm': { _id: 'sub-warm', rid: 'disc-warm', name: 'warm-disc', fname: '性能圆桌', t: 'p', prid: 'parent-1', open: true } as never },
+    messages: { 'disc-warm': [] },
+    send: (async (text: string) => {
+      sent.push(text);
+    }) as never,
+  });
+
+  useRoomAiParticipants.getState().hydrate(true);
+  useRoomAiParticipants.getState().enrollRoom({
+    rid: 'disc-warm',
+    isDiscussion: true,
+    mode: 'roundtable',
+    agentKind: 'pi_butler',
+    agentId: 'pi_butler',
+    agentName: 'AI 圆桌智囊团',
+    workspaceRoot: 'd:/Repos/rocketchatx',
+  });
+
+  try {
+    const handled1 = await handleRoomAiParticipantMessage('disc-warm', {
+      _id: 'warm-msg-1',
+      rid: 'disc-warm',
+      msg: '评估一下 AI 讨论组圆桌连续发言的进程复用策略',
+      ts: new Date().toISOString(),
+      u: { _id: 'u-1', username: 'alice', name: 'Alice' },
+    } as never);
+    assert.equal(handled1, true);
+    assert.equal(sent.length, 4, '4 个圆桌席位均应成功输出回复');
+    assert.equal(transportStarts, 1, '4 个席位应复用同一个常驻 App-Server 进程');
+    assert.equal(initializeCount, 1, 'initialize 握手在多席位间只应发生 1 次');
+    assert.equal(transportStops, 0, '单席位结束后不应销毁共享常驻进程');
+
+    const handled2 = await handleRoomAiParticipantMessage('disc-warm', {
+      _id: 'warm-msg-2',
+      rid: 'disc-warm',
+      msg: '继续第二轮追问验证会话续接',
+      ts: new Date().toISOString(),
+      u: { _id: 'u-1', username: 'alice', name: 'Alice' },
+    } as never);
+    assert.equal(handled2, true);
+    assert.equal(sent.length, 8);
+    assert.equal(transportStarts, 1, '第二轮追问仍复用同一常驻进程');
+    assert.equal(initializeCount, 1);
+  } finally {
+    setSharedCodexAutomationTransportFactoryForTests(undefined);
+    await shutdownSharedCodexAutomation();
+  }
+  assert.equal(transportStops, 1, '退出或重置时干净关闭共享常驻进程');
 });

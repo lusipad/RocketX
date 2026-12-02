@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { t } from '../i18n';
 import type { AiParticipantDragPayload } from '../lib/butlerChatBridge';
+import { isTauriRuntime } from '../lib/client';
 import type { LinkedGitHubIssue } from '../lib/githubIssueLoop';
 import {
   environmentNameFromPath,
@@ -177,6 +178,19 @@ export function resolvePreferredProjectWorkspace(): string {
     return ws.defaultWorkspaceRoot;
   }
   return ws.butlerWorkspaceRoot || '';
+}
+
+export async function resolveExecutionProjectWorkspace(explicitRoot?: string): Promise<string> {
+  const direct = explicitRoot?.trim() || resolvePreferredProjectWorkspace().trim();
+  if (direct) return direct;
+  const ws = useCodexWorkspace.getState();
+  if (ws.butlerWorkspaceRoot.trim()) return ws.butlerWorkspaceRoot.trim();
+  if (isTauriRuntime()) {
+    const ensured = await ws.ensureDefaultWorkspace().catch(() => '');
+    const latestButler = useCodexWorkspace.getState().butlerWorkspaceRoot.trim();
+    return latestButler || ensured.trim() || '~';
+  }
+  return '';
 }
 
 const STORAGE_PREFIX = 'rcx-room-ai-participants:v1:';

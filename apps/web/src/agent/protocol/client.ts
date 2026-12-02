@@ -357,6 +357,18 @@ function assertClientResponse(method: keyof ClientMethods, value: unknown): void
   }
 }
 
+export const STARTUP_RPC_TIMEOUT_MS = 60_000;
+
+const STARTUP_RPC_METHODS = new Set<keyof ClientMethods>([
+  'initialize',
+  'skills/extraRoots/set',
+  'model/list',
+  'permissionProfile/list',
+  'skills/list',
+  'app/list',
+  'plugin/list',
+]);
+
 export class AppServerClient {
   private nextId = 1;
   private pending = new Map<number | string, PendingRequest>();
@@ -414,7 +426,7 @@ export class AppServerClient {
   request<M extends keyof ClientMethods>(
     method: M,
     params: ClientMethods[M]['params'],
-    timeoutMs = 15_000,
+    timeoutMs = STARTUP_RPC_METHODS.has(method) ? STARTUP_RPC_TIMEOUT_MS : 15_000,
   ): Promise<ClientMethods[M]['result']> {
     const id = this.nextId++;
     return new Promise<ClientMethods[M]['result']>((resolve, reject) => {

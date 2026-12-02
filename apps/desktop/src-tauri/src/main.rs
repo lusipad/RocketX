@@ -36,6 +36,7 @@ mod proc;
 mod pty_daemon;
 mod pty_terminal;
 mod session_survival;
+mod token_usage;
 mod winauth;
 mod workspace_setup;
 
@@ -1834,6 +1835,7 @@ fn main() {
             local_sessions::acp_local_sessions_discover,
             local_sessions::acp_local_session_messages,
             local_sessions::acp_local_session_handoff,
+            token_usage::butler_token_usage_query,
             acp::acp_fs_read_text_file,
             acp::acp_fs_write_text_file,
             acp::acp_terminal_create,

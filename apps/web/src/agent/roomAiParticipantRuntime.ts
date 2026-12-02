@@ -17,7 +17,7 @@ import { useButlerSkills } from '../stores/butlerSkills';
 import { useChat } from '../stores/chat';
 import {
   createDefaultRoundtableSeats,
-  resolvePreferredProjectWorkspace,
+  resolveExecutionProjectWorkspace,
   useRoomAiParticipants,
   type RoomAiParticipant,
   type RoomAiReplyPolicy,
@@ -556,7 +556,7 @@ async function runDefaultParticipantTurn(input: {
   signal?: AbortSignal;
 }): Promise<RoomAiReplyResult> {
   const { participant, prompt, roomName, seat, signal } = input;
-  const workspaceRoot = participant.workspaceRoot || resolvePreferredProjectWorkspace();
+  const workspaceRoot = await resolveExecutionProjectWorkspace(participant.workspaceRoot);
   const effectiveKind = seat?.agentKind ?? participant.agentKind;
   const effectiveAgentId = seat?.agentId ?? participant.agentId;
   const effectiveAgentName = seat?.roleTitle ?? participant.agentName;
@@ -1135,7 +1135,7 @@ export async function dispatchRoundtableDecisionToWork(input: {
   const chatState = useChat.getState();
   const room = chatState.subscriptions[rid] ?? chatState.rooms[rid];
   const roomName = room?.fname || room?.name || rid;
-  const repoRoot = participant?.workspaceRoot || resolvePreferredProjectWorkspace();
+  const repoRoot = await resolveExecutionProjectWorkspace(participant?.workspaceRoot);
 
   const chosen =
     decision.options.find((opt) => opt.id === chosenOptionId)

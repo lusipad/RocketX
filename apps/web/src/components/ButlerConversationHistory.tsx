@@ -2,6 +2,7 @@ import {
   Archive,
   ArrowLeft,
   ArrowUpRight,
+  BarChart3,
   Bell,
   Blocks,
   Bot,
@@ -1114,6 +1115,26 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
           ) : null}
         </button>
 
+        <button
+          type="button"
+          aria-current={activeView === 'token-usage' ? 'page' : undefined}
+          className={`flex h-8.5 w-full items-center justify-between rounded-lg px-2.5 text-xs transition ${
+            activeView === 'token-usage'
+              ? 'font-medium text-ink'
+              : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
+          }`}
+          onClick={() => {
+            setButlerView('token-usage');
+            onNavigate?.();
+          }}
+          title={t('butler.history.navTokenUsageTitle')}
+        >
+          <span className="flex items-center gap-2.5">
+            <BarChart3 size={15} className={activeView === 'token-usage' ? 'text-ink' : 'text-ink-3'} aria-hidden="true" />
+            <span>{t('butler.history.navTokenUsage')}</span>
+          </span>
+        </button>
+
         <details className="work-first-more-features" open={moreFeaturesOpen} onToggle={(event) => setMoreFeaturesOpen(event.currentTarget.open)}>
           <summary><MoreHorizontal size={15} aria-hidden="true" /><span>{t('butler.history.moreFeatures')}</span><ChevronRight size={13} aria-hidden="true" /></summary>
           <div className="work-first-secondary-nav">
@@ -1321,6 +1342,10 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
           <ButlerQuotaQuickPill
             className="w-full min-w-0"
             placement="top"
+            onOpenTokenUsage={() => {
+              setButlerView('token-usage');
+              onNavigate?.();
+            }}
             onOpenSettings={() => {
               setModule('settings');
               onNavigate?.();

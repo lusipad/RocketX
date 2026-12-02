@@ -14,6 +14,7 @@ export {
 } from './serverRequests';
 export {
   AppServerClient,
+  STARTUP_RPC_TIMEOUT_MS,
   type AppServerClientOptions,
   type CodexProcessInfo,
   type CodexTransport,

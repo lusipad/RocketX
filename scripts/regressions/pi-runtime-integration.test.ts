@@ -10,6 +10,7 @@ import { enUS } from '../../apps/web/src/i18n/locales/en-US';
 import { zhCN } from '../../apps/web/src/i18n/locales/zh-CN';
 import {
   AppServerClient,
+  STARTUP_RPC_TIMEOUT_MS,
   type CodexTransport,
 } from '../../apps/web/src/agent/protocol/client';
 import { evaluateSessionControlMode } from '../../apps/web/src/agent/sessionAdapter';
@@ -838,4 +839,71 @@ test('零登录本地模式工作区自动水合与设置页 Pi 配置闭环契�
   assert.match(settings, /writePiConfig/);
   assert.match(settings, /reconnectRuntime/);
   assert.match(conversation, /const isPi = aiRuntimeProvider === 'pi'/);
+});
+
+test('pi_app_server.mjs 在重型 SDK 慢冷启动期间仍即时响应 initialize 握手，且客户端启动预算 >= 60s', async () => {
+  assert.ok(STARTUP_RPC_TIMEOUT_MS >= 60_000);
+
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rcx-pi-fast-init-'));
+  const fakePkg = path.join(tempRoot, 'fake-pi-pkg');
+  const guardDir = path.join(fakePkg, 'dist', 'core');
+  fs.mkdirSync(guardDir, { recursive: true });
+  fs.writeFileSync(path.join(fakePkg, 'package.json'), JSON.stringify({ version: '1.5.0' }), 'utf8');
+  fs.writeFileSync(
+    path.join(guardDir, 'output-guard.js'),
+    [
+      'let rawWrite = process.stdout.write.bind(process.stdout);',
+      'export function takeOverStdout() {',
+      '  const errWrite = process.stderr.write.bind(process.stderr);',
+      '  process.stdout.write = (c, cb) => errWrite(String(c), typeof cb === "function" ? cb : undefined);',
+      '}',
+      'export function writeRawStdout(text) { rawWrite(text); }',
+    ].join('\n'),
+    'utf8',
+  );
+  // Simulate a slow cold SDK import (700ms) while expecting `initialize` back well before SDK finishes.
+  fs.writeFileSync(
+    path.join(fakePkg, 'dist', 'index.js'),
+    [
+      'await new Promise((r) => setTimeout(r, 700));',
+      'export const VERSION = "1.5.0";',
+      'export class DefaultResourceLoader {}',
+      'export class ModelRegistry {}',
+      'export class ModelRuntime {}',
+      'export class SessionManager {}',
+      'export class SettingsManager {}',
+      'export async function createAgentSession() { return {}; }',
+      'export function loadSkillsFromDir() { return { skills: [] }; }',
+    ].join('\n'),
+    'utf8',
+  );
+
+  const bridgePath = path.resolve('apps/desktop/src-tauri/src/pi_app_server.mjs');
+  const child = spawn(
+    process.execPath,
+    [bridgePath, '--pi-package-dir', fakePkg, '--workspace-root', tempRoot, '--agent-dir', path.join(tempRoot, 'agent')],
+    { stdio: ['pipe', 'pipe', 'pipe'] },
+  );
+  const stopChild = prepareFixtureChildStop(child);
+  const rl = readline.createInterface({ input: child.stdout!, crlfDelay: Infinity });
+
+  try {
+    const startedAt = Date.now();
+    const responsePromise = new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('initialize did not respond quickly')), 550);
+      rl.once('line', (line) => {
+        clearTimeout(timer);
+        resolve(JSON.parse(line) as Record<string, unknown>);
+      });
+    });
+    child.stdin!.write(`${JSON.stringify({ id: 1, method: 'initialize', params: {} })}\n`);
+    const frame = await responsePromise;
+    const elapsedMs = Date.now() - startedAt;
+    assert.deepEqual(frame, { id: 1, result: { userAgent: 'rocketx/1.5.0' } });
+    assert.ok(elapsedMs < 550, `Expected fast non-blocking initialize (<550ms), actual=${elapsedMs}ms`);
+  } finally {
+    rl.close();
+    await stopChild();
+    fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
 });

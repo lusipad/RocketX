@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  BarChart3,
   Check,
   ChevronDown,
   ChevronUp,
@@ -41,6 +42,7 @@ export interface ButlerQuotaQuickPillProps {
   className?: string;
   placement?: 'top' | 'bottom';
   onOpenSettings?: () => void;
+  onOpenTokenUsage?: () => void;
 }
 
 const FOCUS_REFRESH_COOLDOWN_MS = 60_000;
@@ -195,6 +197,7 @@ export function ButlerQuotaQuickPill({
   className,
   placement = 'top',
   onOpenSettings,
+  onOpenTokenUsage,
 }: ButlerQuotaQuickPillProps) {
   const t = useT();
 
@@ -503,6 +506,20 @@ export function ButlerQuotaQuickPill({
                   aria-hidden="true"
                 />
               </button>
+              {onOpenTokenUsage ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpen(false);
+                    onOpenTokenUsage();
+                  }}
+                  aria-label={t('butler.tokenUsage.quickJumpFromQuota')}
+                  title={t('butler.tokenUsage.quickJumpFromQuota')}
+                  className="flex h-6 w-6 items-center justify-center rounded-md border border-line bg-surface-2 text-ink-3 transition hover:border-line-hover hover:text-ink"
+                >
+                  <BarChart3 size={12} aria-hidden="true" />
+                </button>
+              ) : null}
               {onOpenSettings ? (
                 <button
                   type="button"
