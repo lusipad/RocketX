@@ -1,5 +1,13 @@
 # 更新日志
 
+## v0.55.0 - 2026-12-02
+
+### 工作面板主动拉取分析 ADO / GitHub 动态与一键纳管闭环
+
+- 新增 Rust 原生 GitHub 工作区雷达（`butler_github_work_radar`）：自动扫描本机工作区 Git `origin` 与卡片显式关联仓库（支持复用系统凭据库 PAT 或本机已登录的 `gh auth token`），非阻塞批量拉取 PR、Issue、评审状态（`approved` / `changes_requested` / `review_required`）及 Check Runs 结论摘要。
+- 打通一级「工作」面板后台 ADO + GitHub 双源节流同步与状态对账（`workRemoteRadar` + `workPanelTracker`）：零 Token 实时识别远端 **CI 构建失败、PR 评审打回、待我评审 PR、ADO 工作项逾期及已合并/完结事项**，自动将阻塞信号注入已关联卡片行内摘要并浮出至「需要你」，将已完结远端单据平滑推进至「结果待看」提示收尾（严格保护用户手动锁定的状态不被覆盖）。
+- 上线「ADO / GitHub」远端动态抽屉（`WorkRemoteRadarDrawer`）与按需管家深度诊断：右上角提供带待处理角标的快捷入口与多维筛选，未纳管 PR/Issue/工作项支持一键纳入工作列表并自动绑定本机仓库；点击巡检条或抽屉中的「AI 诊断修复 / AI 预审 Diff / AI 分析」即可拉取真实 PR Diff、失败日志或单据评论，经 `<untrusted_ci_logs>` / `<untrusted_remote_context>` 防注入隔离后交由管家输出精炼结论与下一步动作。
+
 ## v0.54.1 - 2026-12-02
 
 本版与 `v0.54.0` 功能内容相同，是该版本可发布的修补：`v0.54.0` 在 `CI` 全量 UI 冒烟中被 `tests/ui/work-first-navigation.spec.ts` 的旧版默认导航项列表断言（未同步新增的一级入口「Token 用量」）拦下，而 `v*` 标签受仓库不可变规则保护、不可移动或删除，因此按「版本即标签」约定同步测试断言后以 `v0.54.1` 出号；`v0.54.0` 草稿 Release 已删除，未公开发布。

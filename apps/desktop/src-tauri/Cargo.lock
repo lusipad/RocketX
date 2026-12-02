@@ -4936,7 +4936,7 @@ dependencies = [
 
 [[package]]
 name = "rocketx"
-version = "0.54.1"
+version = "0.55.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
