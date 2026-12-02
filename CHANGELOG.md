@@ -1,5 +1,19 @@
 # 更新日志
 
+## v0.54.0 - 2026-12-02
+
+### 全源 Token 消耗统计面板（Token Usage Analytics）
+
+- 上线独立「Token 用量」统计面板（`ButlerTokenUsagePanel`）：支持从 AI 管家侧栏一级导航或配额快显胶囊一键直达，并同步内嵌展示在「设置 → AI」页面，可一键跳回完整大盘。
+- 落地 Rust 原生全源会话账本扫描聚合引擎（`token_usage.rs`）：异步非阻塞聚合内建 Pi 全协作场景（管家与工作卡对话、AI 讨论组/圆桌、群消息自动跟进、定时例程与巡检）以及本机 Codex CLI / ACP（含多账号 `CODEX_HOME` 累计快照增量去重）与 Claude Code / ACP（按流式 `message.id` 去重防重算）的真实 Token 消耗。
+- 提供「今日 / 近 7 天 / 近 30 天 / 累计」与「全部引擎 / Pi 管家 / Codex / Claude Code」即时交叉筛选，展示总消耗 Token、净输入/生成输出比例、Prompt 缓存命中省流率、主力模型、每日堆叠消耗趋势图及场景/模型/高消耗会话 Top 排行。
+
+### AI 讨论组圆桌常驻复用与冷启动握手修复
+
+- 修复新安装或 Windows Defender 实时扫描下首次触发 AI 讨论组时报 `Codex app-server 请求超时：initialize` 的问题：`pi_app_server.mjs` 启动时仅加载零依赖输出护栏并即时注册 `readline`，`initialize` 与静态目录请求不再受重型 SDK 冷加载阻塞（握手耗时降至百毫秒内），核心模块改为按需两阶段异步预热。
+- 将客户端冷启动握手与首次目录加载超时预算提升至 `60s`，并在 `TauriPiTransport` 中补齐子进程 `processId` 落位前的早期输出与退出事件缓冲，消除进程快速事件竞态。
+- 为后台自动化与 AI 讨论组（`codexAutomation`）引入按 `threadId` 多路复用的共享常驻 `AppServerController`，使圆桌多席位接力（产品 → 架构 → 挑刺官 → 主理人）与连续追问直接复用同一预热进程而不再每席位反复启停 `node.exe`，并补齐首次直接进入讨论组时的默认工作区自动初始化兜底。
+
 ## v0.53.0 - 2026-12-02
 
 ### 一级「工作」面板、行内状态直控与 AI 主动巡检
