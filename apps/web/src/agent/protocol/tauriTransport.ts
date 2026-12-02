@@ -23,6 +23,7 @@ export class TauriPiTransport implements CodexTransport {
   constructor(
     private readonly sessionId: string,
     private readonly workspaceRoot: string,
+    private readonly mode: 'agent' | 'model-only' = 'agent',
   ) {}
 
   async start(handlers: CodexTransportHandlers): Promise<CodexProcessInfo> {
@@ -54,6 +55,7 @@ export class TauriPiTransport implements CodexTransport {
       const process = await invoke<CodexProcessInfo>('pi_app_server_start', {
         sessionId: this.sessionId,
         workspaceRoot: this.workspaceRoot,
+        ...(this.mode === 'model-only' ? { modelOnly: true } : {}),
       });
       if (generation !== this.generation) {
         void invoke('pi_app_server_stop', { processId: process.processId }).catch(() => undefined);

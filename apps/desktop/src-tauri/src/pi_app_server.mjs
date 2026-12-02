@@ -13,11 +13,14 @@ function parseArgs(argv) {
     agentDir: '',
     configFile: '',
     workspaceRoot: process.cwd(),
+    modelOnly: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     const next = argv[i + 1];
-    if (arg === '--pi-package-dir' && next) {
+    if (arg === '--model-only') {
+      options.modelOnly = true;
+    } else if (arg === '--pi-package-dir' && next) {
       options.piPackageDir = next;
       i += 1;
     } else if (arg === '--agent-dir' && next) {
@@ -86,7 +89,7 @@ const agentDir = cliOptions.agentDir
 const sessionsRootDir = path.join(agentDir, 'sessions');
 const threadIndexPath = path.join(agentDir, 'rocketx-thread-index.json');
 const disabledSkillsPath = path.join(agentDir, 'rocketx-disabled-skills.json');
-fs.mkdirSync(sessionsRootDir, { recursive: true });
+if (!cliOptions.modelOnly) fs.mkdirSync(sessionsRootDir, { recursive: true });
 
 function writeFrame(frame) {
   writeRawStdout(`${JSON.stringify(frame)}\n`);
@@ -480,7 +483,14 @@ async function createConfiguredModelRuntime(requestedModelId = '') {
     ? await fetchOllamaModelsIfAvailable(config.baseUrl)
     : [];
   const modelDefs = buildProviderModelDefs(config, discoveredOllama, requestedModelId);
-  const effectiveApiKey = config.apiKey || (config.preset.keylessAllowed ? 'rocketx-local-keyless' : '');
+  const providerEnvKey = {
+    openai: process.env.OPENAI_API_KEY,
+    anthropic: process.env.ANTHROPIC_API_KEY,
+    openrouter: process.env.OPENROUTER_API_KEY,
+    google: process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY,
+    deepseek: process.env.DEEPSEEK_API_KEY,
+  }[config.provider];
+  const effectiveApiKey = config.apiKey || providerEnvKey?.trim() || (config.preset.keylessAllowed ? 'rocketx-local-keyless' : '');
 
   if (effectiveApiKey) {
     await modelRuntime.setRuntimeApiKey(config.provider, effectiveApiKey);
@@ -514,15 +524,7 @@ async function createConfiguredModelRuntime(requestedModelId = '') {
   }
 
   await modelRuntime.refresh({ allowNetwork: false });
-  const hasRealCredentials = Boolean(
-    config.apiKey
-    || config.preset.keylessAllowed
-    || (config.provider === 'openai' && process.env.OPENAI_API_KEY)
-    || (config.provider === 'anthropic' && process.env.ANTHROPIC_API_KEY)
-    || (config.provider === 'openrouter' && process.env.OPENROUTER_API_KEY)
-    || (config.provider === 'google' && (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY))
-    || (config.provider === 'deepseek' && process.env.DEEPSEEK_API_KEY),
-  );
+  const hasRealCredentials = Boolean(effectiveApiKey);
 
   return {
     config,
@@ -1882,6 +1884,9 @@ async function runPiTurn(record, turnId, promptText, images, startedAt) {
 }
 
 async function handleRpcRequest(method, params = {}) {
+  if (cliOptions.modelOnly && method !== 'initialize' && method !== 'model/completeText') {
+    throw new Error('Model-only session does not support this method');
+  }
   switch (method) {
     case 'initialize':
       return { userAgent: `rocketx/${PI_VERSION}` };
@@ -1931,6 +1936,28 @@ async function handleRpcRequest(method, params = {}) {
         data: await listRocketxModels(),
         nextCursor: null,
       };
+
+    // One model call with only the supplied messages. No AgentSession, workspace
+    // instructions, skills, memory, tools, or thread history enter this context.
+    case 'model/completeText': {
+      const { systemPrompt, input } = params;
+      if (typeof systemPrompt !== 'string' || typeof input !== 'string') throw new Error('Expected text input');
+      const { config, modelRuntime, hasRealCredentials } = await createConfiguredModelRuntime();
+      if (!hasRealCredentials) throw new Error(`FOLLOWUP_MODEL_CONFIG: 尚未配置 ${config.preset.label} 的 API Key`);
+      const model = modelRuntime.getModel(config.provider, config.defaultModel);
+      if (!model) throw new Error(`FOLLOWUP_MODEL_CONFIG: 找不到已配置的模型 ${config.defaultModel}`);
+      const answer = await modelRuntime.completeSimple(model, {
+        systemPrompt,
+        messages: [{ role: 'user', content: input, timestamp: Date.now() }],
+      }, { maxTokens: 1800 });
+      if (answer.stopReason !== 'stop') {
+        if (answer.stopReason === 'error' && /\b(?:401|403)\b|\bmodel[_ ]not[_ ]found\b/i.test(answer.errorMessage || '')) {
+          throw new Error('FOLLOWUP_MODEL_CONFIG: Model or credentials unavailable');
+        }
+        throw new Error('Model did not complete a text response');
+      }
+      return { text: answer.content.filter((block) => block.type === 'text').map((block) => block.text).join('') };
+    }
 
     case 'app/list':
       return { data: [], nextCursor: null };
@@ -2269,6 +2296,7 @@ rl.on('line', (rawLine) => {
 
   // Client-initiated notification (no id)
   if (!('id' in frame)) {
+    if (cliOptions.modelOnly) return;
     if (frame.method === 'rocketx/runtimeConfigUpdated') {
       const nextParams = frame.params && typeof frame.params === 'object' ? frame.params : {};
       if (typeof nextParams.apiKey === 'string') {

@@ -95,6 +95,7 @@ export interface CodexTransport {
 interface ClientMethods {
   initialize: { params: InitializeParams; result: InitializeResponse };
   'model/list': { params: ModelListParams; result: ModelListResponse };
+  'model/completeText': { params: { systemPrompt: string; input: string }; result: { text: string } };
   'permissionProfile/list': {
     params: PermissionProfileListParams;
     result: PermissionProfileListResponse;
@@ -218,6 +219,9 @@ function assertClientResponse(method: keyof ClientMethods, value: unknown): void
       throw new Error(t('agent.protocol.missingField', { method: 'initialize', field: 'userAgent' }));
     }
     return;
+  }
+  if (method === 'model/completeText' && typeof response.text !== 'string') {
+    throw new Error(t('agent.protocol.missingField', { method, field: 'text' }));
   }
   if (method === 'thread/start' || method === 'thread/resume' || method === 'thread/fork') {
     if (!isRecord(response.thread) || typeof response.thread.id !== 'string') {

@@ -123,7 +123,7 @@ test('AI 管家内置统一看板入口与右侧 LobeHub 式任务工作台 Port
   const portalDock = readFileSync('apps/web/src/components/ButlerWorkPortalDock.tsx', 'utf8');
 
   assert.match(butlerPage, /\{activeView === 'kanban' \? \(/);
-  assert.match(butlerPage, /<WorkKanbanBoard initialWork=/);
+  assert.match(butlerPage, /<WorkKanbanBoard\b[^>]*?\sinitialWork=\{initialWork\?\.scope === scope \? initialWork : null\}/);
   assert.match(butlerHistory, /setButlerView\('kanban'\)/);
   assert.match(butlerHistory, /t\('butler\.history\.myWork'\)/);
   assert.equal(zhCN['butler.history.myWork'], '我的工作');

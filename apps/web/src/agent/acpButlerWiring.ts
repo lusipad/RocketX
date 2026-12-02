@@ -1,5 +1,10 @@
 import { agentDeviceId } from './device';
 import { registerAcpHostBridge, type AcpSessionLedgerSyncInput } from './acp/acpHostBridge';
+import {
+  emitWorkerMailboxCallback,
+  lookupWorkerOrigin,
+  type WorkerCallbackKind,
+} from './botOrchestrationRuntime';
 import { workContextPathKey } from '../lib/workContext';
 import {
   formatMemoryRecallPromptBlock,
@@ -7,6 +12,44 @@ import {
   useButlerMemory,
 } from '../stores/butlerMemory';
 import { useWorkLedger } from '../stores/workLedger';
+
+const PRESERVED_SNAPSHOT_KEYS = [
+  'provider',
+  'sourcePath',
+  'preview',
+  'stepCount',
+  'originBotId',
+  'originThreadId',
+  'originAcpSessionKey',
+  'hopCount',
+  'dispatchId',
+  'incarnation',
+  'sessionKey',
+  'botRouting',
+  'isolatedWorktree',
+  'branch',
+] as const;
+
+const MAX_TRACKED_CALLBACK_SESSIONS = 500;
+const sessionCallbackTracker = new Map<
+  string,
+  { status: string; turnCount: number; lastEmittedKey: string }
+>();
+
+export function resetAcpButlerCallbackTrackerForTests(): void {
+  sessionCallbackTracker.clear();
+}
+
+function recordSessionCallbackState(
+  trackingKey: string,
+  entry: { status: string; turnCount: number; lastEmittedKey: string },
+): void {
+  if (!sessionCallbackTracker.has(trackingKey) && sessionCallbackTracker.size >= MAX_TRACKED_CALLBACK_SESSIONS) {
+    const oldestKey = sessionCallbackTracker.keys().next().value;
+    if (oldestKey !== undefined) sessionCallbackTracker.delete(oldestKey);
+  }
+  sessionCallbackTracker.set(trackingKey, entry);
+}
 
 function mapAcpStatusToLedgerStatus(
   status: AcpSessionLedgerSyncInput['status'],
@@ -28,7 +71,7 @@ function mapAcpStatusToLedgerStatus(
   }
 }
 
-async function syncAcpSessionToLedger(session: AcpSessionLedgerSyncInput): Promise<void> {
+export async function syncAcpSessionToLedger(session: AcpSessionLedgerSyncInput): Promise<void> {
   if (session.nativeIdentityPending) return;
   const nativeSessionId = session.nativeSessionId ?? session.acpSessionId;
   if (!nativeSessionId) return;
@@ -59,7 +102,7 @@ async function syncAcpSessionToLedger(session: AcpSessionLedgerSyncInput): Promi
         unknown
       >;
       if (parsed && typeof parsed === 'object') {
-        for (const key of ['provider', 'sourcePath', 'preview', 'stepCount']) {
+        for (const key of PRESERVED_SNAPSHOT_KEYS) {
           if (parsed[key] !== undefined && parsed[key] !== null) {
             preservedMeta[key] = parsed[key];
           }
@@ -69,6 +112,81 @@ async function syncAcpSessionToLedger(session: AcpSessionLedgerSyncInput): Promi
       // ignore malformed snapshot JSON
     }
   }
+
+  const sessionKeyCandidate =
+    (session as AcpSessionLedgerSyncInput & { sessionKey?: string | null }).sessionKey
+    ?? (typeof preservedMeta.sessionKey === 'string' ? preservedMeta.sessionKey : null);
+  const trackingKey = sessionKeyCandidate || nativeSessionId;
+  const previous = sessionCallbackTracker.get(trackingKey);
+
+  let callbackKind: WorkerCallbackKind | null = null;
+  if (previous !== undefined) {
+    if (
+      (previous.status === 'running' || previous.status === 'connecting')
+      && (session.status === 'ready' || session.status === 'idle')
+    ) {
+      callbackKind = 'worker_done';
+    } else if (session.status === 'waiting_approval' && previous.status !== 'waiting_approval') {
+      callbackKind = 'ask';
+    } else if (session.status === 'error' && previous.status !== 'error') {
+      callbackKind = 'escalation';
+    }
+  }
+
+  let nextLastEmittedKey =
+    session.status === 'running' || session.status === 'connecting'
+      ? ''
+      : (previous?.lastEmittedKey ?? '');
+  let pendingCallback: Parameters<typeof emitWorkerMailboxCallback>[0] | null = null;
+
+  if (callbackKind) {
+    const emitKey = `${callbackKind}:${session.status}:${session.turnCount}`;
+    if (nextLastEmittedKey !== emitKey) {
+      const origin = lookupWorkerOrigin({
+        sessionKey: sessionKeyCandidate,
+        nativeSessionId,
+        todoId: resolvedTodoId,
+      });
+      if (origin) {
+        nextLastEmittedKey = emitKey;
+        const summary =
+          callbackKind === 'worker_done'
+            ? `Worker "${session.title}" (${session.agentName}) completed turn ${session.turnCount}.`
+            : callbackKind === 'ask'
+              ? `Worker "${session.title}" (${session.agentName}) is waiting for approval.`
+              : `Worker "${session.title}" (${session.agentName}) encountered an error.`;
+        pendingCallback = {
+          kind: callbackKind,
+          originBotId: origin.originBotId,
+          originThreadId: origin.originThreadId,
+          originAcpSessionKey: origin.originAcpSessionKey,
+          sessionKey: sessionKeyCandidate ?? origin.sessionKey,
+          nativeSessionId,
+          todoId: resolvedTodoId ?? origin.todoId,
+          dispatchId: origin.dispatchId,
+          incarnation: origin.incarnation,
+          workerId: sessionKeyCandidate ?? nativeSessionId,
+          workspaceRoot: session.workspaceRoot || origin.workspaceRoot,
+          summary,
+          status:
+            callbackKind === 'worker_done'
+              ? 'completed'
+              : callbackKind === 'ask'
+                ? 'needs_input'
+                : 'failed',
+          hopCount: origin.hopCount,
+        };
+      }
+    }
+  }
+
+  // Record transition synchronously before awaiting ledger upsert so unawaited `running`
+  // syncs cannot finish after a fast `ready`/`error` sync and misclassify transitions.
+  recordSessionCallbackState(trackingKey, {
+    status: session.status,
+    turnCount: session.turnCount,
+    lastEmittedKey: nextLastEmittedKey,
+  });
 
   await ledger.upsertSession({
     todoId: resolvedTodoId,
@@ -104,6 +222,10 @@ async function syncAcpSessionToLedger(session: AcpSessionLedgerSyncInput): Promi
     lastEventSeq: session.turnCount,
     lastTurnId: session.lastTurnId ?? null,
   });
+
+  if (pendingCallback) {
+    void emitWorkerMailboxCallback(pendingCallback).catch(() => {});
+  }
 }
 
 let wired = false;

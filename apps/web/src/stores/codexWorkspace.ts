@@ -35,7 +35,14 @@ import {
 import type { ButlerSource } from '../lib/butlerContext';
 import { isTauriRuntime } from '../lib/client';
 import { createGitCheckpoint } from '../platform/desktopCommands';
+import {
+  BUILTIN_BUTLER_BOT_ID,
+  buildBotSessionPreamble,
+  type BotHomeSnapshot,
+} from '../lib/botProfiles';
 import { useAgentEnvironments } from './agentEnvironments';
+import { useBotProfiles } from './botProfiles';
+import { resolveButlerAccountScope } from './butlerMemory';
 import {
   boundedDetail,
   eventFromItem as projectEventFromItem,
@@ -204,6 +211,72 @@ const requestWaiters = new Map<string, {
   reject: (error: Error) => void;
 }>();
 const backgroundAutomationPermissions = new Map<string, Map<symbol, CodexPermissionPreset>>();
+const lastBotPreambleByThread = new Map<string, string>();
+
+function recordActiveBotChatThread(threadId: string): void {
+  const botState = useBotProfiles.getState();
+  const currentAccountScope = resolveButlerAccountScope();
+  if (botState.bots.length === 0 || botState.accountScope !== currentAccountScope) return;
+  const activeBot = botState.bots.find((bot) => bot.id === botState.activeBotId);
+  if (!activeBot || activeBot.activeChatThreadId === threadId) return;
+  void botState
+    .updateBot(currentAccountScope, {
+      botId: activeBot.id,
+      activeChatThreadId: threadId,
+    })
+    .catch(() => undefined);
+}
+
+async function resolveActiveBotPreambleForTurn(
+  threadId: string,
+  text: string,
+  threadWorkspaceRoot: string,
+  butlerWorkspaceRoot: string,
+): Promise<{ preamble: string; cacheKey: string } | null> {
+  if (
+    !text
+    || text.includes('<rocketx_bot_identity>')
+    || text.startsWith('[RocketX DispatchMailbox Wakeup')
+  ) {
+    return null;
+  }
+  const botState = useBotProfiles.getState();
+  const currentAccountScope = resolveButlerAccountScope();
+  if (botState.bots.length === 0 || botState.accountScope !== currentAccountScope) return null;
+
+  let targetBot = botState.bots.find((bot) => bot.activeChatThreadId === threadId);
+  if (!targetBot) {
+    const inNonButlerWorkspace = Boolean(
+      butlerWorkspaceRoot
+      && threadWorkspaceRoot
+      && workspacePathKey(threadWorkspaceRoot) !== workspacePathKey(butlerWorkspaceRoot),
+    );
+    if (inNonButlerWorkspace) return null;
+    targetBot = botState.bots.find((bot) => bot.id === botState.activeBotId);
+  }
+  if (!targetBot) return null;
+
+  const isCustomBot = !targetBot.isBuiltin && targetBot.id !== BUILTIN_BUTLER_BOT_ID;
+  let home: BotHomeSnapshot | null = botState.homeByBotId[targetBot.id] ?? null;
+  if (!home && isCustomBot) {
+    home = await botState.loadBotHome(currentAccountScope, targetBot.id).catch(() => null);
+    if (useBotProfiles.getState().accountScope !== currentAccountScope) return null;
+  }
+  const hasLoadedHome = Boolean(
+    home && (home.soulContent.trim().length > 0 || home.memoryContent.trim().length > 0),
+  );
+  if (!isCustomBot && !hasLoadedHome) return null;
+  const cacheKey = `${currentAccountScope}:${targetBot.id}:${home?.lastUpdatedAt ?? 0}`;
+  if (lastBotPreambleByThread.get(threadId) === cacheKey) return null;
+  return {
+    cacheKey,
+    preamble: buildBotSessionPreamble({
+      bot: targetBot,
+      soulContent: home?.soulContent ?? null,
+      memoryContent: home?.memoryContent ?? null,
+    }),
+  };
+}
 
 function id(prefix: string): string {
   return `${prefix}-${crypto.randomUUID()}`;
@@ -791,6 +864,7 @@ async function sendThreadMessageUnsafe(
   images: readonly CodexImageInput[] = [],
   modeOverride?: CodexFollowUpMode,
   onSubmitted?: () => void,
+  options?: { skipBotPreamble?: boolean },
 ): Promise<void> {
   const text = value.trim();
   const imageList = [...images];
@@ -836,8 +910,19 @@ async function sendThreadMessageUnsafe(
     materialized = await materializeCodexImages(sessionId, imageList);
     assertCurrentRuntime();
   }
+  let botPreambleResult: { preamble: string; cacheKey: string } | null = null;
+  if (!options?.skipBotPreamble && text) {
+    botPreambleResult = await resolveActiveBotPreambleForTurn(
+      threadId,
+      text,
+      thread.workspaceRoot || state.workspaceRoot,
+      state.butlerWorkspaceRoot,
+    );
+    assertCurrentRuntime();
+  }
+  const turnText = botPreambleResult ? `${botPreambleResult.preamble}\n\n${text}` : text;
   const input: UserInput[] = [
-    ...(text ? [{ type: 'text' as const, text, text_elements: [] }] : []),
+    ...(turnText ? [{ type: 'text' as const, text: turnText, text_elements: [] }] : []),
     ...materialized.paths.map((path) => ({ type: 'localImage' as const, path })),
   ];
   setThreadState(threadId, (current) => ({
@@ -861,6 +946,9 @@ async function sendThreadMessageUnsafe(
       workspaceRoot: thread.workspaceRoot || state.workspaceRoot,
     });
     assertCurrentRuntime();
+    if (botPreambleResult) {
+      lastBotPreambleByThread.set(threadId, botPreambleResult.cacheKey);
+    }
     setThreadState(threadId, (current) => ({
       ...current,
       activeTurnId: turnId,
@@ -882,8 +970,9 @@ async function sendThreadMessage(
   images: readonly CodexImageInput[] = [],
   modeOverride?: CodexFollowUpMode,
   onSubmitted?: () => void,
+  options?: { skipBotPreamble?: boolean },
 ): Promise<void> {
-  return withControllerOperation(() => sendThreadMessageUnsafe(threadId, value, images, modeOverride, onSubmitted));
+  return withControllerOperation(() => sendThreadMessageUnsafe(threadId, value, images, modeOverride, onSubmitted, options));
 }
 
 export const useCodexWorkspace = create<CodexWorkspaceState>((set, get) => ({
@@ -918,6 +1007,7 @@ export const useCodexWorkspace = create<CodexWorkspaceState>((set, get) => ({
     if (!scope || scope === get().scope) return;
     stopDetachedRuntime();
     rejectPendingRequests(t('agent.codexWorkspace.reject.accountSwitched'));
+    lastBotPreambleByThread.clear();
     const saved = readCodexWorkspaceProfile(scope);
     const workspaceRoot = typeof saved.workspaceRoot === 'string' ? saved.workspaceRoot : '';
     const workspaceRoots = Array.isArray(saved.workspaceRoots)
@@ -1167,6 +1257,10 @@ export const useCodexWorkspace = create<CodexWorkspaceState>((set, get) => ({
         composerDraft: '',
       }));
       if (get().activeThreadId === previousThreadId && get().workspaceRoot === workspaceRoot) setActiveThread(thread.id, 'ready');
+      const butlerRoot = get().butlerWorkspaceRoot;
+      if (butlerRoot && workspacePathKey(workspaceRoot) === workspacePathKey(butlerRoot)) {
+        recordActiveBotChatThread(thread.id);
+      }
       onCreated?.(thread.id);
       await get().refreshThreads();
       return thread.id;
@@ -1195,9 +1289,17 @@ export const useCodexWorkspace = create<CodexWorkspaceState>((set, get) => ({
         },
         ...(!target?.background ? { composerDraft: '' } : {}),
       }));
-      if (!target?.background) setActiveThread(thread.id, 'ready');
+      if (!target?.background) {
+        setActiveThread(thread.id, 'ready');
+        const butlerRoot = get().butlerWorkspaceRoot;
+        if (butlerRoot && workspacePathKey(workspaceRoot) === workspacePathKey(butlerRoot)) {
+          recordActiveBotChatThread(thread.id);
+        }
+      }
       await get().refreshThreads();
-      await sendThreadMessage(thread.id, prompt);
+      await sendThreadMessage(thread.id, prompt, [], undefined, undefined, {
+        skipBotPreamble: Boolean(target?.background),
+      });
       return thread.id;
     });
   },
@@ -1505,6 +1607,7 @@ export const useCodexWorkspace = create<CodexWorkspaceState>((set, get) => ({
       }
       await controller!.archiveThread(threadId);
       rejectPendingRequests(t('agent.codexWorkspace.reject.archived'), threadId);
+      lastBotPreambleByThread.delete(threadId);
       set((current) => ({
         threads: current.threads.filter((thread) => thread.id !== threadId),
         threadStates: Object.fromEntries(
@@ -1873,6 +1976,7 @@ export async function resetCodexWorkspaceForTests(): Promise<void> {
   stopDetachedRuntime();
   handoffInProgress = false;
   controllerOperations.clear();
+  lastBotPreambleByThread.clear();
   defaultWorkspaceRequest = undefined;
   butlerWorkspaceRequest = undefined;
   useCodexWorkspace.setState({

@@ -921,6 +921,12 @@ export const enButler = {
 
   // butlerTaskHandoff
   'butler.handoff.emptyPrompt': 'Task description cannot be empty',
+  'butler.followup.invalidSource': 'Choose a synced group message',
+  'butler.followup.needsDecision': 'Butler needs your decision: {question}',
+  'butler.followup.openThread': 'Open thread',
+  'butler.followup.evidence': 'Source {n}',
+  'butler.followup.question': 'Butler needs your decision',
+  'butler.followup.conclusion': 'Butler follow-up',
   'butler.handoff.aiDisabled': 'AI is not enabled; please enable Pi in Settings first',
 
   // butlerWatchers

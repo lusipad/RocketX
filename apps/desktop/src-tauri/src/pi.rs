@@ -52,6 +52,7 @@ impl Default for PiAppServerState {
 
 struct ManagedPiProcess {
     session_id: String,
+    model_only: bool,
     workspace_root: String,
     version: String,
     runtime_source: CodexRuntimeSource,
@@ -132,6 +133,7 @@ pub(crate) fn broadcast_pi_runtime_reload(app: &tauri::AppHandle) {
                 .is_some_and(|s| s.is_none())
         });
         map.iter()
+            .filter(|(_, p)| !p.model_only)
             .map(|(id, p)| (id.clone(), Arc::clone(p)))
             .collect()
     };
@@ -2352,8 +2354,10 @@ pub async fn pi_app_server_start(
     state: tauri::State<'_, PiAppServerState>,
     session_id: String,
     workspace_root: String,
+    model_only: Option<bool>,
 ) -> Result<CodexProcessInfo, String> {
     validate_session_id(&session_id)?;
+    let model_only = model_only.unwrap_or(false);
     let processes = Arc::clone(&state.processes);
     let process_num = state.next_id.fetch_add(1, Ordering::Relaxed);
     let start_app = app.clone();
@@ -2367,12 +2371,16 @@ pub async fn pi_app_server_start(
             write_pi_config_to_file(&config_path, &PiConfigRecord::default())?;
         }
         let config = load_pi_config_effective(&config_path);
-        let mcp_secrets = start_app
-            .path()
-            .app_data_dir()
-            .ok()
-            .map(|dir| crate::mcp_registry::load_enabled_secret_envs(&dir))
-            .unwrap_or_default();
+        let mcp_secrets = if model_only {
+            HashMap::new()
+        } else {
+            start_app
+                .path()
+                .app_data_dir()
+                .ok()
+                .map(|dir| crate::mcp_registry::load_enabled_secret_envs(&dir))
+                .unwrap_or_default()
+        };
         let fingerprint = compute_pi_runtime_fingerprint(&config, &mcp_secrets);
 
         // Reuse existing active process if session_id + workspace_root + manual_path match
@@ -2386,7 +2394,10 @@ pub async fn pi_app_server_start(
                     .is_some_and(|s| s.is_none())
             });
             for (existing_id, proc) in map.iter() {
-                if proc.session_id == session_id && proc.workspace_root == workspace_str {
+                if proc.session_id == session_id
+                    && proc.workspace_root == workspace_str
+                    && proc.model_only == model_only
+                {
                     let manual_same = proc
                         .manual_path
                         .lock()
@@ -2437,7 +2448,11 @@ pub async fn pi_app_server_start(
         let (pkg_dir, version, runtime_source) =
             resolve_pi_package(&start_app, config.manual_path.as_deref())?;
         let bridge_script = resolve_pi_bridge_script(&start_app)?;
-        let managed_skill_roots = resolve_pi_skill_roots(&start_app)?;
+        let managed_skill_roots = if model_only {
+            Vec::new()
+        } else {
+            resolve_pi_skill_roots(&start_app)?
+        };
         let pi_root = pi_data_root(&start_app)?;
         let agent_dir = pi_root.join("agent");
         let attachments_dir = pi_root
@@ -2463,6 +2478,11 @@ pub async fn pi_app_server_start(
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if model_only {
+            command
+                .arg("--model-only")
+                .env_remove("ROCKETX_PI_MCP_SECRETS");
+        }
         if !config.api_key.trim().is_empty() {
             command.env("ROCKETX_PI_API_KEY", config.api_key.trim());
         }
@@ -2492,6 +2512,7 @@ pub async fn pi_app_server_start(
         let recent_stderr = Arc::new(Mutex::new(Vec::new()));
         let managed = Arc::new(ManagedPiProcess {
             session_id,
+            model_only,
             workspace_root: workspace_str,
             version,
             runtime_source,

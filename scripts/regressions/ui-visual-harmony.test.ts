@@ -38,6 +38,7 @@ test('Butler 桌面顶栏保持 52px，窄窗对话顶栏随内容增高且无�
   const history = readFileSync('apps/web/src/components/ButlerConversationHistory.tsx', 'utf8');
   const conversation = readFileSync('apps/web/src/components/ButlerConversation.tsx', 'utf8');
   const kanban = readFileSync('apps/web/src/components/WorkKanbanBoard.tsx', 'utf8');
+  const inspectionStrip = readFileSync('apps/web/src/components/WorkInspectionStrip.tsx', 'utf8');
   const assistant = readFileSync('apps/web/src/components/ButlerAssistantCenter.tsx', 'utf8');
   const styles = readFileSync('apps/web/src/styles.css', 'utf8');
 
@@ -53,7 +54,7 @@ test('Butler 桌面顶栏保持 52px，窄窗对话顶栏随内容增高且无�
   assert.match(kanban, /<h1[^>]*>\{t\('agent\.kanban\.headerTitle'\)\}<\/h1>/);
   assert.equal(zhCN['agent.kanban.headerTitle'], '我的工作');
   assert.ok(enUS['agent.kanban.headerTitle'].length > 0);
-  assert.match(kanban, /aria-label=\{t\('agent\.kanban\.briefingAria'\)\}/);
+  assert.match(`${kanban}\n${inspectionStrip}`, /aria-label=\{t\('agent\.kanban\.briefingAria'\)\}/);
   assert.equal(zhCN['agent.kanban.briefingAria'], '管家简报');
   assert.ok(enUS['agent.kanban.briefingAria'].length > 0);
 

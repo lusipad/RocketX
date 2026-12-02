@@ -20,8 +20,11 @@ test('全局左栏保留，管家内部工作面改由 ButlerPage/History 承载
   assert.ok(enUS['settings.kernel.module.workbench'].length > 0);
   assert.doesNotMatch(runtime, /ProfileContributionsModule|\['contributions'/);
   assert.match(runtime, /\['butler-view', t\('settings\.kernel\.module\.butler'\), ButlerPage, Bell\]/);
+  assert.match(runtime, /\['work-panel', t\('settings\.kernel\.module\.workPanel'\), WorkPanelPage, SquareKanban\]/);
   assert.equal(zhCN['settings.kernel.module.butler'], '管家');
+  assert.equal(zhCN['settings.kernel.module.workPanel'], '工作');
   assert.ok(enUS['settings.kernel.module.butler'].length > 0);
+  assert.ok(enUS['settings.kernel.module.workPanel'].length > 0);
   assert.doesNotMatch(runtime, /\['codex', 'Codex'/);
   assert.doesNotMatch(runtime, /\['codex',/);
   assert.doesNotMatch(runtime, /CodexPage/);
@@ -30,7 +33,7 @@ test('全局左栏保留，管家内部工作面改由 ButlerPage/History 承载
   assert.doesNotMatch(navRail, /contributions: \{ label:/);
   assert.doesNotMatch(navRail, /['"]contributions['"]\s*:/);
   assert.match(navRail, /const WORK_MODULE_IDS = new Set\(\['workbench', 'contacts'\]\);/);
-  assert.match(navRail, /const BUTLER_MODULE_IDS = new Set\(\['butler-view'\]\);/);
+  assert.match(navRail, /const BUTLER_MODULE_IDS = new Set\(\['butler-view', 'work-panel'\]\);/);
   assert.match(navRail, /id: 'butler',[\s\S]*ariaLabel: t\('nav\.section\.butler'\)/);
   assert.equal(zhCN['nav.section.butler'], '管家');
   assert.ok(enUS['nav.section.butler'].length > 0);
@@ -78,6 +81,7 @@ test('全局左栏保留，管家内部工作面改由 ButlerPage/History 承载
     'messages',
     'workbench',
     'butler-view',
+    'work-panel',
     'todos',
     'calendar',
     'downloads',

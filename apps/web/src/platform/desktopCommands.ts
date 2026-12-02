@@ -13,6 +13,17 @@ import type {
   ProviderQuotaSnapshot,
 } from '../lib/agentQuota';
 import type {
+  BotCreateInput,
+  BotEngineKind,
+  BotHomeSnapshot,
+  BotHomeWriteInput,
+  BotPackageImportInput,
+  BotPackageV1,
+  BotPermissionMode,
+  BotProfileRecord,
+  BotUpdateInput,
+} from '../lib/botProfiles';
+import type {
   DispatchAuthorityRecord,
   MailboxListFilter,
   MailboxMessageRecord,
@@ -2211,6 +2222,136 @@ export async function undoButlerMemoryMarkdown(
 ): Promise<ButlerMemoryMarkdownSnapshot> {
   return invoke<ButlerMemoryMarkdownSnapshot>('butler_memory_markdown_undo', {
     accountScope,
+  });
+}
+
+export type {
+  BotCreateInput,
+  BotEngineKind,
+  BotHomeSnapshot,
+  BotHomeWriteInput,
+  BotPackageImportInput,
+  BotPackageV1,
+  BotPermissionMode,
+  BotProfileRecord,
+  BotUpdateInput,
+};
+
+export async function listButlerBots(accountScope: string): Promise<BotProfileRecord[]> {
+  const res = await invoke<BotProfileRecord[] | null>('butler_bot_list', {
+    accountScope,
+  });
+  return Array.isArray(res) ? res : [];
+}
+
+export async function createButlerBot(input: BotCreateInput): Promise<BotProfileRecord> {
+  return invoke<BotProfileRecord>('butler_bot_create', {
+    input: {
+      accountScope: input.accountScope,
+      name: input.name,
+      slug: input.slug ?? null,
+      purpose: input.purpose ?? null,
+      avatarEmoji: input.avatarEmoji ?? null,
+      avatarColor: input.avatarColor ?? null,
+      engineKind: input.engineKind ?? null,
+      engineAgentId: input.engineAgentId ?? null,
+      modelOverride: input.modelOverride ?? null,
+      permissionMode: input.permissionMode ?? null,
+      roomBindings: input.roomBindings ?? null,
+      mcpServers: input.mcpServers ?? null,
+      routineIds: input.routineIds ?? null,
+      linkedWorkspaces: input.linkedWorkspaces ?? null,
+      templateId: input.templateId ?? null,
+      soulContent: input.soulContent ?? null,
+      memoryContent: input.memoryContent ?? null,
+    },
+  });
+}
+
+export async function updateButlerBot(input: BotUpdateInput): Promise<BotProfileRecord> {
+  return invoke<BotProfileRecord>('butler_bot_update', {
+    input: {
+      accountScope: input.accountScope,
+      botId: input.botId,
+      name: input.name ?? null,
+      purpose: input.purpose ?? null,
+      avatarEmoji: input.avatarEmoji ?? null,
+      avatarColor: input.avatarColor ?? null,
+      engineKind: input.engineKind ?? null,
+      engineAgentId: input.engineAgentId ?? null,
+      modelOverride: input.modelOverride ?? null,
+      permissionMode: input.permissionMode ?? null,
+      paused: input.paused ?? null,
+      roomBindings: input.roomBindings ?? null,
+      mcpServers: input.mcpServers ?? null,
+      routineIds: input.routineIds ?? null,
+      linkedWorkspaces: input.linkedWorkspaces ?? null,
+      activeChatThreadId: input.activeChatThreadId ?? null,
+      activeAcpSessionKey: input.activeAcpSessionKey ?? null,
+      templateId: input.templateId ?? null,
+    },
+  });
+}
+
+export async function deleteButlerBot(accountScope: string, botId: string): Promise<boolean> {
+  return invoke<boolean>('butler_bot_delete', {
+    accountScope,
+    botId,
+  });
+}
+
+export async function readButlerBotHome(
+  accountScope: string,
+  botId: string,
+): Promise<BotHomeSnapshot> {
+  return invoke<BotHomeSnapshot>('butler_bot_home_read', {
+    accountScope,
+    botId,
+  });
+}
+
+export async function writeButlerBotHome(input: BotHomeWriteInput): Promise<BotHomeSnapshot> {
+  return invoke<BotHomeSnapshot>('butler_bot_home_write', {
+    input: {
+      accountScope: input.accountScope,
+      botId: input.botId,
+      soulContent: input.soulContent ?? null,
+      memoryContent: input.memoryContent ?? null,
+      reason: input.reason ?? null,
+    },
+  });
+}
+
+export async function undoButlerBotHome(
+  accountScope: string,
+  botId: string,
+): Promise<BotHomeSnapshot> {
+  return invoke<BotHomeSnapshot>('butler_bot_home_undo', {
+    accountScope,
+    botId,
+  });
+}
+
+export async function exportButlerBotPackage(
+  accountScope: string,
+  botId: string,
+): Promise<BotPackageV1> {
+  return invoke<BotPackageV1>('butler_bot_package_export', {
+    accountScope,
+    botId,
+  });
+}
+
+export async function importButlerBotPackage(
+  input: BotPackageImportInput,
+): Promise<BotProfileRecord> {
+  return invoke<BotProfileRecord>('butler_bot_package_import', {
+    input: {
+      accountScope: input.accountScope,
+      package: input.package,
+      nameOverride: input.nameOverride ?? null,
+      slugOverride: input.slugOverride ?? null,
+    },
   });
 }
 

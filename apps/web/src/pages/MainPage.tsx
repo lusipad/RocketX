@@ -54,6 +54,8 @@ import {
 import { startAutoAway } from '../lib/autoAway';
 import { startProactiveLifecycle } from '../agent/proactiveLifecycle';
 import { startRoomAiParticipantBridge } from '../agent/roomAiParticipantRuntime';
+import { startMessageFollowupBridge } from '../agent/messageFollowup';
+import { startWorkPanelTracker } from '../agent/workPanelTracker';
 import { startWorktreeLifecycleBridge } from '../agent/worktreeLifecycle';
 
 const NARROW_LAYOUT_WIDTH = 1180;
@@ -71,6 +73,7 @@ export default function MainPage() {
   const rightPanel = useChat((s) => s.rightPanel);
   const layoutPanelOpen = rightPanel !== null && rightPanel.kind !== 'butler';
   const module = useUI((s) => s.module);
+  const initialSettingsSection = useUI((s) => s.initialSettingsSection);
   const registeredModules = useKernelContributions('nav.module');
   const switcher = useUI((s) => s.switcherOpen);
   const switcherCommandCenter = useUI((s) => s.switcherCommandCenter);
@@ -112,6 +115,9 @@ export default function MainPage() {
   useEffect(() => startProactiveLifecycle(), []);
   // 房间内 AI 参与者 / AI 讨论组消息监听桥
   useEffect(() => startRoomAiParticipantBridge(), []);
+  useEffect(() => startMessageFollowupBridge(), [userId, localMode, needsReauth]);
+  // 工作面板后台会话发现、状态同步与 Git 巡检守护
+  useEffect(() => startWorkPanelTracker(), []);
   // 受管 Worktree 完结自动清理守护
   useEffect(() => startWorktreeLifecycleBridge(), []);
 
@@ -401,7 +407,7 @@ export default function MainPage() {
 
   return (
     <div className={`flex h-full min-h-[640px] overflow-hidden bg-surface-1 ${
-      module === 'butler-view' ? 'main-page-butler min-w-0' :
+      module === 'butler-view' || module === 'work-panel' ? 'main-page-butler min-w-0' :
         (localMode || needsReauth) && module === 'messages' ? 'min-w-0' : 'min-w-[940px]'
     }`}>
       <NavRail onOpenShortcuts={() => setShortcutsOpen(true)} />
@@ -446,7 +452,7 @@ export default function MainPage() {
               <span className="pointer-events-none absolute h-8 w-1 rounded-full bg-transparent transition-all group-hover:bg-primary group-focus:bg-primary" />
             </div>
             <ChatArea hasUnread={hasUnread} onNextUnread={openNextUnread} />
-          </>)) : module === 'settings' ? <SettingsPage /> : ActiveModule ? (
+          </>)) : module === 'settings' ? <SettingsPage initialSection={initialSettingsSection} /> : ActiveModule ? (
           <ActiveModule />
         ) : (
           <div className="flex flex-1 items-center justify-center bg-surface-3 text-sm text-ink-3">{t('nav.main.preparingWorkspace')}</div>

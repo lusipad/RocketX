@@ -51,6 +51,8 @@ import { useSharedAgent } from '../stores/sharedAgent';
 import { toast } from '../stores/toast';
 import { useUI } from '../stores/ui';
 import { useWorkLedger } from '../stores/workLedger';
+import BotRosterStrip from './BotRosterStrip';
+import BotStudioDrawer from './BotStudioDrawer';
 import ButlerProjectConfigDialog, { type ButlerProjectConfigPatch } from './ButlerProjectConfigDialog';
 import ButlerQuotaQuickPill from './ButlerQuotaQuickPill';
 import { ConfirmDialog } from './Dialog';
@@ -135,6 +137,7 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
   const { t, tp, locale } = useI18n();
   const userId = useAuth((state) => state.user?._id);
   const localMode = useAuth((state) => state.localMode);
+  const botAccountScope = useAuth(() => resolveButlerAccountScope());
   const activeView = useUI((state) => state.butlerView);
   const aiRuntimeProvider = useUI((state) => state.aiRuntimeProvider);
   const setButlerView = useUI((state) => state.setButlerView);
@@ -165,6 +168,7 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
     () => workCards.filter((card) => !card.done).length,
     [workCards],
   );
+  const acpAgents = useAcpAgents((state) => state.agents);
   const acpSessions = useAcpAgents((state) => state.sessions);
   const cognitionInsights = useButlerCognition((state) => state.insights);
   const pendingInsightCount = cognitionInsights.filter((i) => i.status === 'unread' && i.level !== 'silent_log').length;
@@ -204,6 +208,22 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
   const [renameValue, setRenameValue] = useState('');
   const [workspaceToRemove, setWorkspaceToRemove] = useState<string | null>(null);
   const [workspaceToConfigure, setWorkspaceToConfigure] = useState<string | null>(null);
+  const [botStudioOpen, setBotStudioOpen] = useState(false);
+  const [botStudioTargetId, setBotStudioTargetId] = useState<string | undefined>(undefined);
+  const availableAcpAgents = useMemo(
+    () =>
+      acpAgents.map((agent) => ({
+        id: agent.id,
+        name: agent.name,
+        preset: agent.preset,
+        enabled: agent.enabled,
+      })),
+    [acpAgents],
+  );
+  const openBotStudio = (botId?: string) => {
+    setBotStudioTargetId(botId);
+    setBotStudioOpen(true);
+  };
   const [collapsedWorkspace, setCollapsedWorkspace] = useState<string | null>(null);
   const [historyExpanded, setHistoryExpanded] = useState(false);
   const [moreFeaturesOpen, setMoreFeaturesOpen] = useState(() => ['assistant', 'acp-hub', 'routines', 'plugins'].includes(activeView));
@@ -882,6 +902,7 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
           </button>
           <div className="butler-codex-product-title"><strong>{t('butler.history.brandTitle')}</strong></div>
         </div>
+        <BotRosterStrip accountScope={botAccountScope} onOpenStudio={openBotStudio} />
         <div className="mx-3 my-2.5 rounded-xl border border-line bg-surface-4 p-3 text-xs leading-5 text-ink-2 shadow-raise">
           {t('butler.history.onboardingNotice')}
           <button
@@ -934,6 +955,13 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
           </div>
         ) : null}
         {hostedSessionCount > 0 ? hostedSessionsNavigation : null}
+        <BotStudioDrawer
+          open={botStudioOpen}
+          accountScope={botAccountScope}
+          initialBotId={botStudioTargetId}
+          availableAcpAgents={availableAcpAgents}
+          onClose={() => setBotStudioOpen(false)}
+        />
       </aside>
     );
   }
@@ -1013,6 +1041,8 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
           </button>
         </div>
       </div>
+
+      <BotRosterStrip accountScope={botAccountScope} onOpenStudio={openBotStudio} />
 
       <header className="px-2.5 pt-2.5 pb-1.5">
         <button
@@ -1362,6 +1392,13 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
           }}
         />
       ) : null}
+      <BotStudioDrawer
+        open={botStudioOpen}
+        accountScope={botAccountScope}
+        initialBotId={botStudioTargetId}
+        availableAcpAgents={availableAcpAgents}
+        onClose={() => setBotStudioOpen(false)}
+      />
     </aside>
   );
 }

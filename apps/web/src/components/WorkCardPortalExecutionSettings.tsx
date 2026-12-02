@@ -5,7 +5,7 @@ import {
   Plus,
 } from 'lucide-react';
 import { pauseCardAcpWorkflow } from '../agent/superAgentBridge';
-import { observeWorkArtifacts } from '../agent/workArtifacts';
+import { manualTransitionWorkCard } from '../agent/workPanelTracker';
 import type {
   NativeWorkCard,
   WorkCardAutonomyMode,
@@ -59,7 +59,6 @@ export default function WorkCardPortalExecutionSettings({
 }: WorkCardPortalExecutionSettingsProps) {
   const t = useT();
   const updateCard = useWorkLedger((state) => state.updateCard);
-  const moveCardStage = useWorkLedger((state) => state.moveCardStage);
   const pauseCardAutomation = useWorkLedger((state) => state.pauseCardAutomation);
   const resumeCardAutomation = useWorkLedger((state) => state.resumeCardAutomation);
 
@@ -78,19 +77,9 @@ export default function WorkCardPortalExecutionSettings({
   );
 
   const handleMoveStage = async (stage: WorkCardStage) => {
+    await manualTransitionWorkCard(card.id, stage);
     if (stage === 'done') {
-      await observeWorkArtifacts(card.id);
-      await updateCard(card.id, {
-        stage,
-        expectedRequirementsVersion: card.state.requirementsVersion ?? 0,
-        expectedContentVersion: card.state.contentVersion ?? 0,
-      });
       toast.success(t('agent.portal.toast.acceptedVersionDone'));
-      return;
-    }
-    const res = await moveCardStage(card.id, stage);
-    if (!res.ok) {
-      toast.error(res.error || t('agent.portal.toast.cannotMoveStage'));
       return;
     }
     const stageKey = STAGE_ITEMS.find((s) => s.key === stage)?.labelKey;

@@ -74,6 +74,7 @@ test('模块快捷键顺序不再包含独立 Codex 页面，全局入口只保�
     'messages',
     'workbench',
     'butler-view',
+    'work-panel',
     'todos',
     'calendar',
     'downloads',

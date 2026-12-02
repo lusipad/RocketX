@@ -19,6 +19,7 @@ import {
   Search,
   Settings,
   Smile,
+  SquareKanban,
   Timer,
   Users,
   UsersRound,
@@ -32,6 +33,7 @@ import { isOverdue, todayKey, useTodos } from '../stores/todos';
 import { useCalendar, eventsForDate, isEventDone } from '../stores/calendar';
 import { useUI } from '../stores/ui';
 import { useFocus } from '../stores/focus';
+import { useWorkLedger } from '../stores/workLedger';
 import { countsTowardUnread, totalUnread } from '../lib/unread';
 import { kernelRegistry, useKernelContributions } from '../kernel/registry';
 import Avatar from './Avatar';
@@ -47,12 +49,14 @@ const CORE_MODULE_ICONS: Record<string, typeof MessageCircle> = {
   calendar: Calendar,
   contacts: BookUser,
   workbench: LayoutGrid,
+  'work-panel': SquareKanban,
 };
 
 const CORE_MODULE_LABEL_KEYS: Record<string, MessageKey> = {
   messages: 'nav.module.messages',
   workbench: 'nav.module.workbench',
   'butler-view': 'nav.module.butlerView',
+  'work-panel': 'nav.module.workPanel',
   todos: 'nav.module.todos',
   calendar: 'nav.module.calendar',
   downloads: 'nav.module.downloads',
@@ -60,7 +64,7 @@ const CORE_MODULE_LABEL_KEYS: Record<string, MessageKey> = {
 };
 
 const PRIMARY_MODULE_IDS = new Set(['messages', 'todos', 'calendar', 'downloads']);
-const BUTLER_MODULE_IDS = new Set(['butler-view']);
+const BUTLER_MODULE_IDS = new Set(['butler-view', 'work-panel']);
 const WORK_MODULE_IDS = new Set(['workbench', 'contacts']);
 const HIDDEN_MODULE_IDS = new Set<string>();
 const KNOWN_CORE_MODULE_IDS = new Set([
@@ -185,6 +189,30 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
       todoOverdue: todos.filter((t) => isOverdue(t, today)).length,
     };
   }, [todos]);
+
+  const workCards = useWorkLedger((s) => s.cards);
+  const workSessions = useWorkLedger((s) => s.sessions);
+  const workActions = useWorkLedger((s) => s.actions);
+  const { workAttentionCount, workActiveCount } = useMemo(() => {
+    let attention = 0;
+    let activeWork = 0;
+    for (const card of workCards) {
+      if (card.done || card.state.stage === 'done' || card.state.waitState === 'canceled') continue;
+      const needsYou =
+        ['waiting_input', 'waiting_approval', 'blocked'].includes(card.state.waitState) ||
+        workActions.some((a) => a.todoId === card.id && a.state === 'awaiting_approval') ||
+        workSessions.some(
+          (s) => s.todoId === card.id && ['waiting_input', 'waiting_approval', 'error'].includes(s.runtimeStatus),
+        );
+      if (needsYou) {
+        attention += 1;
+        activeWork += 1;
+      } else if (card.state.waitState !== 'paused') {
+        activeWork += 1;
+      }
+    }
+    return { workAttentionCount: attention, workActiveCount: activeWork };
+  }, [workActions, workCards, workSessions]);
 
   const calendarEvents = useCalendar((s) => s.events);
   const todayEventCount = useMemo(() => {
@@ -428,7 +456,8 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
               const isActive = key === active;
               const hasBadge = (key === 'messages' && (unreadTotal > 0 || hasAlert))
                 || (key === 'calendar' && todayEventCount > 0)
-                || (key === 'todos' && todoOpen > 0);
+                || (key === 'todos' && todoOpen > 0)
+                || (key === 'work-panel' && workAttentionCount > 0);
 
               return (
                 <button
@@ -508,6 +537,24 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
                       }
                     >
                       {todoOpen > 99 ? '99+' : todoOpen}
+                    </span>
+                  )}
+                  {!isCollapsed && key === 'work-panel' && (workAttentionCount > 0 || workActiveCount > 0) && (
+                    <span
+                      className={`ml-auto flex h-4.5 min-w-4.5 items-center justify-center rounded-full px-1.5 text-2xs font-medium ${
+                        workAttentionCount > 0 ? 'bg-warning text-white' : 'bg-fill-active text-ink-2'
+                      }`}
+                      title={
+                        workAttentionCount > 0
+                          ? t('nav.rail.workAttentionCount', { count: workAttentionCount })
+                          : t('nav.rail.workActiveCount', { count: workActiveCount })
+                      }
+                    >
+                      {(workAttentionCount > 0 ? workAttentionCount : workActiveCount) > 99
+                        ? '99+'
+                        : workAttentionCount > 0
+                          ? workAttentionCount
+                          : workActiveCount}
                     </span>
                   )}
 

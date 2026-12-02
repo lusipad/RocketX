@@ -919,6 +919,12 @@ export const zhButler = {
 
   // butlerTaskHandoff
   'butler.handoff.emptyPrompt': '任务内容不能为空',
+  'butler.followup.invalidSource': '请选择群里已同步的普通消息',
+  'butler.followup.needsDecision': '管家需要你决定：{question}',
+  'butler.followup.openThread': '回到话题',
+  'butler.followup.evidence': '依据 {n}',
+  'butler.followup.question': '管家需要你决定',
+  'butler.followup.conclusion': '管家跟进结论',
   'butler.handoff.aiDisabled': '当前未启用 AI，请先在设置中启用 Pi',
 
   // butlerWatchers

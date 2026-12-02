@@ -41,7 +41,7 @@ function TodoRow({ todo, onEdit }: { todo: Todo; onEdit: (t: Todo) => void }) {
   const openRoom = useChat((s) => s.openRoom);
   const jumpToMessage = useChat((s) => s.jumpToMessage);
   const setModule = useUI((s) => s.setModule);
-  const setButlerView = useUI((s) => s.setButlerView);
+  const openWorkPanel = useUI((s) => s.openWorkPanel);
   const overdue = isOverdue(todo);
   // 手动新建的待办没有来源消息，跳转和来源行都不展示
   const hasSource = !!(todo.rid && todo.mid);
@@ -142,8 +142,7 @@ function TodoRow({ todo, onEdit }: { todo: Todo; onEdit: (t: Todo) => void }) {
         )}
         <button
           onClick={() => {
-            setModule('butler-view');
-            setButlerView('kanban');
+            openWorkPanel(todo.id);
           }}
           className="flex h-7 items-center gap-1 rounded px-1.5 text-ink-3 transition hover:bg-fill-hover hover:text-primary"
           title={t('pages.todos.advanceInKanbanTitle')}

@@ -5,8 +5,30 @@ import { rest } from '../lib/client';
 import { useAcpAgents } from '../stores/acpAgents';
 import { useAuth } from '../stores/auth';
 import { useButlerCognition } from '../stores/butlerCognition';
-import { useButlerMemory } from '../stores/butlerMemory';
+import { resolveButlerAccountScope, useButlerMemory } from '../stores/butlerMemory';
 import { useButlerSkills } from '../stores/butlerSkills';
+import { useBotProfiles } from '../stores/botProfiles';
+import { useCodexWorkspace } from '../stores/codexWorkspace';
+import {
+  BUILTIN_BUTLER_BOT_ID,
+  BUILTIN_BUTLER_SLUG,
+  deduplicateBotSlug,
+  detectBotSecretPattern,
+  getBotTemplateById,
+  isBotEngineKind,
+  isBotPermissionMode,
+  isValidBotSlug,
+  normalizeBotSlug,
+  type BotEngineKind,
+  type BotPermissionMode,
+} from '../lib/botProfiles';
+import {
+  handoverWorkspaceToBot,
+  listWorkerOriginsForBot,
+  sendBotToBotMessage,
+  startLightweightBotWorker,
+  type BotWorkerRuntime,
+} from './botOrchestrationRuntime';
 import { eventsForDate, isEventDone, useCalendar } from '../stores/calendar';
 import { permalinkOf, useChat } from '../stores/chat';
 import { useTodos } from '../stores/todos';
@@ -754,6 +776,104 @@ export const ROCKETX_DYNAMIC_TOOLS: DynamicToolSpec[] = [
         replyToId: { type: 'string' },
       },
       required: ['taskId', 'dispatchId', 'kind', 'senderId', 'recipientId', 'bodyJson'],
+      additionalProperties: false,
+    },
+  },
+  {
+    type: 'function',
+    name: 'bot_list',
+    get description() { return t('agent.hostTools.tool.bot_list'); },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        includePaused: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    type: 'function',
+    name: 'bot_delegate_worker',
+    get description() { return t('agent.hostTools.tool.bot_delegate_worker'); },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        prompt: { type: 'string' },
+        workspaceRoot: { type: 'string' },
+        originBotId: { type: 'string' },
+        originThreadId: { type: 'string' },
+        agentId: { type: 'string' },
+        runtime: { type: 'string', enum: ['acp', 'codex'] },
+        autonomyMode: { type: 'string', enum: ['readonly', 'confirm', 'autonomous'] },
+        isolateWorktree: { type: 'boolean' },
+        todoId: { type: 'string' },
+        acceptance: { type: 'array', items: { type: 'string' } },
+        dispatchDepth: { type: 'integer', minimum: 0 },
+        hopCount: { type: 'integer', minimum: 0 },
+        requestId: { type: 'string' },
+      },
+      required: ['title', 'prompt', 'workspaceRoot'],
+      additionalProperties: false,
+    },
+  },
+  {
+    type: 'function',
+    name: 'bot_send_message',
+    get description() { return t('agent.hostTools.tool.bot_send_message'); },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        fromBotId: { type: 'string' },
+        toBot: { type: 'string' },
+        kind: { type: 'string', enum: ['question', 'handoff', 'status'] },
+        subject: { type: 'string' },
+        body: { type: 'string' },
+        workspaceRoot: { type: 'string' },
+        hopCount: { type: 'integer', minimum: 0 },
+      },
+      required: ['toBot', 'subject', 'body'],
+      additionalProperties: false,
+    },
+  },
+  {
+    type: 'function',
+    name: 'bot_handover_workspace',
+    get description() { return t('agent.hostTools.tool.bot_handover_workspace'); },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        fromBotId: { type: 'string' },
+        targetBot: { type: 'string' },
+        workspaceRoot: { type: 'string' },
+        workerSessionKey: { type: 'string' },
+        nativeSessionId: { type: 'string' },
+        todoId: { type: 'string' },
+        summary: { type: 'string' },
+        detail: { type: 'string' },
+        branch: { type: 'string' },
+        nextSteps: { type: 'array', items: { type: 'string' } },
+        hopCount: { type: 'integer', minimum: 0 },
+      },
+      required: ['targetBot', 'workspaceRoot'],
+      additionalProperties: false,
+    },
+  },
+  {
+    type: 'function',
+    name: 'bot_propose_create',
+    get description() { return t('agent.hostTools.tool.bot_propose_create'); },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string' },
+        purpose: { type: 'string' },
+        slug: { type: 'string' },
+        templateId: { type: 'string' },
+        engineKind: { type: 'string', enum: ['pi_butler', 'codex', 'acp'] },
+        permissionMode: { type: 'string', enum: ['readonly', 'confirm', 'autonomous'] },
+      },
+      required: ['name', 'purpose'],
       additionalProperties: false,
     },
   },
@@ -1993,6 +2113,321 @@ export async function executeRocketxDynamicTool(params: unknown): Promise<Dynami
         replyToId: optionalString(args, 'replyToId') ?? null,
       });
       return response({ ok: true, message: saved });
+    }
+    if (tool === 'bot_list') {
+      const accountScope = resolveButlerAccountScope();
+      let botState = useBotProfiles.getState();
+      if (botState.bots.length === 0 || botState.accountScope !== accountScope) {
+        await botState.hydrateBots(accountScope);
+        botState = useBotProfiles.getState();
+      }
+      const includePaused = optionalBoolean(args, 'includePaused') ?? true;
+      const bots = (includePaused ? botState.bots : botState.bots.filter((bot) => !bot.paused)).map((bot) => {
+        const workers = listWorkerOriginsForBot(bot.id);
+        return {
+          id: bot.id,
+          slug: bot.slug,
+          name: bot.name,
+          purpose: bot.purpose,
+          avatarEmoji: bot.avatarEmoji,
+          engineKind: bot.engineKind,
+          engineAgentId: bot.engineAgentId,
+          permissionMode: bot.permissionMode,
+          paused: bot.paused,
+          isBuiltin: bot.isBuiltin,
+          homeDir: bot.homeDir,
+          roomBindings: bot.roomBindings,
+          mcpServers: bot.mcpServers,
+          linkedWorkspaces: bot.linkedWorkspaces,
+          activeChatThreadId: bot.activeChatThreadId,
+          activeAcpSessionKey: bot.activeAcpSessionKey,
+          templateId: bot.templateId,
+          activeWorkerCount: workers.length,
+        };
+      });
+      return response({
+        accountScope,
+        activeBotId: botState.activeBotId,
+        count: bots.length,
+        bots,
+      });
+    }
+    if (tool === 'bot_delegate_worker') {
+      const accountScope = resolveButlerAccountScope();
+      let botState = useBotProfiles.getState();
+      if (botState.bots.length === 0 || botState.accountScope !== accountScope) {
+        await botState.hydrateBots(accountScope);
+        botState = useBotProfiles.getState();
+      }
+      const explicitOriginBotId = optionalString(args, 'originBotId');
+      const activeBot = botState.bots.find((bot) => bot.id === botState.activeBotId);
+      const actingAsActiveBot =
+        !explicitOriginBotId
+        || explicitOriginBotId === botState.activeBotId
+        || (activeBot != null && explicitOriginBotId.toLowerCase() === activeBot.slug.toLowerCase());
+      const originBotId = explicitOriginBotId ?? (botState.activeBotId || BUILTIN_BUTLER_BOT_ID);
+      const explicitOriginThreadId = optionalString(args, 'originThreadId');
+      const originThreadId =
+        explicitOriginThreadId !== undefined
+          ? explicitOriginThreadId
+          : actingAsActiveBot
+            ? (useCodexWorkspace.getState().activeThreadId || undefined)
+            : undefined;
+      const title = requiredString(args, 'title');
+      const prompt = requiredString(args, 'prompt');
+      const workspaceRoot = requiredString(args, 'workspaceRoot');
+      const runtimeRaw = optionalString(args, 'runtime');
+      let runtime: BotWorkerRuntime | undefined;
+      if (runtimeRaw !== undefined) {
+        if (runtimeRaw !== 'acp' && runtimeRaw !== 'codex') {
+          throw new Error(t('agent.hostTools.invalidValue', { key: 'runtime' }));
+        }
+        runtime = runtimeRaw;
+      }
+      const autonomyRaw = optionalString(args, 'autonomyMode');
+      let autonomyMode: BotPermissionMode | undefined;
+      if (autonomyRaw !== undefined) {
+        if (!isBotPermissionMode(autonomyRaw)) {
+          throw new Error(t('agent.hostTools.invalidValue', { key: 'autonomyMode' }));
+        }
+        autonomyMode = autonomyRaw;
+      }
+      const acceptance = Array.isArray(args.acceptance)
+        ? args.acceptance
+            .filter((item): item is string => typeof item === 'string' && Boolean(item.trim()))
+            .map((item) => item.trim())
+        : undefined;
+      const dispatchDepth =
+        typeof args.dispatchDepth === 'number' && Number.isInteger(args.dispatchDepth) && args.dispatchDepth >= 0
+          ? args.dispatchDepth
+          : undefined;
+      const hopCount =
+        typeof args.hopCount === 'number' && Number.isInteger(args.hopCount) && args.hopCount >= 0
+          ? args.hopCount
+          : undefined;
+
+      const result = await startLightweightBotWorker({
+        originBotId,
+        originThreadId,
+        title,
+        prompt,
+        workspaceRoot,
+        agentId: optionalString(args, 'agentId'),
+        runtime,
+        autonomyMode,
+        isolateWorktree: optionalBoolean(args, 'isolateWorktree'),
+        todoId: optionalString(args, 'todoId'),
+        acceptance,
+        accountScope,
+        dispatchDepth,
+        hopCount,
+        requestId: optionalString(args, 'requestId'),
+      });
+      return response({
+        ok: true,
+        dispatchId: result.dispatchId,
+        incarnation: result.incarnation,
+        todoId: result.todoId,
+        runtime: result.runtime,
+        agentId: result.agentId,
+        autonomyMode: result.autonomyMode,
+        workspaceRoot: result.workspaceRoot,
+        baseWorkspaceRoot: result.baseWorkspaceRoot,
+        isolatedWorktree: result.isolatedWorktree,
+        branch: result.worktree?.branch ?? null,
+        sessionKey: result.sessionKey,
+        nativeSessionId: result.nativeSessionId,
+        originBotId: result.origin.originBotId,
+        originThreadId: result.origin.originThreadId,
+      });
+    }
+    if (tool === 'bot_send_message') {
+      const accountScope = resolveButlerAccountScope();
+      let botState = useBotProfiles.getState();
+      if (botState.bots.length === 0 || botState.accountScope !== accountScope) {
+        await botState.hydrateBots(accountScope);
+        botState = useBotProfiles.getState();
+      }
+      const explicitFromBotId = optionalString(args, 'fromBotId');
+      const activeBot = botState.bots.find((bot) => bot.id === botState.activeBotId);
+      const actingAsActiveBot =
+        !explicitFromBotId
+        || explicitFromBotId === botState.activeBotId
+        || (activeBot != null && explicitFromBotId.toLowerCase() === activeBot.slug.toLowerCase());
+      const fromBotId = explicitFromBotId ?? (botState.activeBotId || BUILTIN_BUTLER_BOT_ID);
+      const toBot = requiredString(args, 'toBot');
+      const kindRaw = optionalString(args, 'kind') ?? 'question';
+      if (kindRaw !== 'question' && kindRaw !== 'handoff' && kindRaw !== 'status') {
+        throw new Error(t('agent.hostTools.invalidValue', { key: 'kind' }));
+      }
+      const subject = requiredString(args, 'subject');
+      const body = requiredString(args, 'body');
+      const hopCount =
+        typeof args.hopCount === 'number' && Number.isInteger(args.hopCount) && args.hopCount >= 0
+          ? args.hopCount
+          : undefined;
+
+      const sent = await sendBotToBotMessage({
+        accountScope,
+        originBotId: fromBotId,
+        targetBot: toBot,
+        kind: kindRaw,
+        summary: subject,
+        detail: body,
+        workspaceRoot: optionalString(args, 'workspaceRoot') ?? null,
+        originThreadId: actingAsActiveBot
+          ? (useCodexWorkspace.getState().activeThreadId || undefined)
+          : undefined,
+        hopCount,
+      });
+      return response({
+        ok: true,
+        accountScope,
+        messageId: sent.message.id,
+        kind: sent.message.kind,
+        collaborationKind: kindRaw,
+        fromBotId: sent.originBot.id,
+        toBotId: sent.targetBot.id,
+        toBotName: sent.targetBot.name,
+        hopCount: sent.hopCount,
+        status: sent.message.status,
+      });
+    }
+    if (tool === 'bot_handover_workspace') {
+      const accountScope = resolveButlerAccountScope();
+      let botState = useBotProfiles.getState();
+      if (botState.bots.length === 0 || botState.accountScope !== accountScope) {
+        await botState.hydrateBots(accountScope);
+        botState = useBotProfiles.getState();
+      }
+      const explicitFromBotId = optionalString(args, 'fromBotId');
+      const activeBot = botState.bots.find((bot) => bot.id === botState.activeBotId);
+      const actingAsActiveBot =
+        !explicitFromBotId
+        || explicitFromBotId === botState.activeBotId
+        || (activeBot != null && explicitFromBotId.toLowerCase() === activeBot.slug.toLowerCase());
+      const fromBotId = explicitFromBotId ?? (botState.activeBotId || BUILTIN_BUTLER_BOT_ID);
+      const targetBot = requiredString(args, 'targetBot');
+      const workspaceRoot = requiredString(args, 'workspaceRoot');
+      const summary = optionalString(args, 'summary') ?? `Handover workspace ${workspaceRoot} to ${targetBot}`;
+      const nextSteps = Array.isArray(args.nextSteps)
+        ? args.nextSteps
+            .filter((item): item is string => typeof item === 'string' && Boolean(item.trim()))
+            .map((item) => item.trim())
+        : undefined;
+      const hopCount =
+        typeof args.hopCount === 'number' && Number.isInteger(args.hopCount) && args.hopCount >= 0
+          ? args.hopCount
+          : undefined;
+
+      const handedOver = await handoverWorkspaceToBot({
+        accountScope,
+        originBotId: fromBotId,
+        targetBot,
+        workspaceRoot,
+        summary,
+        detail: optionalString(args, 'detail') ?? null,
+        branch: optionalString(args, 'branch') ?? null,
+        nextSteps,
+        workerSessionKey: optionalString(args, 'workerSessionKey') ?? null,
+        nativeSessionId: optionalString(args, 'nativeSessionId') ?? null,
+        todoId: optionalString(args, 'todoId') ?? null,
+        originThreadId: actingAsActiveBot
+          ? (useCodexWorkspace.getState().activeThreadId || undefined)
+          : undefined,
+        hopCount,
+      });
+      return response({
+        ok: true,
+        accountScope,
+        messageId: handedOver.message.id,
+        fromBotId: handedOver.originBot.id,
+        targetBotId: handedOver.targetBot.id,
+        targetBotName: handedOver.targetBot.name,
+        workspaceRoot,
+        linkedWorkspaces: handedOver.targetBot.linkedWorkspaces,
+        reboundOrigin: handedOver.reboundOrigin,
+        hopCount: handedOver.hopCount,
+      });
+    }
+    if (tool === 'bot_propose_create') {
+      const name = requiredString(args, 'name');
+      const purpose = requiredString(args, 'purpose');
+      const nameSecret = detectBotSecretPattern(name);
+      if (nameSecret.matched) {
+        throw new Error(`name rejected: detected secret pattern (${nameSecret.label})`);
+      }
+      const purposeSecret = detectBotSecretPattern(purpose);
+      if (purposeSecret.matched) {
+        throw new Error(`purpose rejected: detected secret pattern (${purposeSecret.label})`);
+      }
+      const templateIdRaw = optionalString(args, 'templateId');
+      const template = templateIdRaw ? getBotTemplateById(templateIdRaw) : null;
+      if (templateIdRaw && !template) {
+        throw new Error(t('agent.hostTools.invalidValue', { key: 'templateId' }));
+      }
+      const engineKindRaw = optionalString(args, 'engineKind');
+      let engineKind: BotEngineKind = template?.engineKind ?? 'pi_butler';
+      if (engineKindRaw !== undefined) {
+        if (!isBotEngineKind(engineKindRaw)) {
+          throw new Error(t('agent.hostTools.invalidValue', { key: 'engineKind' }));
+        }
+        engineKind = engineKindRaw;
+      }
+      const permissionModeRaw = optionalString(args, 'permissionMode');
+      let permissionMode: BotPermissionMode = template?.permissionMode ?? 'confirm';
+      if (permissionModeRaw !== undefined) {
+        if (!isBotPermissionMode(permissionModeRaw)) {
+          throw new Error(t('agent.hostTools.invalidValue', { key: 'permissionMode' }));
+        }
+        permissionMode = permissionModeRaw;
+      }
+      const existingSlugs = [
+        BUILTIN_BUTLER_SLUG,
+        ...useBotProfiles.getState().bots.map((bot) => bot.slug),
+      ];
+      const explicitSlug = optionalString(args, 'slug');
+      let proposedSlug: string;
+      if (explicitSlug !== undefined) {
+        if (
+          explicitSlug.includes('/')
+          || explicitSlug.includes('\\')
+          || explicitSlug.includes('..')
+          || /[\u0000-\u001f\u007f]/.test(explicitSlug)
+        ) {
+          throw new Error(t('agent.hostTools.invalidValue', { key: 'slug' }));
+        }
+        const normalized = normalizeBotSlug(explicitSlug);
+        if (!isValidBotSlug(normalized)) {
+          throw new Error(t('agent.hostTools.invalidValue', { key: 'slug' }));
+        }
+        proposedSlug = deduplicateBotSlug(normalized, existingSlugs);
+      } else {
+        const normalized = normalizeBotSlug(name);
+        proposedSlug = deduplicateBotSlug(
+          normalized || template?.defaultSlug || 'custom-bot',
+          existingSlugs,
+        );
+      }
+      if (!isValidBotSlug(proposedSlug)) {
+        throw new Error(t('agent.hostTools.invalidValue', { key: 'slug' }));
+      }
+      return response({
+        accepted: true,
+        requiresOwnerConfirmation: true,
+        proposal: {
+          name,
+          slug: proposedSlug,
+          purpose,
+          templateId: template?.id ?? null,
+          engineKind,
+          permissionMode,
+          avatarEmoji: template?.avatarEmoji ?? '🤖',
+          avatarColor: template?.avatarColor ?? '#6366f1',
+          recommendedMcp: template ? [...template.recommendedMcp] : [],
+          recommendedSkills: template ? [...template.recommendedSkills] : [],
+        },
+      });
     }
     throw new Error(t('agent.hostTools.unsupportedTool', { tool: tool || 'unknown' }));
   } catch (error) {

@@ -6,6 +6,7 @@ mod agent_accounts;
 mod agent_bot;
 mod agent_hook_installer;
 mod agent_hooks;
+mod bot_registry;
 mod browser_tool;
 mod business_mcp;
 mod butler_db;
@@ -1887,6 +1888,15 @@ fn main() {
             butler_memory_files::butler_memory_markdown_read,
             butler_memory_files::butler_memory_markdown_write,
             butler_memory_files::butler_memory_markdown_undo,
+            bot_registry::butler_bot_list,
+            bot_registry::butler_bot_create,
+            bot_registry::butler_bot_update,
+            bot_registry::butler_bot_delete,
+            bot_registry::butler_bot_home_read,
+            bot_registry::butler_bot_home_write,
+            bot_registry::butler_bot_home_undo,
+            bot_registry::butler_bot_package_export,
+            bot_registry::butler_bot_package_import,
             mcp::mcp_config_enable,
             mcp::mcp_config_status,
             mcp::mcp_config_disable,

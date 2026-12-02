@@ -724,6 +724,7 @@ export const zhSettings = {
 
   'settings.kernel.module.workbench': '工作台',
   'settings.kernel.module.butler': '管家',
+  'settings.kernel.module.workPanel': '工作',
   'settings.kernel.module.todos': '待办',
   'settings.kernel.module.calendar': '日历',
   'settings.kernel.module.contacts': '通讯录',

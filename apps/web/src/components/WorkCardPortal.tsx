@@ -53,11 +53,13 @@ import NativeCodexWorkScene from './NativeCodexWorkScene';
 import WorkDiffDrawer from './WorkDiffDrawer';
 import ButlerTerminalDrawer from './ButlerTerminalDrawer';
 import WorkCardPortalExecutionSettings, {
-  STAGE_ITEMS,
   WAIT_STATE_LABELS,
 } from './WorkCardPortalExecutionSettings';
 import WorkCardPortalEvidenceTab from './WorkCardPortalEvidenceTab';
 import WorkCardPortalTimelineTab from './WorkCardPortalTimelineTab';
+import WorkStatusMenu from './WorkStatusMenu';
+import { extractConciseSentences, resolveQuickStatusFromCard } from '../lib/workCardDigest';
+import { useWorkPanelView } from '../stores/workPanelView';
 import { encodeCompositeKey } from './workSnapshotEquality';
 import { useI18n, type MessageKey } from '../i18n';
 import { formatDateTime } from '../i18n/format';
@@ -480,39 +482,27 @@ export default function WorkCardPortal({ card, onClose, onSelectWork, layout = '
     });
   };
 
-  const stageLabelKey = STAGE_ITEMS.find((stage) => stage.key === card.state.stage)?.labelKey;
+  const manualOverride = useWorkPanelView((state) => state.manualOverrides[card.id]);
+  const portalHasAttention = ['waiting_input', 'waiting_approval', 'blocked'].includes(card.state.waitState) || pendingDecisions.length > 0;
+  const portalIsStopped = primarySession?.runtimeStatus === 'interrupted' || primarySession?.runtimeStatus === 'stopped';
+  const portalQuickStatus = resolveQuickStatusFromCard(card, { hasLiveRunning: canStopExecution || primarySession?.runtimeStatus === 'running', hasAttention: portalHasAttention, isStopped: portalIsStopped, isManualLocked: Boolean(manualOverride) });
 
   return (
     <aside aria-label={t('agent.portal.detailAria')} className={`work-first-detail flex min-w-0 flex-col overflow-hidden bg-surface-4 ${nativePage ? 'work-first-detail-native' : ''} ${layout === 'workspace' ? 'work-first-detail-workspace h-full w-full flex-1' : layout === 'page' ? 'work-first-detail-page h-full w-full flex-1' : 'absolute inset-0 z-20 rounded-lg border border-line-strong shadow-raise xl:relative xl:inset-auto xl:w-[480px] xl:shrink-0'}`}>
       {/* Portal 顶部标题栏 */}
       <div className={`work-first-detail-header border-b border-line ${nativePage ? '' : 'px-4 py-3'}`}>
-        <div className={`work-first-detail-topline flex items-center justify-between gap-3 ${nativePage ? 'mb-1.5' : 'mb-4'}`}>
+        <div className={`work-first-detail-topline flex items-center justify-between gap-3 ${nativePage ? 'mb-1.5' : 'mb-2.5'}`}>
           <button type="button" onClick={onClose} className="inline-flex items-center gap-1.5 rounded text-sm text-ink-3 hover:text-ink"><ArrowLeft size={16} />{t('agent.portal.backToMyWork')}</button>
           <div className="flex items-center gap-1.5">
+            {nativePage && <WorkStatusMenu card={card} currentStatus={portalQuickStatus} hasAttention={portalHasAttention} isLiveRunning={canStopExecution} isManualLocked={Boolean(manualOverride)} showDoneCheckbox={false} compact />}
             {primaryWorkspaceRoot && getSuperAgentRuntimeDrivers().isDesktop() ? (
               <>
-                <button
-                  type="button"
-                  aria-pressed={terminalOpen}
-                  title={t('agent.terminal.buttonTitle')}
-                  onClick={() => setTerminalOpen((prev) => !prev)}
-                  className="inline-flex items-center gap-1 rounded border border-line bg-surface-3 px-2 py-1 text-xs text-ink-2 hover:bg-fill-hover hover:text-ink"
-                >
-                  <Terminal size={13} aria-hidden="true" />
-                  <span>{t('agent.terminal.buttonLabel')}</span>
+                <button type="button" aria-pressed={terminalOpen} title={t('agent.terminal.buttonTitle')} onClick={() => setTerminalOpen((prev) => !prev)} className="inline-flex items-center gap-1 rounded border border-line bg-surface-3 px-2 py-1 text-xs text-ink-2 hover:bg-fill-hover hover:text-ink">
+                  <Terminal size={13} aria-hidden="true" /><span>{t('agent.terminal.buttonLabel')}</span>
                 </button>
-                <button
-                  type="button"
-                  aria-pressed={diffOpen}
-                  title={t('agent.diff.buttonTitle')}
-                  onClick={() => setDiffOpen((prev) => !prev)}
-                  className="inline-flex items-center gap-1 rounded border border-line bg-surface-3 px-2 py-1 text-xs text-ink-2 hover:bg-fill-hover hover:text-ink"
-                >
-                  <GitCompare size={13} aria-hidden="true" />
-                  <span>{t('agent.diff.buttonLabel')}</span>
-                  {gitSnapshot && gitSnapshot.dirtyFiles.length > 0 ? (
-                    <span className="rounded bg-warning/15 px-1 text-xs text-warning">{gitSnapshot.dirtyFiles.length}</span>
-                  ) : null}
+                <button type="button" aria-pressed={diffOpen} title={t('agent.diff.buttonTitle')} onClick={() => setDiffOpen((prev) => !prev)} className="inline-flex items-center gap-1 rounded border border-line bg-surface-3 px-2 py-1 text-xs text-ink-2 hover:bg-fill-hover hover:text-ink">
+                  <GitCompare size={13} aria-hidden="true" /><span>{t('agent.diff.buttonLabel')}</span>
+                  {gitSnapshot && gitSnapshot.dirtyFiles.length > 0 ? <span className="rounded bg-warning/15 px-1 text-xs text-warning">{gitSnapshot.dirtyFiles.length}</span> : null}
                 </button>
               </>
             ) : null}
@@ -538,36 +528,25 @@ export default function WorkCardPortal({ card, onClose, onSelectWork, layout = '
           <div className="min-w-0 flex-1">
             <div className="work-first-detail-meta flex flex-wrap items-center gap-1.5 text-xs text-ink-3">
               <span className="inline-flex items-center gap-0.5 rounded bg-fill-2 px-1.5 py-0.5">
-                {card.state.visibility === 'private' ? (
-                  <>
-                    <Lock size={10} /> {t('agent.portal.visibilityPrivate')}
-                  </>
-                ) : (
-                  <>
-                    <Users size={10} /> {t('agent.portal.visibilityShared')}
-                  </>
-                )}
+                {card.state.visibility === 'private' ? <><Lock size={10} /> {t('agent.portal.visibilityPrivate')}</> : <><Users size={10} /> {t('agent.portal.visibilityShared')}</>}
               </span>
-              {card.adoWorkItemId && (
-                <span className="rounded bg-primary/10 px-1.5 py-0.5 text-primary">
-                  WI #{card.adoWorkItemId}
-                </span>
-              )}
+              {card.adoWorkItemId && <span className="rounded bg-primary/10 px-1.5 py-0.5 text-primary">WI #{card.adoWorkItemId}</span>}
               {primarySessionMeta && <span>{primarySessionMeta.label}</span>}
               <details className="work-control-location"><summary>{t('agent.portal.locationSummary')}</summary><p>{primaryWorkspaceRoot || t('agent.portal.noWorkspaceBound')}</p></details>
             </div>
-            <h3 className={`work-first-detail-title font-semibold text-ink break-words ${nativePage ? 'mt-1 text-base' : 'mt-2 text-xl'} ${preparedWork ? 'line-clamp-2' : ''}`}>
-              {card.title}
-            </h3>
+            <h3 className={`work-first-detail-title font-semibold text-ink break-words ${nativePage ? 'mt-1 text-base' : 'mt-1.5 text-xl'} ${preparedWork ? 'line-clamp-2' : ''}`}>{card.title}</h3>
           </div>
-
         </div>
 
-        {(!nativePage || card.state.waitState !== 'none') && <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-ink-3">
-          {!nativePage && <span className="rounded bg-fill-2 px-2 py-0.5 text-ink-2">{preparedWork ? t('agent.portal.badgeReady') : primarySessionMeta?.provider === 'codex' ? t('agent.portal.badgeCodexNative') : primarySession?.controlMode === 'readonly' ? t('agent.portal.badgeReadonlyOnly') : stageLabelKey ? t(stageLabelKey) : t('agent.portal.badgeUnknownStage')}</span>}
-          {card.state.waitState !== 'none' && <span>{t(WAIT_STATE_LABELS[card.state.waitState] ?? 'agent.portal.waitState.unknown')}</span>}
-          {primarySession && primarySessionMeta?.provider !== 'codex' && <span>{primarySession.controlMode === 'readonly' && primarySession.runtimeStatus === 'unknown' ? t('agent.portal.statusUnconfirmedProgress') : t(SESSION_STATUS_LABELS[primarySession.runtimeStatus] ?? 'agent.portal.sessionStatus.unknown')}</span>}
-        </div>}
+        {(!nativePage || card.state.waitState !== 'none') && (
+          <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-ink-3">
+            {!nativePage && <WorkStatusMenu card={card} currentStatus={portalQuickStatus} hasAttention={portalHasAttention} isLiveRunning={canStopExecution} isManualLocked={Boolean(manualOverride)} />}
+            {!nativePage && primarySessionMeta?.provider === 'codex' && <span className="rounded bg-fill-2 px-2 py-0.5 text-ink-2">{t('agent.portal.badgeCodexNative')}</span>}
+            {!nativePage && primarySessionMeta?.provider !== 'codex' && primarySession?.controlMode === 'readonly' && <span className="rounded bg-fill-2 px-2 py-0.5 text-ink-2">{t('agent.portal.badgeReadonlyOnly')}</span>}
+            {card.state.waitState !== 'none' && <span>{t(WAIT_STATE_LABELS[card.state.waitState] ?? 'agent.portal.waitState.unknown')}</span>}
+            {primarySession && primarySessionMeta?.provider !== 'codex' && <span>{primarySession.controlMode === 'readonly' && primarySession.runtimeStatus === 'unknown' ? t('agent.portal.statusUnconfirmedProgress') : t(SESSION_STATUS_LABELS[primarySession.runtimeStatus] ?? 'agent.portal.sessionStatus.unknown')}</span>}
+          </div>
+        )}
       </div>
 
       {/* Portal 导航栏 */}
@@ -621,44 +600,50 @@ export default function WorkCardPortal({ card, onClose, onSelectWork, layout = '
         : nativePage && primarySession ? <NativeCodexWorkScene key={primarySession.id} card={card} session={primarySession} resultRequest={resultRequest} resultTurnId={showRequestedReply ? resultTurnId ?? '' : undefined} fillHeight onViewHistory={() => setPreviewSession(primarySession)} onViewResults={() => selectTab('evidence')}
           requirements={<details className="native-work-requirements"><summary>{t('agent.portal.workRequirementsSummary')}</summary><div className="mt-2 space-y-2 text-sm text-ink-2"><p className="whitespace-pre-wrap break-words">{card.state.goal || t('agent.portal.noSeparateGoalShort')}</p><button type="button" onClick={() => selectTab('settings')} className="text-xs text-primary hover:underline">{t('agent.portal.editWorkRequirements')}</button></div></details>} /> : activeTab === 'briefing' && (
           <>
-            <section className="work-first-detail-overview space-y-6 text-sm leading-relaxed">
+            <section className="work-first-detail-overview space-y-4 text-sm leading-relaxed">
+              {primarySessionMeta?.provider !== 'codex' && card.state.waitReason && (
+                <div className="work-first-detail-next rounded-xl border border-warning/35 bg-warning/8 p-3.5">
+                  <h4 className="font-semibold text-warning">{t('agent.portal.currentBlockerHeading')}</h4>
+                  <p className="mt-1 whitespace-pre-wrap break-words text-ink">{card.state.waitReason}</p>
+                </div>
+              )}
               {!preparedWork && <div className="work-first-detail-goal">
                 <h4 className="font-semibold text-ink">{t('agent.portal.workGoalHeading')}</h4>
-                <p className="mt-2 whitespace-pre-wrap break-words text-ink-2">{card.state.goal || t('agent.portal.noSeparateGoalFull')}</p>
+                <p className="mt-1.5 whitespace-pre-wrap break-words text-ink-2">{card.state.goal || t('agent.portal.noSeparateGoalFull')}</p>
               </div>}
-              {pendingDecisions.length > 0 && <section aria-label={t('agent.portal.pendingDecisionsAria')} className="rounded-xl border border-warning/30 bg-warning/5 p-4">
+              {pendingDecisions.length > 0 && <section aria-label={t('agent.portal.pendingDecisionsAria')} className="rounded-xl border border-warning/30 bg-warning/5 p-3.5">
                 <h4 className="font-semibold text-ink">{t('agent.portal.pendingDecisionsCount', { count: pendingDecisions.length })}</h4>
-                <p className="mt-2 whitespace-pre-wrap break-words text-ink-2">{pendingDecisions[0].summary.length > 180 ? `${pendingDecisions[0].summary.slice(0, 180)}…` : pendingDecisions[0].summary}</p>
+                <p className="mt-1.5 whitespace-pre-wrap break-words text-ink-2">{pendingDecisions[0].summary.length > 180 ? `${pendingDecisions[0].summary.slice(0, 180)}…` : pendingDecisions[0].summary}</p>
                 <p className="mt-1 text-xs text-ink-3">{t('agent.portal.pendingDecisionsHint')}</p>
-                <button type="button" onClick={() => showDecision(pendingDecisions[0].action.id)} className="mt-3 rounded-lg bg-primary px-4 py-2.5 text-sm font-medium text-white hover:bg-primary-hover">{t('agent.portal.viewPendingDecisionBtn')}</button>
+                <button type="button" onClick={() => showDecision(pendingDecisions[0].action.id)} className="mt-2.5 inline-flex h-8 items-center rounded-lg bg-primary px-3 text-xs font-medium text-white hover:bg-primary-hover">{t('agent.portal.viewPendingDecisionBtn')}</button>
               </section>}
-              {unconfirmedDecisions.length > 0 && <section aria-label={t('agent.portal.unconfirmedDecisionsAria')} className="rounded-xl border border-line p-4">
+              {unconfirmedDecisions.length > 0 && <section aria-label={t('agent.portal.unconfirmedDecisionsAria')} className="rounded-xl border border-line p-3.5">
                 <h4 className="font-semibold text-ink">{t('agent.portal.unconfirmedDecisionsCount', { count: unconfirmedDecisions.length })}</h4>
-                <p className="mt-2 text-ink-2">{t('agent.portal.unconfirmedDecisionsHint')}</p>
-                <button type="button" onClick={() => showDecision(unconfirmedDecisions[0].id)} className={`mt-3 rounded-lg px-4 py-2.5 text-sm font-medium ${pendingDecisions.length ? 'border border-line text-ink-2 hover:bg-fill-hover' : 'bg-primary text-white hover:bg-primary-hover'}`}>{t('agent.portal.checkOldRequestBtn')}</button>
+                <p className="mt-1.5 text-ink-2">{t('agent.portal.unconfirmedDecisionsHint')}</p>
+                <button type="button" onClick={() => showDecision(unconfirmedDecisions[0].id)} className={`mt-2.5 inline-flex h-8 items-center rounded-lg px-3 text-xs font-medium ${pendingDecisions.length ? 'border border-line text-ink-2 hover:bg-fill-hover' : 'bg-primary text-white hover:bg-primary-hover'}`}>{t('agent.portal.checkOldRequestBtn')}</button>
               </section>}
-              {primarySessionMeta?.provider !== 'codex' && (!preparedWork || latestEvidence) && (latestEvidence ? <div className="work-first-detail-progress rounded-xl border border-line bg-surface-3 p-4">
+              {primarySessionMeta?.provider !== 'codex' && (!preparedWork || latestEvidence) && (latestEvidence ? <div className="work-first-detail-progress rounded-xl border border-line bg-surface-3 p-3.5">
                 <div className="flex flex-wrap items-center gap-2">
                   <h4 className="font-semibold text-ink">{latestIsVerification ? t('agent.portal.recentVerificationHeading') : latestEvidence.kind === 'agent_report' ? t('agent.kanban.evidence.agentNote') : t('agent.portal.referenceRecordHeading')}</h4>
                   {latestIsVerification && <span className={`rounded px-1.5 py-0.5 text-xs ${latestEvidence.passed ? 'bg-success/15 text-success' : 'bg-danger/15 text-danger'}`}>{latestEvidence.passed ? t('agent.portal.passedLabel') : t('agent.portal.failedLabel')}</span>}
                 </div>
                 <p className="mt-1 break-words text-ink-2">{latestEvidence.title}</p>
                 {latestEvidence.summary && <p className="mt-1 whitespace-pre-wrap break-words text-ink-2">{latestEvidence.summary}</p>}
-                <button type="button" onClick={() => selectTab('evidence')} className="mt-1 text-xs text-primary hover:underline">{t('agent.portal.viewEvidenceSource', { time: formatDateTime(latestEvidence.verifiedAt, undefined, locale) })}</button>
-              </div> : primarySessionMeta?.preview ? <div className="work-first-detail-progress rounded-xl border border-line bg-surface-3 p-4">
+                <button type="button" onClick={() => selectTab('evidence')} className="mt-1.5 text-xs text-primary hover:underline">{t('agent.portal.viewEvidenceSource', { time: formatDateTime(latestEvidence.verifiedAt, undefined, locale) })}</button>
+              </div> : primarySessionMeta?.preview ? <div className="work-first-detail-progress rounded-xl border border-line bg-surface-3 p-3.5">
                 <h4 className="font-semibold text-ink">{t('agent.portal.sessionSummaryHeading')}</h4>
-                <p className="mt-1 whitespace-pre-wrap break-words text-ink-2">{primarySessionMeta.preview}</p>
+                <p className="mt-1 break-words text-ink-2">{extractConciseSentences(primarySessionMeta.preview, { maxSentences: 2, maxChars: 140 }) || primarySessionMeta.preview}</p>
                 <p className="mt-1 text-xs text-ink-3">{t('agent.portal.sessionSummaryFrom', { label: primarySessionMeta.label })}</p>
-              </div> : <div className="work-first-detail-progress rounded-xl border border-line bg-surface-3 p-4"><h4 className="font-semibold text-ink">{t('agent.portal.recentProgressHeading')}</h4><p className="mt-2 text-ink-3">{t('agent.portal.noVerifiableResultsBase')}{primarySession ? t('agent.portal.canViewOriginalConversation') : t('agent.portal.noSessionLinkedYet')}</p></div>)}
-              {primarySessionMeta?.provider !== 'codex' && (card.state.waitReason || card.state.nextStep || !preparedWork && primarySession?.controlMode !== 'readonly') && <div className="work-first-detail-next">
-                <h4 className="font-semibold text-ink">{card.state.waitReason ? t('agent.portal.currentBlockerHeading') : t('agent.portal.nextStepHeading')}</h4>
-                <p className="mt-1 whitespace-pre-wrap break-words text-ink-2">{card.state.waitReason || card.state.nextStep || t('agent.portal.defaultNextStepNote')}</p>
+              </div> : primarySession ? <div className="work-first-detail-progress rounded-xl border border-line bg-surface-3 p-3.5"><h4 className="font-semibold text-ink">{t('agent.portal.recentProgressHeading')}</h4><p className="mt-1.5 text-ink-3">{t('agent.portal.noVerifiableResultsBase')}{t('agent.portal.canViewOriginalConversation')}</p></div> : null)}
+              {primarySessionMeta?.provider !== 'codex' && !card.state.waitReason && (card.state.nextStep || !preparedWork && primarySession?.controlMode !== 'readonly') && <div className="work-first-detail-next">
+                <h4 className="font-semibold text-ink">{t('agent.portal.nextStepHeading')}</h4>
+                <p className="mt-1 whitespace-pre-wrap break-words text-ink-2">{card.state.nextStep || t('agent.portal.defaultNextStepNote')}</p>
               </div>}
-              {primarySession && primarySessionMeta?.provider === 'codex' ? <NativeCodexWorkScene key={primarySession.id} card={card} session={primarySession} resultRequest={resultRequest} resultTurnId={showRequestedReply ? resultTurnId ?? '' : undefined} onViewHistory={() => setPreviewSession(primarySession)} onViewResults={() => selectTab('evidence')} /> : primarySession ? <div className="work-first-detail-primary border-t border-line pt-4">
-                <p className="work-first-detail-resume-note text-sm text-ink-2">{primarySession.controlMode === 'readonly' ? card.state.waitReason || card.state.nextStep ? t('agent.portal.readonlyWithReasonNote') : t('agent.portal.readonlyNote') : t('agent.portal.openExternalResumeNote', { label: primarySessionMeta?.label ?? t('agent.portal.executorFallback') })}</p>
+              {primarySession && primarySessionMeta?.provider === 'codex' ? <NativeCodexWorkScene key={primarySession.id} card={card} session={primarySession} resultRequest={resultRequest} resultTurnId={showRequestedReply ? resultTurnId ?? '' : undefined} onViewHistory={() => setPreviewSession(primarySession)} onViewResults={() => selectTab('evidence')} /> : primarySession ? <div className="work-first-detail-primary border-t border-line pt-3.5">
+                <p className="work-first-detail-resume-note text-xs text-ink-3">{primarySession.controlMode === 'readonly' ? card.state.waitReason || card.state.nextStep ? t('agent.portal.readonlyWithReasonNote') : t('agent.portal.readonlyNote') : t('agent.portal.openExternalResumeNote', { label: primarySessionMeta?.label ?? t('agent.portal.executorFallback') })}</p>
                 <button type="button" disabled={sessionBusyId === primarySession.id} onClick={() => void handleOpenOrResumeSession(primarySession)}
-                  className={`mt-3 inline-flex items-center gap-2 rounded-lg px-4 py-2.5 text-sm font-medium disabled:opacity-50 ${pendingDecisions.length || unconfirmedDecisions.length ? 'border border-line text-ink-2 hover:bg-fill-hover' : 'bg-primary text-white hover:bg-primary-hover'}`}>
-                  {sessionBusyId === primarySession.id ? t('agent.portal.openingBtn') : primarySession.controlMode === 'readonly' ? t('agent.portal.viewConversationBtn') : t('agent.portal.continueWorkBtn')}<ArrowUpRight size={16} />
+                  className={`mt-2.5 inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-medium disabled:opacity-50 ${pendingDecisions.length || unconfirmedDecisions.length ? 'border border-line text-ink-2 hover:bg-fill-hover' : 'bg-primary text-white hover:bg-primary-hover'}`}>
+                  {sessionBusyId === primarySession.id ? t('agent.portal.openingBtn') : primarySession.controlMode === 'readonly' ? t('agent.portal.viewConversationBtn') : t('agent.portal.continueWorkBtn')}<ArrowUpRight size={14} />
                 </button>
               </div> : preparedWork ? <section aria-label={t('agent.portal.connectProjectSessionAria')} className="work-first-detail-primary order-first min-w-0 space-y-3">
                 <p className="truncate text-sm text-ink-2" title={boundWorkspace}>{t('agent.portal.projectLine', { project: card.state.projectKey || boundWorkspace.split(/[\\/]/).filter(Boolean).at(-1) || boundWorkspace })}</p>
@@ -672,26 +657,26 @@ export default function WorkCardPortal({ card, onClose, onSelectWork, layout = '
                     const current = useWorkLedger.getState().sessions.find((s) => s.id === candidate.id);
                     if (current !== candidate || current.todoId) throw new Error(t('agent.portal.errorSessionUpdated'));
                     if (!await bindWorkSessionToCard(candidate.id, card.id)) throw new Error(t('agent.portal.errorSessionUnavailable'));
-                  })} className="rounded-lg bg-primary px-4 py-2 text-white hover:bg-primary-hover disabled:opacity-50">{t('agent.portal.continueThisCodexBtn')}</button>
+                  })} className="inline-flex h-8 items-center rounded-lg bg-primary px-3 text-xs font-medium text-white hover:bg-primary-hover disabled:opacity-50">{t('agent.portal.continueThisCodexBtn')}</button>
                   <p className="text-xs text-ink-2">{t('agent.portal.nextStepVerifyStopped')}</p>
                 </> : loadingAgents ? <p role="status" className="text-ink-2">{t('agent.portal.searchingLocalExecutors')}</p>
                 : !codexProfiles.length ? <><p className="text-ink-2">{t('agent.portal.connectLocalCodexFirst')}</p>
-                  <button type="button" onClick={() => openAcpHub(null)} className="rounded-lg border border-line px-3 py-2 text-primary">{t('agent.portal.openExecutorSettings')}</button>
+                  <button type="button" onClick={() => openAcpHub(null)} className="inline-flex h-8 items-center rounded-lg border border-line px-3 text-xs text-primary">{t('agent.portal.openExecutorSettings')}</button>
                 </> : <>{isTauriRuntime() && <>
                   <WorkStartProfile profiles={codexProfiles} value={startProfile?.id} onChange={id => setProfileChoice({ key: profileChoiceKey, id })} />
                   <button type="button" disabled={actionBusy || !startProfile || !card.state.goal?.trim()} onClick={() => {
                     if (startProfile) void runAction(() => beginWorkInvestigation(card, boundWorkspace, startProfile.id));
-                  }} className="rounded-lg bg-primary px-4 py-2 text-white hover:bg-primary-hover disabled:opacity-50">{t('agent.kanban.startInvestigationBtn')}</button>
+                  }} className="inline-flex h-8 items-center rounded-lg bg-primary px-3 text-xs font-medium text-white hover:bg-primary-hover disabled:opacity-50">{t('agent.kanban.startInvestigationBtn')}</button>
                 </>}
                   <p className="text-xs text-ink-2">{t('agent.portal.stopOriginalThenRefresh')}</p>
-                  <button type="button" disabled={actionBusy} onClick={() => void runAction(() => syncLiveSessionsIntoLedger({ limit: 300 }))} className="text-sm text-primary disabled:opacity-50">{actionBusy ? t('agent.portal.searchingBtn') : t('agent.portal.refreshProjectSessionsBtn')}</button>
+                  <button type="button" disabled={actionBusy} onClick={() => void runAction(() => syncLiveSessionsIntoLedger({ limit: 300 }))} className="text-xs text-primary disabled:opacity-50">{actionBusy ? t('agent.portal.searchingBtn') : t('agent.portal.refreshProjectSessionsBtn')}</button>
                 </>}
                 <details className="text-sm text-ink-2"><summary className="cursor-pointer text-xs text-ink-3">{t('agent.portal.workRequirementsAndSettings')}</summary>
                   <p className="mt-2 whitespace-pre-wrap break-words">{card.state.goal || card.title}</p>
                   <button type="button" onClick={() => selectTab('settings')} className="mt-2 text-primary hover:underline">{t('agent.portal.configureExecutionMethod')}</button>
                 </details>
-              </section> : pendingDecisions.length || unconfirmedDecisions.length ? null : <div className="work-first-detail-primary border-t border-line pt-4"><p className="text-ink-2">{t('agent.portal.noExecutorConnectedYet')}</p><button type="button" onClick={() => selectTab('sessions')} className="mt-3 rounded-lg bg-primary px-4 py-2.5 text-sm font-medium text-white hover:bg-primary-hover">{t('agent.portal.linkExistingConversationBtn')}</button><button type="button" onClick={() => selectTab('settings')} className="ml-3 mt-3 text-sm text-ink-3 hover:text-primary">{t('agent.portal.configureExecutionMethod')}</button></div>}
-              <div className="work-first-detail-secondary flex flex-wrap gap-5 border-t border-line pt-4 text-sm">
+              </section> : pendingDecisions.length || unconfirmedDecisions.length ? null : <div className="work-first-detail-primary rounded-xl border border-line-soft bg-surface-3/60 p-3.5"><p className="text-xs text-ink-2">{t('agent.portal.noExecutorConnectedYet')}</p><div className="mt-2.5 flex flex-wrap items-center gap-2"><button type="button" onClick={() => selectTab('sessions')} className="inline-flex h-8 items-center rounded-lg bg-primary px-3 text-xs font-medium text-white hover:bg-primary-hover">{t('agent.portal.linkExistingConversationBtn')}</button><button type="button" onClick={() => selectTab('settings')} className="inline-flex h-8 items-center rounded-lg border border-line bg-surface-4 px-3 text-xs font-medium text-ink-2 hover:bg-fill-hover hover:text-ink">{t('agent.portal.configureExecutionMethod')}</button></div></div>}
+              <div className="work-first-detail-secondary flex flex-wrap gap-4 border-t border-line pt-3 text-xs">
                 <button type="button" onClick={() => selectTab('report')} className="text-ink-3 hover:text-primary">{t('agent.portal.viewWorkReportBtn')}</button>
                 <button type="button" onClick={() => selectTab('settings')} className="text-ink-3 hover:text-primary">{t('agent.portal.editWorkRequirements')}</button>
               </div>

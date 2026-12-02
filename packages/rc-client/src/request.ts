@@ -151,10 +151,13 @@ export async function request<T>(
   }
   if (!response.ok) {
     if (response.status === 401 && auth && path !== 'login') context.onAuthError?.();
+    // Rocket.Chat 8.6 returns only { success: false } for an absent chat.getMessage id.
+    const missingMessage = path === 'chat.getMessage' && method === 'GET' && query?.msgId && response.status === 400 &&
+      data?.success === false && Object.keys(data).length === 1;
     throw new RcApiError(
       data?.error ?? data?.message ?? `HTTP ${response.status}`,
       response.status,
-      data?.errorType,
+      missingMessage ? 'error-message-not-found' : data?.errorType,
     );
   }
   return data as T;

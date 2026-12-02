@@ -17,6 +17,7 @@ export const MODULE_ORDER: ModuleKey[] = [
   'messages',
   'workbench',
   'butler-view',
+  'work-panel',
   'todos',
   'calendar',
   'downloads',
@@ -89,7 +90,9 @@ export function readPersistedModule(storage: ModuleStorage | undefined = browser
   try {
     const parsed = readPersistedUIValue(storage);
     const module = migratePersistedModule(persistedModuleValue(parsed));
-    return !runtimeFeatures().butler && module === 'butler-view' ? 'messages' : module;
+    return !runtimeFeatures().butler && (module === 'butler-view' || module === 'work-panel')
+      ? 'messages'
+      : module;
   } catch {
     return 'messages';
   }
@@ -178,6 +181,7 @@ export type ConvFilter =
 
 interface UIState {
   module: ModuleKey;
+  initialSettingsSection?: 'ai' | 'desktop';
   convFilter: ConvFilter;
   /** 选中的自定义分组 id（非空时覆盖 convFilter） */
   activeFolder: string | null;
@@ -197,6 +201,8 @@ interface UIState {
   selectedHostedSessionKey: string | null;
   /** 在 ACP 工作台预选或聚焦的本地 Agent ID。 */
   selectedAcpAgentId: string | null;
+  /** 跳转到一级工作面板时待聚焦的工作卡片 ID。 */
+  pendingWorkTargetId: string | null;
   /** 本次启动独占使用的 AI 运行时。 */
   aiRuntimeProvider: AiRuntimeProvider;
   /** 本地 AI 运行时是否仍在后台解压/探测中。 */
@@ -212,7 +218,7 @@ interface UIState {
   startupStage: StartupStage;
   startupError: StartupFailure | null;
   retryStartup: () => Promise<void>;
-  setModule: (m: ModuleKey) => void;
+  setModule: (m: ModuleKey, initialSettingsSection?: 'ai' | 'desktop') => void;
   setConvFilter: (f: ConvFilter) => void;
   setActiveFolder: (id: string | null) => void;
   retainUnread: (rid: string | null) => void;
@@ -222,6 +228,8 @@ interface UIState {
   seedRoomButler: (rid: string, text: string) => void;
   openButlerConversation: (focusSessionKey?: string) => void;
   openButlerAssistant: (tab?: 'briefing' | 'cognition' | 'skills' | 'memories' | 'archive') => void;
+  openWorkPanel: (targetWorkId?: string | null) => void;
+  consumePendingWorkTarget: () => string | null;
   setAssistantTab: (tab: 'briefing' | 'cognition' | 'skills' | 'memories' | 'archive') => void;
   openAcpHub: (agentId?: string | null) => void;
   setButlerView: (view: ButlerWorkspaceView) => void;
@@ -252,6 +260,7 @@ export const useUI = create<UIState>((set) => ({
   assistantTab: 'briefing',
   selectedHostedSessionKey: null,
   selectedAcpAgentId: null,
+  pendingWorkTargetId: null,
   aiRuntimeProvider: getAiRuntimeProvider(),
   aiRuntimeProbing: false,
   workbenchTab: readPersistedWorkbenchTab(),
@@ -261,7 +270,7 @@ export const useUI = create<UIState>((set) => ({
   startupStage: 'idle',
   startupError: null,
   retryStartup: async () => {},
-  setModule: (m) => {
+  setModule: (m, initialSettingsSection) => {
     if (moduleValidator(m)) {
       persistUIState({ module: m });
       set(m === 'butler-view'
@@ -270,7 +279,7 @@ export const useUI = create<UIState>((set) => ({
             butlerView: 'conversation',
             selectedHostedSessionKey: null,
           }
-        : { module: m });
+        : { module: m, initialSettingsSection });
     }
   },
   setConvFilter: (f) =>
@@ -306,6 +315,22 @@ export const useUI = create<UIState>((set) => ({
       assistantTab: tab ?? state.assistantTab,
       selectedHostedSessionKey: null,
     }));
+  },
+  openWorkPanel: (targetWorkId) => {
+    if (!runtimeFeatures().butler) return;
+    persistUIState({ module: 'work-panel' });
+    set({
+      module: 'work-panel',
+      pendingWorkTargetId: targetWorkId ?? null,
+    });
+  },
+  consumePendingWorkTarget: () => {
+    let target: string | null = null;
+    set((state) => {
+      target = state.pendingWorkTargetId;
+      return state.pendingWorkTargetId ? { pendingWorkTargetId: null } : state;
+    });
+    return target;
   },
   setAssistantTab: (tab) => set({ assistantTab: tab }),
   openAcpHub: (agentId) => {

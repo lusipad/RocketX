@@ -8,6 +8,7 @@ import {
   type RoundtableDecisionPayload,
 } from '../lib/hostedAgentAnswer';
 import { toSendableMessageChunks } from '../lib/messageChunks';
+import { stripQuotePrefix } from '../lib/messageText';
 import { GroupTurnLock } from '../lib/orchestrationFence';
 import { prepareNativeWorktree, sendAgentBotMessage } from '../platform/desktopCommands';
 import { useAcpAgents } from '../stores/acpAgents';
@@ -272,13 +273,17 @@ function stripLeadingMentionAlias(text: string, aliases: readonly string[]): str
   return match[1]?.trim() || trimmed;
 }
 
+function isRoomAiReply(text: string): boolean {
+  return /^🤖(?:\s|$)/u.test(stripQuotePrefix(text).trimStart());
+}
+
 export function matchTargetedSeat(
   text: string,
   seats: readonly RoomAiSeat[],
   agentName: string,
 ): { kind: 'seat'; seat: RoomAiSeat; instruction: string } | { kind: 'roundtable'; instruction: string } | null {
   const trimmed = text.trim();
-  if (!trimmed || /^🤖(?:\s|$)/u.test(trimmed)) return null;
+  if (!trimmed || isRoomAiReply(trimmed)) return null;
 
   const enabledSeats = seats.filter((s) => s.enabled);
   for (const seat of enabledSeats) {
@@ -320,7 +325,7 @@ export function extractRoomParticipantInstruction(
 ): string | null {
   const trimmed = text.trim();
   if (!trimmed) return null;
-  if (/^🤖(?:\s|$)/u.test(trimmed)) return null;
+  if (isRoomAiReply(trimmed)) return null;
 
   if (policy === 'every_message') {
     return trimmed;
@@ -978,7 +983,7 @@ export async function handleRoomAiParticipantMessage(
   }
 
   const rawText = (message.msg ?? '').trim();
-  if (!rawText || /^🤖(?:\s|$)/u.test(rawText)) return false;
+  if (!rawText || isRoomAiReply(rawText)) return false;
 
   const chatState = useChat.getState();
   const room = chatState.subscriptions[rid] ?? chatState.rooms[rid];
@@ -1498,7 +1503,7 @@ export function startRoomAiParticipantBridge(): () => void {
         const triggeringMessages = changes.handle.filter((msg) => {
           const text = (msg.msg ?? '').trim();
           if (!text || msg.pending || msg.failed || msg.t) return false;
-          if (/^🤖(?:\s|$)/u.test(text)) return false;
+          if (isRoomAiReply(text)) return false;
           if (entry.replyPolicy === 'every_message') return true;
           return matchTargetedSeat(text, seats, entry.agentName) !== null;
         });

@@ -134,6 +134,22 @@ test('pi_app_server.mjs 基于真实 @earendil-works/pi-coding-agent 走通握�
   const mockGateway = http.createServer(async (req, res) => {
     let body = '';
     for await (const chunk of req) body += chunk;
+    if (body.includes('followup credential rejection')) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'Invalid test credential' } }));
+      return;
+    }
+    if (body.includes('isolated room followup input')) {
+      const payload = JSON.parse(body);
+      assert.equal(req.headers.authorization, 'Bearer sk-model-only-fixture');
+      assert.equal(payload.model, 'deepseek-chat');
+      assert.equal(payload.tools?.length ?? 0, 0);
+      assert.deepEqual(payload.messages.map((m: {content: string}) => m.content), ['Use only the provided group messages.', 'isolated room followup input']);
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      const delta = { role: 'assistant', content: '{"kind":"wait"}' };
+      res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+      return;
+    }
     llmCallCount += 1;
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
@@ -346,6 +362,42 @@ test('pi_app_server.mjs 基于真实 @earendil-works/pi-coding-agent 走通握�
     });
     assert.match(init.userAgent, /^rocketx\/1\.5\.0/);
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'initialized', params: {} })}\n`);
+
+    const isolatedAgent = path.join(tempRoot, 'model-only');
+    const isolated = spawn(process.execPath, [
+      serverScript, '--pi-package-dir', piPackageDir, '--agent-dir', isolatedAgent,
+      '--config-file', configFile, '--workspace-root', workspaceDir, '--model-only',
+    ], { cwd: workspaceDir, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ROCKETX_PI_API_KEY: 'sk-model-only-fixture' } });
+    const stopIsolated = prepareFixtureChildStop(isolated);
+    const isolatedLines = readline.createInterface({ input: isolated.stdout });
+    const timeout = setTimeout(() => isolated.kill(), 20_000);
+    try {
+      const frames = [
+        { id: 1, method: 'initialize' },
+        { id: 2, method: 'model/completeText', params: { systemPrompt: 'Use only the provided group messages.', input: 'isolated room followup input' } },
+        { id: 3, method: 'skills/list' },
+        { id: 4, method: 'thread/start' },
+        { id: 5, method: 'model/completeText', params: { systemPrompt: 'test', input: 'followup credential rejection' } },
+      ];
+      isolated.stdin.write(frames.map((frame) => JSON.stringify(frame) + '\n').join(''));
+      const results = new Map();
+      for await (const line of isolatedLines) {
+        const frame = JSON.parse(line);
+        results.set(frame.id, frame);
+        if (results.size === frames.length) break;
+      }
+      assert.match(results.get(1)?.result.userAgent, /^rocketx\//);
+      assert.equal(results.get(2)?.result.text, '{"kind":"wait"}');
+      assert.match(results.get(3)?.error.message, /Model-only/);
+      assert.match(results.get(4)?.error.message, /Model-only/);
+      assert.match(results.get(5)?.error.message, /^FOLLOWUP_MODEL_CONFIG:/);
+      assert.equal(fs.existsSync(path.join(isolatedAgent, 'sessions')), false);
+    } finally {
+      clearTimeout(timeout);
+      isolatedLines.close();
+      await stopIsolated();
+    }
+    assert.deepEqual((await request('thread/list', {})).data, []);
 
     const perms = await request('permissionProfile/list', { cwd: workspaceDir });
     assert.equal(perms.data.length, 2);

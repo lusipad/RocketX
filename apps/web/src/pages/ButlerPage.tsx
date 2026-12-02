@@ -5,6 +5,7 @@ import '../agent/codexHostTools';
 import { agentBackend } from '../agent/session';
 import AcpWorkspaceSurface from '../components/AcpWorkspaceSurface';
 import AppCloseSurvivalBridge from '../components/AppCloseSurvivalBridge';
+import BotWakeupBridge from '../components/BotWakeupBridge';
 import ButlerAssistantCenter from '../components/ButlerAssistantCenter';
 import ButlerConversation from '../components/ButlerConversation';
 import ButlerConversationBrief, { type ConversationWorkTarget } from '../components/ButlerConversationBrief';
@@ -216,7 +217,7 @@ export default function ButlerPage() {
     <div className="butler-workspace">
       <main className="butler-workspace-stage min-h-0 min-w-0 flex-1 overflow-hidden">
         {activeView === 'kanban' ? (
-          <ManagedSurface><WorkKanbanBoard initialWork={initialWork?.scope === scope ? initialWork : null} /></ManagedSurface>
+          <ManagedSurface><WorkKanbanBoard defaultViewMode="list" initialWork={initialWork?.scope === scope ? initialWork : null} /></ManagedSurface>
         ) : activeView === 'assistant' ? (
           <ManagedSurface><ButlerAssistantCenter /></ManagedSurface>
         ) : activeView === 'acp-hub' ? (
@@ -239,6 +240,7 @@ export default function ButlerPage() {
       </main>
       <NeedsYouDrawer />
       <AppCloseSurvivalBridge />
+      <BotWakeupBridge accountScope={scope} />
     </div>
   );
 }

@@ -335,6 +335,16 @@ test('中途跳过/插话打断、定向 @角色 路由，以及拖入普通大�
       },
     }));
     await new Promise((r) => setTimeout(r, 15));
+    const activeRun = useRoundtableLiveState.getState().runs['disc-rt-1']?.runId;
+    assert.ok(activeRun);
+    useChat.setState((state) => ({
+      messages: { ...state.messages, 'disc-rt-1': [
+        ...state.messages['disc-rt-1'],
+        { ...state.messages['disc-rt-1'][0], _id: 'rt-auto-followup', tmid: 'rt-old',
+          msg: '[ ](https://rc.example/group/disc?msg=nested) 🤖 管家跟进结论 · @架构工程 已验证。' },
+      ] },
+    }));
+    assert.equal(useRoundtableLiveState.getState().runs['disc-rt-1']?.runId, activeRun);
     useChat.setState((state) => ({
       messages: {
         ...state.messages,

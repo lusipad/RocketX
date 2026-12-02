@@ -1,0 +1,2152 @@
+/**
+ * DP10 Bot/Worker orchestration & event-driven DispatchMailbox auto-wakeup runtime.
+ *
+ * Implements RocketX's P1 Orca-style Bot/Worker decoupling engine:
+ * 1. Lightweight one-call Bot -> Worker dispatch (`startLightweightBotWorker`) with
+ *    auto-created private WorkCard, autonomy capping, depth fencing, optional Git
+ *    worktree isolation, and origin tracking (`registerWorkerOrigin` / `lookupWorkerOrigin`).
+ * 2. Worker -> Bot DispatchMailbox callbacks (`emitWorkerMailboxCallback`) for
+ *    `worker_done`, `escalation`, and `ask` events.
+ * 3. Loop-safe Bot <-> Bot collaboration (`sendBotToBotMessage`) with target resolution
+ *    by id/slug/name, paused-bot refusal, and `DEFAULT_BOT_WAKEUP_MAX_HOPS` enforcement.
+ * 4. Workspace & Worker handover between Bots (`handoverWorkspaceToBot`).
+ * 5. Event-driven DispatchMailbox auto-wakeup poller (`pollAndDispatchBotWakeups`)
+ *    with in-flight overlap guard, post-delivery processed tracking, bounded poison-message
+ *    retries, and routing to Codex threads, ACP sessions, or `useAgentAttention` inbox.
+ * 6. Active Bot turn context builder (`buildActiveBotTurnContext`) producing the fenced
+ *    `buildBotSessionPreamble` for `codexWorkspace` / `ButlerConversation` turns.
+ */
+
+import type { AttentionItem } from '../lib/agentAttention';
+import {
+  BUILTIN_BUTLER_BOT_ID,
+  buildBotSessionPreamble,
+  createDefaultLocalButlerBot,
+  type BotHomeSnapshot,
+  type BotProfileRecord,
+} from '../lib/botProfiles';
+import {
+  DEFAULT_BOT_WAKEUP_MAX_HOPS,
+  buildBotToBotEnvelope,
+  buildWorkerCompletionEnvelope,
+  buildWorkspaceHandoverEnvelope,
+  createBotWakeupRouterState,
+  extractBotRoutingMeta,
+  markWakeupMessageProcessed,
+  resolveMailboxWakeupDirective,
+  type BotMailboxEnvelope,
+  type BotRoutingMeta,
+  type BotWakeupDirective,
+  type BotWakeupMailboxInput,
+  type BotWakeupRouterState,
+} from '../lib/botWakeupRouter';
+import type {
+  DispatchAuthorityRecord,
+  MailboxListFilter,
+  MailboxMessageKind,
+  MailboxMessageRecord,
+  MailboxSendInput,
+  RegisterDispatchAuthorityInput,
+} from '../lib/dispatchMailbox';
+import { isTauri, isTauriRuntime } from '../lib/http';
+import { isNativeHostSession } from '../lib/nativeWorkOwnership';
+import { assertDispatchDepthAllowed } from '../lib/orchestrationFence';
+import { workContextPathKey } from '../lib/workContext';
+import {
+  listDispatchMailboxMessages,
+  prepareNativeWorktree,
+  registerDispatchMailboxAuthority,
+  sendDispatchMailboxMessage,
+  type NativeManagedWorktreeInfo,
+  type NativeWorkCard,
+  type NativeWorkSessionRecord,
+} from '../platform/desktopCommands';
+import { useAcpAgents } from '../stores/acpAgents';
+import { useAgentAttention } from '../stores/agentAttention';
+import { useBotProfiles } from '../stores/botProfiles';
+import { useCodexWorkspace } from '../stores/codexWorkspace';
+import { useWorkLedger } from '../stores/workLedger';
+import { capDelegationAutonomy, type WorkAutonomyMode } from './chiefOfStaff';
+import { agentDeviceId } from './device';
+import { renderDispatchSpec } from './dispatchSpec';
+
+const DEFAULT_LOCAL_SCOPE = 'local-user@local';
+const MAILBOX_POLL_LIMIT = 200;
+const MAILBOX_PENDING_SUPPLEMENT_LIMIT = 100;
+const MAX_PROCESSED_IDS_PER_SCOPE = 4_000;
+const MAX_FALLBACK_MAILBOX_MESSAGES = 500;
+const MAX_WORKER_ORIGIN_RECORDS = 500;
+
+export const MAX_WAKEUP_DELIVERY_ATTEMPTS = 3;
+
+export type BotWorkerRuntime = 'acp' | 'codex';
+export type WorkerCallbackKind = Extract<MailboxMessageKind, 'worker_done' | 'escalation' | 'ask'>;
+export type BotCollaborationKind = 'question' | 'handoff' | 'status';
+export type BotToBotMessageKind =
+  | BotCollaborationKind
+  | Extract<MailboxMessageKind, 'ask' | 'reply' | 'escalation' | 'gate'>;
+
+export interface BotOrchestrationDrivers {
+  isDesktop: () => boolean;
+  now: () => number;
+  prepareWorktree: (input: {
+    repoRoot: string;
+    branchName: string;
+    baseRef?: string | null;
+    slug?: string | null;
+  }) => Promise<NativeManagedWorktreeInfo>;
+  listMailboxMessages: (filter?: MailboxListFilter | null) => Promise<MailboxMessageRecord[]>;
+  sendMailboxMessage: (input: MailboxSendInput) => Promise<MailboxMessageRecord>;
+  registerDispatchAuthority: (
+    input: RegisterDispatchAuthorityInput,
+  ) => Promise<DispatchAuthorityRecord>;
+  startAcpWorker: (input: {
+    agentId: string;
+    workspaceRoot: string;
+    prompt: string;
+    title: string;
+    todoId: string;
+    autonomyMode: WorkAutonomyMode;
+    onSessionStarted?: (started: { sessionKey: string; nativeSessionId: string }) => void;
+  }) => Promise<{ sessionKey: string; nativeSessionId: string; stopReason?: string }>;
+  startCodexWorker: (input: {
+    workspaceRoot: string;
+    prompt: string;
+    title: string;
+    todoId: string;
+  }) => Promise<{ threadId: string }>;
+  wakeCodexThread: (input: {
+    threadId: string;
+    prompt: string;
+    workspaceRoot?: string | null;
+    accountScope: string;
+    directive: BotWakeupDirective;
+  }) => Promise<void>;
+  wakeAcpSession: (input: {
+    sessionKey: string;
+    prompt: string;
+    accountScope: string;
+    directive: BotWakeupDirective;
+  }) => Promise<void>;
+  surfaceAttention: (item: AttentionItem) => void;
+}
+
+export interface WorkerOriginInput {
+  dispatchId?: string | null;
+  incarnation?: string | null;
+  sessionKey?: string | null;
+  nativeSessionId?: string | null;
+  todoId?: string | null;
+  originBotId: string;
+  originThreadId?: string | null;
+  originAcpSessionKey?: string | null;
+  workspaceRoot: string;
+  hopCount?: number;
+}
+
+export interface WorkerOriginRecord {
+  dispatchId: string | null;
+  incarnation: string | null;
+  sessionKey: string | null;
+  nativeSessionId: string | null;
+  todoId: string | null;
+  originBotId: string;
+  originThreadId: string | null;
+  originAcpSessionKey: string | null;
+  workspaceRoot: string;
+  hopCount: number;
+  registeredAt: number;
+  updatedAt: number;
+}
+
+export interface WorkerOriginLookupQuery {
+  dispatchId?: string | null;
+  sessionKey?: string | null;
+  nativeSessionId?: string | null;
+  todoId?: string | null;
+}
+
+export interface StartLightweightBotWorkerInput {
+  originBotId: string;
+  title: string;
+  prompt: string;
+  workspaceRoot: string;
+  agentId?: string;
+  runtime?: BotWorkerRuntime;
+  autonomyMode?: WorkAutonomyMode;
+  isolateWorktree?: boolean;
+  todoId?: string;
+  originThreadId?: string | null;
+  originAcpSessionKey?: string | null;
+  acceptance?: string[];
+  accountScope?: string;
+  dispatchDepth?: number;
+  hopCount?: number;
+  requestId?: string;
+}
+
+export interface StartLightweightBotWorkerResult {
+  dispatchId: string;
+  incarnation: string;
+  todoId: string;
+  card: NativeWorkCard;
+  runtime: BotWorkerRuntime;
+  agentId: string | null;
+  autonomyMode: WorkAutonomyMode;
+  workspaceRoot: string;
+  baseWorkspaceRoot: string;
+  isolatedWorktree: boolean;
+  worktree: NativeManagedWorktreeInfo | null;
+  sessionKey: string | null;
+  nativeSessionId: string;
+  workSession: NativeWorkSessionRecord | null;
+  origin: WorkerOriginRecord;
+}
+
+export interface EmitWorkerMailboxCallbackInput {
+  kind?: WorkerCallbackKind;
+  originBotId?: string | null;
+  originThreadId?: string | null;
+  originAcpSessionKey?: string | null;
+  sessionKey?: string | null;
+  nativeSessionId?: string | null;
+  todoId?: string | null;
+  taskId?: string | null;
+  dispatchId?: string | null;
+  threadId?: string | null;
+  incarnation?: string | null;
+  paneKey?: string | null;
+  workerId?: string | null;
+  workspaceRoot?: string | null;
+  summary: string;
+  detail?: string | null;
+  status?: 'completed' | 'failed' | 'blocked' | 'needs_input';
+  changedFiles?: readonly string[];
+  verificationSummary?: string | null;
+  hopCount?: number;
+}
+
+export interface EmitWorkerMailboxCallbackResult {
+  message: MailboxMessageRecord;
+  envelope: BotMailboxEnvelope;
+  originBotId: string;
+}
+
+export interface SendBotToBotMessageInput {
+  accountScope?: string;
+  originBotId: string;
+  targetBot: string;
+  kind?: BotToBotMessageKind;
+  summary: string;
+  detail?: string | null;
+  workspaceRoot?: string | null;
+  originThreadId?: string | null;
+  originAcpSessionKey?: string | null;
+  taskId?: string | null;
+  dispatchId?: string | null;
+  threadId?: string | null;
+  hopCount?: number;
+  maxHops?: number;
+}
+
+export interface SendBotToBotMessageResult {
+  message: MailboxMessageRecord;
+  envelope: BotMailboxEnvelope;
+  originBot: BotProfileRecord;
+  targetBot: BotProfileRecord;
+  hopCount: number;
+}
+
+export interface HandoverWorkspaceToBotInput {
+  accountScope?: string;
+  originBotId: string;
+  targetBot: string;
+  workspaceRoot: string;
+  summary: string;
+  detail?: string | null;
+  branch?: string | null;
+  nextSteps?: readonly string[];
+  workerSessionKey?: string | null;
+  nativeSessionId?: string | null;
+  todoId?: string | null;
+  originThreadId?: string | null;
+  originAcpSessionKey?: string | null;
+  hopCount?: number;
+  maxHops?: number;
+}
+
+export interface HandoverWorkspaceToBotResult {
+  message: MailboxMessageRecord;
+  envelope: BotMailboxEnvelope;
+  originBot: BotProfileRecord;
+  targetBot: BotProfileRecord;
+  reboundOrigin: WorkerOriginRecord | null;
+  hopCount: number;
+}
+
+export interface BotWakeupPollResult {
+  wokenCount: number;
+  skippedCount: number;
+  errors: string[];
+}
+
+export interface ActiveBotTurnContext {
+  accountScope: string;
+  bot: BotProfileRecord;
+  home: BotHomeSnapshot | null;
+  preamble: string;
+  linkedWorkers: WorkerOriginRecord[];
+  linkedWorkersSummary: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// In-memory runtime state (reset cleanly via `resetBotWakeupRuntimeState`)
+// ---------------------------------------------------------------------------
+
+let runtimeEpoch = 0;
+const routerStateByScope = new Map<string, BotWakeupRouterState>();
+const failureAttemptsByScope = new Map<string, Map<string, number>>();
+const inFlightScopes = new Map<string, symbol>();
+
+const workerOriginsByDispatchId = new Map<string, WorkerOriginRecord>();
+const workerOriginsBySessionKey = new Map<string, WorkerOriginRecord>();
+const workerOriginsByNativeSessionId = new Map<string, WorkerOriginRecord>();
+const workerOriginsByTodoId = new Map<string, WorkerOriginRecord>();
+const workerOriginLedger: WorkerOriginRecord[] = [];
+
+const fallbackMailboxMessages: MailboxMessageRecord[] = [];
+const fallbackDispatchAuthorities = new Map<string, DispatchAuthorityRecord>();
+
+const GENERIC_COORDINATOR_ROLES: ReadonlySet<string> = new Set([
+  'butler',
+  'coordinator',
+  'supervisor',
+  'chief-butler',
+  'bot:butler',
+]);
+
+function normalizeScope(accountScope: string | null | undefined): string {
+  const trimmed = typeof accountScope === 'string' ? accountScope.trim() : '';
+  return trimmed || useBotProfiles.getState().accountScope || DEFAULT_LOCAL_SCOPE;
+}
+
+function normalizeOptionalString(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function normalizeNonNegativeInt(value: number | undefined | null, fallback = 0): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+    return Math.floor(value);
+  }
+  return fallback;
+}
+
+function formatError(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  return String(error);
+}
+
+function createUuid(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function sanitizeBranchSegment(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9/_-]+/g, '-')
+    .replace(/\/{2,}/g, '/')
+    .replace(/^-+|-+$/g, '');
+  return cleaned || 'worker';
+}
+
+function appendUniqueWorkspace(
+  existing: readonly string[],
+  workspaceRoot: string,
+): { next: string[]; changed: boolean } {
+  const trimmed = workspaceRoot.trim();
+  if (!trimmed) return { next: [...existing], changed: false };
+  const targetKey = workContextPathKey(trimmed);
+  for (const item of existing) {
+    if (workContextPathKey(item) === targetKey) {
+      return { next: [...existing], changed: false };
+    }
+  }
+  return { next: [...existing, trimmed], changed: true };
+}
+
+function mergeConfigSnapshotJson(
+  existingJson: string | null | undefined,
+  patch: Record<string, unknown>,
+): string {
+  let prev: Record<string, unknown> = {};
+  if (existingJson) {
+    try {
+      const parsed: unknown = JSON.parse(existingJson);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        prev = parsed as Record<string, unknown>;
+      }
+    } catch {
+      prev = {};
+    }
+  }
+  return JSON.stringify({ ...prev, ...patch });
+}
+
+function listFallbackMailboxMessages(
+  filter?: MailboxListFilter | null,
+): MailboxMessageRecord[] {
+  const f = filter ?? {};
+  const limit = Math.min(1000, Math.max(1, f.limit ?? MAILBOX_POLL_LIMIT));
+  return fallbackMailboxMessages
+    .filter((msg) => {
+      if (f.taskId && msg.taskId !== f.taskId) return false;
+      if (f.threadId && msg.threadId !== f.threadId) return false;
+      if (f.dispatchId && msg.dispatchId !== f.dispatchId) return false;
+      if (f.recipientId && msg.recipientId !== f.recipientId) return false;
+      if (f.senderId && msg.senderId !== f.senderId) return false;
+      if (f.kind && msg.kind !== f.kind) return false;
+      if (f.status && msg.status !== f.status) return false;
+      return true;
+    })
+    .sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id))
+    .slice(0, limit);
+}
+
+function sendFallbackMailboxMessage(input: MailboxSendInput): MailboxMessageRecord {
+  const now = activeDrivers.now();
+  const initialStatus: MailboxMessageRecord['status'] =
+    input.kind === 'worker_done' || input.kind === 'reply' ? 'delivered' : 'pending';
+  const record: MailboxMessageRecord = {
+    id: normalizeOptionalString(input.id) ?? createUuid('mbx'),
+    threadId: normalizeOptionalString(input.threadId) ?? createUuid('thread'),
+    taskId: input.taskId.trim(),
+    dispatchId: input.dispatchId.trim(),
+    kind: input.kind,
+    senderId: input.senderId.trim(),
+    recipientId: input.recipientId.trim(),
+    incarnation: normalizeOptionalString(input.incarnation),
+    sessionId: normalizeOptionalString(input.sessionId),
+    paneKey: normalizeOptionalString(input.paneKey),
+    bodyJson: input.bodyJson,
+    replyToId: normalizeOptionalString(input.replyToId),
+    status: initialStatus,
+    createdAt: now,
+    updatedAt: now,
+  };
+  fallbackMailboxMessages.push(record);
+  while (fallbackMailboxMessages.length > MAX_FALLBACK_MAILBOX_MESSAGES) {
+    fallbackMailboxMessages.shift();
+  }
+  return record;
+}
+
+const defaultDrivers: BotOrchestrationDrivers = {
+  isDesktop: () => isTauri || isTauriRuntime(),
+  now: () => Date.now(),
+  prepareWorktree: async (input) => {
+    if (!activeDrivers.isDesktop()) {
+      throw new Error('Git worktree isolation requires the RocketX desktop runtime.');
+    }
+    return prepareNativeWorktree(input);
+  },
+  listMailboxMessages: async (filter) => {
+    if (!activeDrivers.isDesktop()) {
+      return listFallbackMailboxMessages(filter);
+    }
+    return listDispatchMailboxMessages(filter);
+  },
+  sendMailboxMessage: async (input) => {
+    if (!activeDrivers.isDesktop()) {
+      return sendFallbackMailboxMessage(input);
+    }
+    return sendDispatchMailboxMessage(input);
+  },
+  registerDispatchAuthority: async (input) => {
+    if (!activeDrivers.isDesktop()) {
+      const record: DispatchAuthorityRecord = {
+        dispatchId: input.dispatchId,
+        taskId: input.taskId,
+        expectedIncarnation: input.expectedIncarnation,
+        expectedSessionId: input.expectedSessionId ?? null,
+        expectedPaneKey: input.expectedPaneKey ?? null,
+        depth: input.depth,
+        createdAt: activeDrivers.now(),
+      };
+      fallbackDispatchAuthorities.set(record.dispatchId, record);
+      return record;
+    }
+    return registerDispatchMailboxAuthority(input);
+  },
+  startAcpWorker: async ({
+    agentId,
+    workspaceRoot,
+    prompt,
+    title,
+    todoId,
+    autonomyMode,
+    onSessionStarted,
+  }) => {
+    const acp = useAcpAgents.getState();
+    const session = await acp.startSession({
+      agentId,
+      workspaceRoot,
+      linkedTodoId: todoId,
+      autonomyMode,
+      title,
+    });
+    const initialNativeId = session.nativeSessionId ?? session.acpSessionId;
+    if (onSessionStarted) {
+      onSessionStarted({
+        sessionKey: session.sessionKey,
+        nativeSessionId: initialNativeId,
+      });
+    } else {
+      const existingOrigin = findTrackedWorkerOriginInMemory({ todoId });
+      if (existingOrigin) {
+        registerWorkerOrigin({
+          dispatchId: existingOrigin.dispatchId,
+          incarnation: existingOrigin.incarnation,
+          sessionKey: session.sessionKey,
+          nativeSessionId: initialNativeId,
+          todoId,
+          originBotId: existingOrigin.originBotId,
+          originThreadId: existingOrigin.originThreadId,
+          originAcpSessionKey: existingOrigin.originAcpSessionKey,
+          workspaceRoot: existingOrigin.workspaceRoot || workspaceRoot,
+          hopCount: existingOrigin.hopCount,
+        });
+      }
+    }
+    const result = await useAcpAgents.getState().sendPrompt(session.sessionKey, prompt, {
+      injectMemory: false,
+    });
+    const latest = useAcpAgents.getState().sessions[session.sessionKey];
+    return {
+      sessionKey: session.sessionKey,
+      nativeSessionId: latest?.nativeSessionId ?? session.acpSessionId,
+      stopReason: result.stopReason,
+    };
+  },
+  startCodexWorker: async ({ workspaceRoot, prompt, title }) => {
+    const ws = useCodexWorkspace.getState();
+    const threadId = await ws.startTask(prompt, title, { workspaceRoot, background: true });
+    return { threadId };
+  },
+  wakeCodexThread: async ({ threadId, prompt, workspaceRoot }) => {
+    const ws = useCodexWorkspace.getState();
+    const existingThread = ws.threadStates[threadId];
+    const resolvedWorkspace =
+      existingThread?.workspaceRoot
+      || ws.threads.find((thread) => thread.id === threadId)?.cwd
+      || normalizeOptionalString(workspaceRoot)
+      || ws.workspaceRoot
+      || ws.butlerWorkspaceRoot
+      || ws.defaultWorkspaceRoot;
+    if (!existingThread) {
+      await ws.resumeThread(threadId, { workspaceRoot: resolvedWorkspace, background: true });
+    }
+    const latestWs = useCodexWorkspace.getState();
+    const targetWorkspace = latestWs.threadStates[threadId]?.workspaceRoot || resolvedWorkspace;
+    await latestWs.send(prompt, [], 'queue', {
+      threadId,
+      workspaceRoot: targetWorkspace,
+      scope: latestWs.scope,
+    });
+  },
+  wakeAcpSession: async ({ sessionKey, prompt }) => {
+    const acp = useAcpAgents.getState();
+    const session = acp.sessions[sessionKey];
+    if (session && (session.status === 'running' || session.status === 'waiting_approval')) {
+      acp.enqueuePrompt(sessionKey, prompt);
+      return;
+    }
+    await acp.sendPrompt(sessionKey, prompt, { injectMemory: false });
+  },
+  surfaceAttention: (item) => {
+    useAgentAttention.getState().upsertLiveSignal(item);
+  },
+};
+
+let activeDrivers: BotOrchestrationDrivers = { ...defaultDrivers };
+
+/**
+ * Overrides orchestration runtime drivers for deterministic unit & regression testing.
+ * Returns a cleanup callback restoring the previous driver configuration.
+ */
+export function setBotOrchestrationDriversForTests(
+  overrides: Partial<BotOrchestrationDrivers>,
+): () => void {
+  const previous = activeDrivers;
+  activeDrivers = { ...activeDrivers, ...overrides };
+  return () => {
+    activeDrivers = previous;
+  };
+}
+
+export function getBotOrchestrationDrivers(): BotOrchestrationDrivers {
+  return activeDrivers;
+}
+
+export function resetBotOrchestrationDriversForTests(): void {
+  activeDrivers = { ...defaultDrivers };
+}
+
+// ---------------------------------------------------------------------------
+// Bot lookup & Worker origin tracking helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Resolves a Bot profile by exact `id`, exact `slug` (with or without `bot:` prefix),
+ * or case-insensitive display `name`.
+ */
+export function resolveBotProfileByRef(
+  bots: readonly BotProfileRecord[],
+  ref: string | null | undefined,
+): BotProfileRecord | null {
+  const trimmed = normalizeOptionalString(ref);
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  const stripped = lower.startsWith('bot:') ? lower.slice(4) : lower;
+
+  for (const bot of bots) {
+    if (bot.id.toLowerCase() === lower) return bot;
+  }
+  for (const bot of bots) {
+    if (bot.slug.toLowerCase() === stripped) return bot;
+  }
+  for (const bot of bots) {
+    if (bot.name.trim().toLowerCase() === lower) return bot;
+  }
+  return null;
+}
+
+function indexWorkerOrigin(record: WorkerOriginRecord): void {
+  if (record.dispatchId) workerOriginsByDispatchId.set(record.dispatchId, record);
+  if (record.sessionKey) workerOriginsBySessionKey.set(record.sessionKey, record);
+  if (record.nativeSessionId) workerOriginsByNativeSessionId.set(record.nativeSessionId, record);
+  if (record.todoId) workerOriginsByTodoId.set(record.todoId, record);
+}
+
+function deleteOriginFromIndex(record: WorkerOriginRecord): void {
+  if (record.dispatchId && workerOriginsByDispatchId.get(record.dispatchId) === record) {
+    workerOriginsByDispatchId.delete(record.dispatchId);
+  }
+  if (record.sessionKey && workerOriginsBySessionKey.get(record.sessionKey) === record) {
+    workerOriginsBySessionKey.delete(record.sessionKey);
+  }
+  if (
+    record.nativeSessionId &&
+    workerOriginsByNativeSessionId.get(record.nativeSessionId) === record
+  ) {
+    workerOriginsByNativeSessionId.delete(record.nativeSessionId);
+  }
+  if (record.todoId && workerOriginsByTodoId.get(record.todoId) === record) {
+    workerOriginsByTodoId.delete(record.todoId);
+  }
+}
+
+function removeWorkerOriginRecord(record: WorkerOriginRecord): void {
+  const idx = workerOriginLedger.indexOf(record);
+  if (idx >= 0) workerOriginLedger.splice(idx, 1);
+  deleteOriginFromIndex(record);
+}
+
+async function ensureBotsHydratedForScope(scope: string): Promise<BotProfileRecord[]> {
+  let state = useBotProfiles.getState();
+  if (state.accountScope !== scope || state.bots.length === 0) {
+    await state.hydrateBots(scope);
+    state = useBotProfiles.getState();
+  }
+  return state.accountScope === scope ? state.bots : [];
+}
+
+function findTrackedWorkerOriginInMemory(
+  query: WorkerOriginLookupQuery,
+): WorkerOriginRecord | null {
+  const sessionKey = normalizeOptionalString(query.sessionKey);
+  if (sessionKey) {
+    const hit = workerOriginsBySessionKey.get(sessionKey);
+    if (hit) return hit;
+  }
+  const dispatchId = normalizeOptionalString(query.dispatchId);
+  if (dispatchId) {
+    const hit = workerOriginsByDispatchId.get(dispatchId);
+    if (hit) return hit;
+  }
+  const nativeSessionId = normalizeOptionalString(query.nativeSessionId);
+  if (nativeSessionId) {
+    const hit = workerOriginsByNativeSessionId.get(nativeSessionId);
+    if (hit) return hit;
+  }
+  const todoId = normalizeOptionalString(query.todoId);
+  if (todoId) {
+    const hit = workerOriginsByTodoId.get(todoId);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+/**
+ * Records or updates the originating Bot metadata for a dispatched Worker so
+ * subsequent completion, question, escalation, or handover callbacks route back
+ * to the exact Bot session.
+ */
+export function registerWorkerOrigin(input: WorkerOriginInput): WorkerOriginRecord {
+  const originBotId = input.originBotId.trim();
+  if (!originBotId) {
+    throw new Error('registerWorkerOrigin requires a non-empty originBotId.');
+  }
+
+  const now = activeDrivers.now();
+  const normalizedDispatchId = normalizeOptionalString(input.dispatchId);
+  const existing = findTrackedWorkerOriginInMemory({
+    dispatchId: normalizedDispatchId,
+    sessionKey: input.sessionKey,
+    nativeSessionId: input.nativeSessionId,
+    todoId: normalizedDispatchId ? undefined : input.todoId,
+  });
+
+  const record: WorkerOriginRecord = {
+    dispatchId: normalizeOptionalString(input.dispatchId) ?? existing?.dispatchId ?? null,
+    incarnation: normalizeOptionalString(input.incarnation) ?? existing?.incarnation ?? null,
+    sessionKey: normalizeOptionalString(input.sessionKey) ?? existing?.sessionKey ?? null,
+    nativeSessionId:
+      normalizeOptionalString(input.nativeSessionId) ?? existing?.nativeSessionId ?? null,
+    todoId: normalizeOptionalString(input.todoId) ?? existing?.todoId ?? null,
+    originBotId,
+    originThreadId:
+      input.originThreadId !== undefined
+        ? normalizeOptionalString(input.originThreadId)
+        : (existing?.originThreadId ?? null),
+    originAcpSessionKey:
+      input.originAcpSessionKey !== undefined
+        ? normalizeOptionalString(input.originAcpSessionKey)
+        : (existing?.originAcpSessionKey ?? null),
+    workspaceRoot: normalizeOptionalString(input.workspaceRoot) ?? existing?.workspaceRoot ?? '',
+    hopCount:
+      typeof input.hopCount === 'number' && Number.isFinite(input.hopCount) && input.hopCount >= 0
+        ? Math.floor(input.hopCount)
+        : (existing?.hopCount ?? 0),
+    registeredAt: existing?.registeredAt ?? now,
+    updatedAt: now,
+  };
+
+  if (existing) {
+    removeWorkerOriginRecord(existing);
+  }
+  workerOriginLedger.unshift(record);
+  indexWorkerOrigin(record);
+
+  while (workerOriginLedger.length > MAX_WORKER_ORIGIN_RECORDS) {
+    const evicted = workerOriginLedger.pop();
+    if (!evicted) break;
+    deleteOriginFromIndex(evicted);
+  }
+
+  return record;
+}
+
+function lookupWorkerOriginFromWorkLedger(
+  query: WorkerOriginLookupQuery,
+): WorkerOriginRecord | null {
+  const sessions = useWorkLedger.getState().sessions;
+  const nativeSessionId = normalizeOptionalString(query.nativeSessionId);
+  const todoId = normalizeOptionalString(query.todoId);
+  const dispatchId = normalizeOptionalString(query.dispatchId);
+
+  for (const session of sessions) {
+    if (!session.configSnapshotJson) continue;
+    const meta = extractBotRoutingMeta(session.configSnapshotJson);
+    if (!meta.originBotId) continue;
+
+    let snapshotDispatchId: string | null = null;
+    let snapshotIncarnation: string | null = null;
+    let snapshotSessionKey: string | null = null;
+    try {
+      const parsed = JSON.parse(session.configSnapshotJson) as Record<string, unknown>;
+      snapshotDispatchId = normalizeOptionalString(
+        typeof parsed.dispatchId === 'string' ? parsed.dispatchId : null,
+      );
+      snapshotIncarnation = normalizeOptionalString(
+        typeof parsed.incarnation === 'string' ? parsed.incarnation : null,
+      );
+      snapshotSessionKey = normalizeOptionalString(
+        typeof parsed.sessionKey === 'string' ? parsed.sessionKey : null,
+      );
+    } catch {
+      // ignore malformed JSON
+    }
+
+    const matched =
+      (nativeSessionId && session.nativeSessionId === nativeSessionId)
+      || (todoId && session.todoId === todoId)
+      || (dispatchId && snapshotDispatchId === dispatchId)
+      || (query.sessionKey && snapshotSessionKey === query.sessionKey);
+
+    if (!matched) continue;
+
+    return {
+      dispatchId: snapshotDispatchId,
+      incarnation: snapshotIncarnation,
+      sessionKey: snapshotSessionKey,
+      nativeSessionId: session.nativeSessionId,
+      todoId: session.todoId,
+      originBotId: meta.originBotId,
+      originThreadId: meta.originThreadId,
+      originAcpSessionKey: meta.originAcpSessionKey,
+      workspaceRoot: session.workspaceRoot,
+      hopCount: meta.hopCount,
+      registeredAt: session.createdAt,
+      updatedAt: session.updatedAt,
+    };
+  }
+  return null;
+}
+
+/**
+ * Looks up the originating Bot record for a Worker by `sessionKey`, `dispatchId`,
+ * `nativeSessionId`, or `todoId` (accepting either a query object or raw identifier).
+ * Falls back to persisted `useWorkLedger` session snapshots across restarts.
+ */
+export function lookupWorkerOrigin(
+  query: WorkerOriginLookupQuery | string,
+): WorkerOriginRecord | null {
+  const normalizedQuery: WorkerOriginLookupQuery =
+    typeof query === 'string'
+      ? {
+          sessionKey: query,
+          dispatchId: query,
+          nativeSessionId: query,
+          todoId: query,
+        }
+      : query;
+
+  return (
+    findTrackedWorkerOriginInMemory(normalizedQuery)
+    ?? lookupWorkerOriginFromWorkLedger(normalizedQuery)
+  );
+}
+
+export function listWorkerOriginsForBot(botId: string): WorkerOriginRecord[] {
+  const lower = botId.trim().toLowerCase();
+  if (!lower) return [];
+  const results: WorkerOriginRecord[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const record of workerOriginLedger) {
+    if (record.originBotId.toLowerCase() !== lower) continue;
+    const dedupeKey =
+      record.dispatchId ?? record.sessionKey ?? record.nativeSessionId ?? record.todoId ?? '';
+    if (dedupeKey) seenKeys.add(dedupeKey);
+    results.push(record);
+  }
+
+  for (const session of useWorkLedger.getState().sessions) {
+    if (!session.configSnapshotJson) continue;
+    const meta = extractBotRoutingMeta(session.configSnapshotJson);
+    if (!meta.originBotId || meta.originBotId.toLowerCase() !== lower) continue;
+    const dedupeKey = session.nativeSessionId || session.todoId || session.id;
+    if (seenKeys.has(dedupeKey)) continue;
+    seenKeys.add(dedupeKey);
+    results.push({
+      dispatchId: null,
+      incarnation: null,
+      sessionKey: null,
+      nativeSessionId: session.nativeSessionId,
+      todoId: session.todoId,
+      originBotId: meta.originBotId,
+      originThreadId: meta.originThreadId,
+      originAcpSessionKey: meta.originAcpSessionKey,
+      workspaceRoot: session.workspaceRoot,
+      hopCount: meta.hopCount,
+      registeredAt: session.createdAt,
+      updatedAt: session.updatedAt,
+    });
+  }
+
+  return results;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Lightweight Bot -> Worker Dispatch
+// ---------------------------------------------------------------------------
+
+function resolveWorkerRuntimeAndAgent(
+  originBot: BotProfileRecord,
+  input: Pick<StartLightweightBotWorkerInput, 'runtime' | 'agentId'>,
+): { runtime: BotWorkerRuntime; agentId: string | null } {
+  const acpAgents = useAcpAgents.getState().agents;
+  const explicitAgentId = normalizeOptionalString(input.agentId);
+  const botAgentId = normalizeOptionalString(originBot.engineAgentId);
+  const enabledAcpAgentId = acpAgents.find((agent) => agent.enabled)?.id ?? acpAgents[0]?.id ?? null;
+
+  const chosenRuntime: BotWorkerRuntime =
+    input.runtime
+    ?? (explicitAgentId
+      ? 'acp'
+      : originBot.engineKind === 'acp' || Boolean(botAgentId) || Boolean(enabledAcpAgentId)
+        ? 'acp'
+        : 'codex');
+
+  if (chosenRuntime === 'codex') {
+    return { runtime: 'codex', agentId: null };
+  }
+
+  const resolvedAgentId = explicitAgentId ?? botAgentId ?? enabledAcpAgentId;
+  if (!resolvedAgentId) {
+    throw new Error('No ACP agent is configured for worker dispatch.');
+  }
+  return { runtime: 'acp', agentId: resolvedAgentId };
+}
+
+/**
+ * Dispatches an isolated Worker session on behalf of an active Bot in ONE call:
+ * - Refuses missing or paused Bots
+ * - Enforces nested worker dispatch depth cap (`NESTED_WORKER_MAX_DEPTH = 4`)
+ * - Caps autonomy against `originBot.permissionMode` via `capDelegationAutonomy`
+ * - Auto-creates a lightweight private WorkCard when `todoId` is omitted
+ * - Optionally prepares an isolated Git worktree (`isolateWorktree: true`)
+ * - Starts the ACP or Codex worker via drivers, tags `configSnapshotJson` with Bot
+ *   routing metadata, links the workspace on `originBot`, and registers worker origin
+ */
+export async function startLightweightBotWorker(
+  input: StartLightweightBotWorkerInput,
+): Promise<StartLightweightBotWorkerResult> {
+  const title = input.title.trim();
+  const prompt = input.prompt.trim();
+  const baseWorkspaceRoot = input.workspaceRoot.trim();
+  if (!title) throw new Error('Worker dispatch title must not be empty.');
+  if (!prompt) throw new Error('Worker dispatch prompt must not be empty.');
+  if (!baseWorkspaceRoot) throw new Error('Worker dispatch workspaceRoot must not be empty.');
+
+  const dispatchDepth = normalizeNonNegativeInt(input.dispatchDepth, 0);
+  assertDispatchDepthAllowed(dispatchDepth);
+
+  const accountScope = normalizeScope(input.accountScope);
+  const bots = await ensureBotsHydratedForScope(accountScope);
+  const originBot = resolveBotProfileByRef(bots, input.originBotId);
+  if (!originBot) {
+    throw new Error(`Origin bot not found: "${input.originBotId}".`);
+  }
+  if (originBot.paused) {
+    throw new Error(
+      `Origin bot "${originBot.name}" (${originBot.id}) is paused and cannot dispatch workers.`,
+    );
+  }
+
+  const effectiveAutonomy = capDelegationAutonomy(input.autonomyMode, originBot.permissionMode);
+  const { runtime, agentId } = resolveWorkerRuntimeAndAgent(originBot, input);
+  const hopCount = normalizeNonNegativeInt(input.hopCount, 0);
+  const originThreadId =
+    input.originThreadId !== undefined
+      ? normalizeOptionalString(input.originThreadId)
+      : originBot.activeChatThreadId;
+  const originAcpSessionKey =
+    input.originAcpSessionKey !== undefined
+      ? normalizeOptionalString(input.originAcpSessionKey)
+      : originBot.activeAcpSessionKey;
+
+  const ledger = useWorkLedger.getState();
+  const cleanedAcceptance = (input.acceptance ?? [])
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const effectiveAcceptance =
+    cleanedAcceptance.length > 0
+      ? cleanedAcceptance
+      : [
+          `Complete "${title}" in workspace and report structured findings/changes back to Bot "${originBot.name}".`,
+        ];
+
+  let card: NativeWorkCard;
+  const explicitTodoId = normalizeOptionalString(input.todoId);
+  if (explicitTodoId) {
+    const found = ledger.cards.find((item) => item.id === explicitTodoId);
+    if (!found) {
+      throw new Error(`Target WorkCard not found: "${explicitTodoId}".`);
+    }
+    card = found;
+  } else {
+    card = await ledger.createCard({
+      requestId: normalizeOptionalString(input.requestId) ?? createUuid(`bot-worker-${originBot.slug}`),
+      title,
+      note: `Delegated by Bot ${originBot.name} (${originBot.id}) · Workspace: ${baseWorkspaceRoot}`,
+      priority: 2,
+      stage: 'in_progress',
+      goal: prompt.slice(0, 600),
+      ownerKind: 'ai_dispatched',
+      autonomyMode: effectiveAutonomy,
+      visibility: 'private',
+      acceptance: effectiveAcceptance,
+      enroll: true,
+      source: 'manual',
+    });
+
+    const hasWorkspaceLink = useWorkLedger
+      .getState()
+      .links.some(
+        (link) =>
+          link.todoId === card.id
+          && link.kind === 'kanban_card'
+          && link.stateSnapshot === 'workspace',
+      );
+    if (!hasWorkspaceLink) {
+      await useWorkLedger
+        .getState()
+        .upsertLink({
+          todoId: card.id,
+          kind: 'kanban_card',
+          externalId: card.id,
+          project: card.state.projectKey,
+          repo: baseWorkspaceRoot,
+          rid: card.rid,
+          headSha: null,
+          title: `Workspace: ${baseWorkspaceRoot}`,
+          webUrl: null,
+          stateSnapshot: 'workspace',
+        })
+        .catch(() => undefined);
+    }
+  }
+
+  let effectiveWorkspaceRoot = baseWorkspaceRoot;
+  let worktree: NativeManagedWorktreeInfo | null = null;
+  if (input.isolateWorktree === true) {
+    const slug = sanitizeBranchSegment(`bot-${originBot.slug}-${card.id.slice(0, 8)}`);
+    const branchName = `ai/${slug}`;
+    worktree = await activeDrivers.prepareWorktree({
+      repoRoot: baseWorkspaceRoot,
+      branchName,
+      slug,
+    });
+    effectiveWorkspaceRoot = worktree.worktreePath;
+
+    await useWorkLedger
+      .getState()
+      .upsertLink({
+        todoId: card.id,
+        kind: 'git_branch',
+        externalId: worktree.branch,
+        project: card.adoProject,
+        repo: null,
+        rid: card.rid,
+        headSha: worktree.headSha,
+        title: `Worktree: ${worktree.branch}`,
+        webUrl: null,
+        stateSnapshot: 'isolated_worktree',
+      })
+      .catch(() => undefined);
+  }
+
+  const dispatchId = createUuid(`bot-dispatch-${originBot.slug}`);
+  const incarnation = createUuid('inc');
+
+  const renderedSpec = renderDispatchSpec({
+    title,
+    goal: prompt,
+    acceptance: card.state.acceptance.length > 0 ? card.state.acceptance : effectiveAcceptance,
+    boundaries: [
+      ...card.state.boundaries,
+      `Originating Bot: ${originBot.name} (${originBot.id}); effective autonomy_mode=${effectiveAutonomy}.`,
+      'Report completion, questions, or blockers back via DispatchMailbox when done.',
+    ],
+    evidence: [],
+  });
+
+  let sessionKey: string | null = null;
+  let nativeSessionId: string;
+  let stopReason: string | undefined;
+
+  // Pre-register origin & authority BEFORE spawning so callbacks fired during the
+  // worker's initial turn (`waiting_approval`, `error`, or `running -> ready` inside
+  // `sendPrompt`) resolve the originating Bot immediately.
+  const previousTodoOrigin = findTrackedWorkerOriginInMemory({ todoId: card.id });
+  let preRegisteredOrigin = registerWorkerOrigin({
+    dispatchId,
+    incarnation,
+    todoId: card.id,
+    originBotId: originBot.id,
+    originThreadId,
+    originAcpSessionKey,
+    workspaceRoot: effectiveWorkspaceRoot,
+    hopCount,
+  });
+
+  await activeDrivers
+    .registerDispatchAuthority({
+      dispatchId,
+      taskId: card.id,
+      expectedIncarnation: incarnation,
+      expectedSessionId: null,
+      expectedPaneKey: null,
+      depth: dispatchDepth,
+    })
+    .catch(() => undefined);
+
+  try {
+    if (runtime === 'acp') {
+      const spawned = await activeDrivers.startAcpWorker({
+        agentId: agentId!,
+        workspaceRoot: effectiveWorkspaceRoot,
+        prompt: renderedSpec,
+        title,
+        todoId: card.id,
+        autonomyMode: effectiveAutonomy,
+        onSessionStarted: ({ sessionKey: startedKey, nativeSessionId: startedNativeId }) => {
+          preRegisteredOrigin = registerWorkerOrigin({
+            dispatchId,
+            incarnation,
+            sessionKey: startedKey,
+            nativeSessionId: startedNativeId,
+            todoId: card.id,
+            originBotId: originBot.id,
+            originThreadId,
+            originAcpSessionKey,
+            workspaceRoot: effectiveWorkspaceRoot,
+            hopCount,
+          });
+        },
+      });
+      sessionKey = spawned.sessionKey;
+      nativeSessionId = spawned.nativeSessionId;
+      stopReason = spawned.stopReason;
+    } else {
+      const spawned = await activeDrivers.startCodexWorker({
+        workspaceRoot: effectiveWorkspaceRoot,
+        prompt: renderedSpec,
+        title,
+        todoId: card.id,
+      });
+      nativeSessionId = spawned.threadId;
+    }
+  } catch (error) {
+    removeWorkerOriginRecord(preRegisteredOrigin);
+    if (previousTodoOrigin) {
+      indexWorkerOrigin(previousTodoOrigin);
+    }
+    throw error;
+  }
+
+  await activeDrivers
+    .registerDispatchAuthority({
+      dispatchId,
+      taskId: card.id,
+      expectedIncarnation: incarnation,
+      expectedSessionId: nativeSessionId,
+      expectedPaneKey: sessionKey,
+      depth: dispatchDepth,
+    })
+    .catch(() => undefined);
+
+  const botRoutingMeta: BotRoutingMeta = {
+    originBotId: originBot.id,
+    targetBotId: originBot.id,
+    originThreadId,
+    originAcpSessionKey,
+    hopCount,
+    handoffKind: 'worker_completion',
+    workspaceRoot: effectiveWorkspaceRoot,
+  };
+
+  const existingLedgerSession = useWorkLedger
+    .getState()
+    .sessions.find(
+      (session) =>
+        session.runtime === (runtime === 'acp' ? 'acp' : 'pi')
+        && session.nativeSessionId === nativeSessionId,
+    );
+
+  let workSession: NativeWorkSessionRecord | null = null;
+  if (!existingLedgerSession || !isNativeHostSession(existingLedgerSession)) {
+    const configSnapshotJson = mergeConfigSnapshotJson(
+      existingLedgerSession?.configSnapshotJson,
+      {
+        originBotId: originBot.id,
+        originThreadId,
+        originAcpSessionKey,
+        hopCount,
+        dispatchId,
+        incarnation,
+        sessionKey,
+        autonomyMode: effectiveAutonomy,
+        botRouting: botRoutingMeta,
+        ...(agentId ? { agentId } : {}),
+        ...(worktree ? { isolatedWorktree: true, branch: worktree.branch } : {}),
+      },
+    );
+
+    workSession = await useWorkLedger
+      .getState()
+      .upsertSession({
+        todoId: card.id,
+        visibility: card.state.visibility,
+        runtime: runtime === 'acp' ? 'acp' : 'pi',
+        origin: 'rocketx_managed',
+        nativeSessionId,
+        sourceScope: existingLedgerSession?.sourceScope,
+        title,
+        workspaceRoot: effectiveWorkspaceRoot,
+        environmentId: card.state.environmentId,
+        accountScope,
+        controlEndpoint:
+          runtime === 'acp'
+            ? `acp://${agentId}/${nativeSessionId}`
+            : 'pi-app-server://local',
+        controlMode: 'controllable',
+        controlReason: 'owned_live_controller',
+        hostDeviceId: agentDeviceId(),
+        writerLeaseOwner: 'rocketx:local',
+        writerLeaseExpiresAt: null,
+        runtimeStatus:
+          stopReason === 'cancelled' ? 'interrupted' : stopReason ? 'idle' : 'running',
+        configSnapshotJson,
+        lastEventSeq: (existingLedgerSession?.lastEventSeq ?? 0) + 1,
+        lastTurnId: existingLedgerSession?.lastTurnId ?? null,
+      })
+      .catch(() => null);
+  }
+
+  const origin = registerWorkerOrigin({
+    dispatchId,
+    incarnation,
+    sessionKey,
+    nativeSessionId,
+    todoId: card.id,
+    originBotId: originBot.id,
+    originThreadId,
+    originAcpSessionKey,
+    workspaceRoot: effectiveWorkspaceRoot,
+    hopCount,
+  });
+
+  const latestOriginBot =
+    useBotProfiles.getState().bots.find((bot) => bot.id === originBot.id) ?? originBot;
+  const linkedUpdate = appendUniqueWorkspace(latestOriginBot.linkedWorkspaces, baseWorkspaceRoot);
+  if (linkedUpdate.changed) {
+    await useBotProfiles.getState().updateBot(accountScope, {
+      botId: originBot.id,
+      linkedWorkspaces: linkedUpdate.next,
+    });
+  }
+
+  return {
+    dispatchId,
+    incarnation,
+    todoId: card.id,
+    card,
+    runtime,
+    agentId,
+    autonomyMode: effectiveAutonomy,
+    workspaceRoot: effectiveWorkspaceRoot,
+    baseWorkspaceRoot,
+    isolatedWorktree: Boolean(worktree),
+    worktree,
+    sessionKey,
+    nativeSessionId,
+    workSession,
+    origin,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 2. Worker -> Bot Callback
+// ---------------------------------------------------------------------------
+
+/**
+ * Posts a `worker_done`, `escalation`, or `ask` callback message to DispatchMailbox
+ * targeting the Worker's originating Bot, preserving `originThreadId`,
+ * `originAcpSessionKey`, `hopCount`, and fenced lifecycle authority fields.
+ */
+export async function emitWorkerMailboxCallback(
+  input: EmitWorkerMailboxCallbackInput,
+): Promise<EmitWorkerMailboxCallbackResult> {
+  const summary = input.summary.trim();
+  if (!summary) {
+    throw new Error('Worker mailbox callback summary must not be empty.');
+  }
+
+  const tracked = lookupWorkerOrigin({
+    dispatchId: input.dispatchId,
+    sessionKey: input.sessionKey,
+    nativeSessionId: input.nativeSessionId,
+    todoId: input.todoId ?? input.taskId,
+  });
+
+  const originBotId = normalizeOptionalString(input.originBotId) ?? tracked?.originBotId ?? null;
+  if (!originBotId) {
+    throw new Error(
+      'Cannot emit worker mailbox callback: originBotId is missing and no tracked worker origin matched.',
+    );
+  }
+
+  const kind: WorkerCallbackKind = input.kind ?? 'worker_done';
+  const defaultStatus: NonNullable<EmitWorkerMailboxCallbackInput['status']> =
+    kind === 'escalation' ? 'blocked' : kind === 'ask' ? 'needs_input' : 'completed';
+  const originThreadId =
+    input.originThreadId !== undefined
+      ? normalizeOptionalString(input.originThreadId)
+      : (tracked?.originThreadId ?? null);
+  const originAcpSessionKey =
+    input.originAcpSessionKey !== undefined
+      ? normalizeOptionalString(input.originAcpSessionKey)
+      : (tracked?.originAcpSessionKey ?? null);
+  const workspaceRoot =
+    normalizeOptionalString(input.workspaceRoot) ?? tracked?.workspaceRoot ?? null;
+  const hopCount =
+    typeof input.hopCount === 'number' && Number.isFinite(input.hopCount) && input.hopCount >= 0
+      ? Math.floor(input.hopCount)
+      : (tracked?.hopCount ?? 0);
+
+  const workerId =
+    normalizeOptionalString(input.workerId)
+    ?? normalizeOptionalString(input.sessionKey)
+    ?? normalizeOptionalString(input.nativeSessionId)
+    ?? tracked?.sessionKey
+    ?? tracked?.nativeSessionId
+    ?? 'worker';
+  const taskId =
+    normalizeOptionalString(input.taskId)
+    ?? normalizeOptionalString(input.todoId)
+    ?? tracked?.todoId
+    ?? `worker-task:${workerId}`;
+  const dispatchId =
+    normalizeOptionalString(input.dispatchId)
+    ?? tracked?.dispatchId
+    ?? `worker-dispatch:${taskId}`;
+  const incarnation = normalizeOptionalString(input.incarnation) ?? tracked?.incarnation ?? null;
+  const sessionId =
+    normalizeOptionalString(input.nativeSessionId)
+    ?? tracked?.nativeSessionId
+    ?? normalizeOptionalString(input.sessionKey)
+    ?? tracked?.sessionKey
+    ?? null;
+  const paneKey = normalizeOptionalString(input.paneKey) ?? tracked?.sessionKey ?? null;
+
+  const baseEnvelope = buildWorkerCompletionEnvelope({
+    originBotId,
+    originThreadId,
+    originAcpSessionKey,
+    workerId,
+    workspaceRoot,
+    summary,
+    detail: input.detail ?? null,
+    status: input.status ?? defaultStatus,
+    changedFiles: input.changedFiles,
+    verificationSummary: input.verificationSummary ?? null,
+    hopCount,
+  });
+
+  const envelope: BotMailboxEnvelope = {
+    ...baseEnvelope,
+    kind,
+  };
+
+  const message = await activeDrivers.sendMailboxMessage({
+    threadId: normalizeOptionalString(input.threadId),
+    taskId,
+    dispatchId,
+    kind,
+    senderId: workerId,
+    recipientId: envelope.recipientId,
+    incarnation,
+    sessionId,
+    paneKey,
+    bodyJson: envelope.bodyJson,
+  });
+
+  return {
+    message,
+    envelope,
+    originBotId,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 3. Bot <-> Bot Collaboration
+// ---------------------------------------------------------------------------
+
+function mapBotToBotKind(
+  rawKind: BotToBotMessageKind | undefined,
+): {
+  mailboxKind: Extract<MailboxMessageKind, 'ask' | 'reply' | 'escalation' | 'gate'>;
+  collaborationKind: BotCollaborationKind | null;
+} {
+  switch (rawKind) {
+    case 'handoff':
+      return { mailboxKind: 'gate', collaborationKind: 'handoff' };
+    case 'status':
+      return { mailboxKind: 'reply', collaborationKind: 'status' };
+    case 'question':
+    case undefined:
+      return { mailboxKind: 'ask', collaborationKind: 'question' };
+    case 'ask':
+    case 'reply':
+    case 'escalation':
+    case 'gate':
+      return { mailboxKind: rawKind, collaborationKind: null };
+  }
+}
+
+/**
+ * Sends a loop-bounded Bot-to-Bot message via DispatchMailbox:
+ * - Resolves target Bot by `id`, `slug`, or case-insensitive `name`
+ * - Refuses missing/paused Bots and self-loops
+ * - Enforces `hopCount + 1 <= maxHops` (`DEFAULT_BOT_WAKEUP_MAX_HOPS = 4`)
+ */
+export async function sendBotToBotMessage(
+  input: SendBotToBotMessageInput,
+): Promise<SendBotToBotMessageResult> {
+  const summary = input.summary.trim();
+  if (!summary) {
+    throw new Error('Bot-to-Bot message summary must not be empty.');
+  }
+
+  const accountScope = normalizeScope(input.accountScope);
+  const bots = await ensureBotsHydratedForScope(accountScope);
+  const originBot = resolveBotProfileByRef(bots, input.originBotId);
+  if (!originBot) {
+    throw new Error(`Origin bot not found: "${input.originBotId}".`);
+  }
+  if (originBot.paused) {
+    throw new Error(
+      `Origin bot "${originBot.name}" (${originBot.id}) is paused and cannot send Bot-to-Bot messages.`,
+    );
+  }
+
+  const targetBot = resolveBotProfileByRef(bots, input.targetBot);
+  if (!targetBot) {
+    throw new Error(`Target bot not found: "${input.targetBot}".`);
+  }
+  if (targetBot.paused) {
+    throw new Error(
+      `Target bot "${targetBot.name}" (${targetBot.id}) is paused and cannot receive messages.`,
+    );
+  }
+  if (originBot.id === targetBot.id) {
+    throw new Error(`Bot "${originBot.id}" cannot send a Bot-to-Bot message to itself.`);
+  }
+
+  const maxHops =
+    typeof input.maxHops === 'number' && Number.isFinite(input.maxHops) && input.maxHops >= 0
+      ? Math.floor(input.maxHops)
+      : DEFAULT_BOT_WAKEUP_MAX_HOPS;
+  const currentHopCount = normalizeNonNegativeInt(input.hopCount, 0);
+  const nextHopCount = currentHopCount + 1;
+  if (nextHopCount > maxHops) {
+    throw new Error(
+      `Bot-to-Bot hop limit exceeded (${nextHopCount} > ${maxHops}); message blocked to prevent loops.`,
+    );
+  }
+
+  const { mailboxKind, collaborationKind } = mapBotToBotKind(input.kind);
+  const originThreadId =
+    input.originThreadId !== undefined
+      ? normalizeOptionalString(input.originThreadId)
+      : originBot.activeChatThreadId;
+  const originAcpSessionKey =
+    input.originAcpSessionKey !== undefined
+      ? normalizeOptionalString(input.originAcpSessionKey)
+      : originBot.activeAcpSessionKey;
+  const workspaceRoot = normalizeOptionalString(input.workspaceRoot);
+
+  const built = buildBotToBotEnvelope({
+    originBotId: originBot.id,
+    targetBotId: targetBot.id,
+    originThreadId,
+    originAcpSessionKey,
+    workspaceRoot,
+    kind: mailboxKind,
+    summary,
+    detail: input.detail ?? null,
+    hopCount: nextHopCount,
+  });
+
+  const body: Record<string, unknown> = collaborationKind
+    ? { ...built.body, collaborationKind }
+    : built.body;
+  const bodyJson = JSON.stringify(body);
+  const envelope: BotMailboxEnvelope = {
+    ...built,
+    body,
+    bodyJson,
+  };
+
+  const now = activeDrivers.now();
+  const taskId =
+    normalizeOptionalString(input.taskId) ?? `bot-collab:${originBot.slug}:${targetBot.slug}`;
+  const dispatchId =
+    normalizeOptionalString(input.dispatchId)
+    ?? `bot-collab:${originBot.slug}:${targetBot.slug}:${now}`;
+
+  const message = await activeDrivers.sendMailboxMessage({
+    threadId: normalizeOptionalString(input.threadId),
+    taskId,
+    dispatchId,
+    kind: envelope.kind,
+    senderId: originBot.id,
+    recipientId: envelope.recipientId,
+    bodyJson: envelope.bodyJson,
+  });
+
+  return {
+    message,
+    envelope,
+    originBot,
+    targetBot,
+    hopCount: nextHopCount,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 4. Workspace / Worker Handover
+// ---------------------------------------------------------------------------
+
+/**
+ * Hands over a workspace (and optional active Worker session / WorkCard) from one
+ * Bot to another:
+ * - Links `workspaceRoot` into `targetBot.linkedWorkspaces`
+ * - Rebinds the optional `workerSessionKey` / `nativeSessionId` / `todoId` to `targetBot`
+ *   in the worker origin tracker (and updates non-native-host `workLedger` snapshot)
+ * - Posts a `buildWorkspaceHandoverEnvelope` message to DispatchMailbox so `targetBot` wakes
+ */
+export async function handoverWorkspaceToBot(
+  input: HandoverWorkspaceToBotInput,
+): Promise<HandoverWorkspaceToBotResult> {
+  const workspaceRoot = input.workspaceRoot.trim();
+  const summary = input.summary.trim();
+  if (!workspaceRoot) {
+    throw new Error('Workspace handover requires a non-empty workspaceRoot.');
+  }
+  if (!summary) {
+    throw new Error('Workspace handover requires a non-empty summary.');
+  }
+
+  const accountScope = normalizeScope(input.accountScope);
+  const bots = await ensureBotsHydratedForScope(accountScope);
+  const originBot = resolveBotProfileByRef(bots, input.originBotId);
+  if (!originBot) {
+    throw new Error(`Origin bot not found: "${input.originBotId}".`);
+  }
+  if (originBot.paused) {
+    throw new Error(
+      `Origin bot "${originBot.name}" (${originBot.id}) is paused and cannot hand over workspaces.`,
+    );
+  }
+
+  const targetBot = resolveBotProfileByRef(bots, input.targetBot);
+  if (!targetBot) {
+    throw new Error(`Target bot not found: "${input.targetBot}".`);
+  }
+  if (targetBot.paused) {
+    throw new Error(
+      `Target bot "${targetBot.name}" (${targetBot.id}) is paused and cannot accept workspace handover.`,
+    );
+  }
+  if (originBot.id === targetBot.id) {
+    throw new Error(`Bot "${originBot.id}" cannot hand over a workspace to itself.`);
+  }
+
+  const maxHops =
+    typeof input.maxHops === 'number' && Number.isFinite(input.maxHops) && input.maxHops >= 0
+      ? Math.floor(input.maxHops)
+      : DEFAULT_BOT_WAKEUP_MAX_HOPS;
+  const currentHopCount = normalizeNonNegativeInt(input.hopCount, 0);
+  const nextHopCount = currentHopCount + 1;
+  if (nextHopCount > maxHops) {
+    throw new Error(
+      `Workspace handover hop limit exceeded (${nextHopCount} > ${maxHops}); handover blocked to prevent loops.`,
+    );
+  }
+
+  const linkedUpdate = appendUniqueWorkspace(targetBot.linkedWorkspaces, workspaceRoot);
+  const updatedTargetBot = linkedUpdate.changed
+    ? await useBotProfiles.getState().updateBot(accountScope, {
+        botId: targetBot.id,
+        linkedWorkspaces: linkedUpdate.next,
+      })
+    : targetBot;
+
+  const workerSessionKey = normalizeOptionalString(input.workerSessionKey);
+  const nativeSessionId = normalizeOptionalString(input.nativeSessionId);
+  const todoId = normalizeOptionalString(input.todoId);
+  let reboundOrigin: WorkerOriginRecord | null = null;
+
+  if (workerSessionKey || nativeSessionId || todoId) {
+    const existing = lookupWorkerOrigin({
+      sessionKey: workerSessionKey,
+      nativeSessionId,
+      todoId,
+    });
+    reboundOrigin = registerWorkerOrigin({
+      dispatchId: existing?.dispatchId ?? null,
+      incarnation: existing?.incarnation ?? null,
+      sessionKey: workerSessionKey ?? existing?.sessionKey ?? null,
+      nativeSessionId: nativeSessionId ?? existing?.nativeSessionId ?? null,
+      todoId: todoId ?? existing?.todoId ?? null,
+      originBotId: updatedTargetBot.id,
+      originThreadId: updatedTargetBot.activeChatThreadId,
+      originAcpSessionKey: updatedTargetBot.activeAcpSessionKey,
+      workspaceRoot,
+      hopCount: nextHopCount,
+    });
+
+    const ledgerSessions = useWorkLedger.getState().sessions;
+    const matchedSession = ledgerSessions.find(
+      (session) =>
+        !isNativeHostSession(session)
+        && ((nativeSessionId && session.nativeSessionId === nativeSessionId)
+          || (todoId && session.todoId === todoId)),
+    );
+    if (matchedSession) {
+      await useWorkLedger
+        .getState()
+        .upsertSession({
+          todoId: matchedSession.todoId,
+          visibility: matchedSession.visibility,
+          runtime: matchedSession.runtime,
+          origin: matchedSession.origin,
+          nativeSessionId: matchedSession.nativeSessionId,
+          sourceScope: matchedSession.sourceScope,
+          title: matchedSession.title,
+          workspaceRoot: matchedSession.workspaceRoot,
+          environmentId: matchedSession.environmentId,
+          accountScope: matchedSession.accountScope,
+          controlEndpoint: matchedSession.controlEndpoint,
+          controlMode: matchedSession.controlMode,
+          controlReason: matchedSession.controlReason,
+          hostDeviceId: matchedSession.hostDeviceId,
+          writerLeaseOwner: matchedSession.writerLeaseOwner,
+          writerLeaseExpiresAt: matchedSession.writerLeaseExpiresAt,
+          runtimeStatus: matchedSession.runtimeStatus,
+          configSnapshotJson: mergeConfigSnapshotJson(matchedSession.configSnapshotJson, {
+            originBotId: updatedTargetBot.id,
+            originThreadId: updatedTargetBot.activeChatThreadId,
+            originAcpSessionKey: updatedTargetBot.activeAcpSessionKey,
+            hopCount: nextHopCount,
+          }),
+          lastEventSeq: matchedSession.lastEventSeq,
+          lastTurnId: matchedSession.lastTurnId,
+        })
+        .catch(() => undefined);
+    }
+  }
+
+  const originThreadId =
+    input.originThreadId !== undefined
+      ? normalizeOptionalString(input.originThreadId)
+      : originBot.activeChatThreadId;
+  const originAcpSessionKey =
+    input.originAcpSessionKey !== undefined
+      ? normalizeOptionalString(input.originAcpSessionKey)
+      : originBot.activeAcpSessionKey;
+
+  const envelope = buildWorkspaceHandoverEnvelope({
+    originBotId: originBot.id,
+    targetBotId: updatedTargetBot.id,
+    originThreadId,
+    originAcpSessionKey,
+    workspaceRoot,
+    branch: input.branch ?? null,
+    kind: 'ask',
+    summary,
+    detail: input.detail ?? null,
+    nextSteps: input.nextSteps,
+    hopCount: nextHopCount,
+  });
+
+  const now = activeDrivers.now();
+  const message = await activeDrivers.sendMailboxMessage({
+    taskId: todoId ?? `handover:${updatedTargetBot.slug}`,
+    dispatchId: `handover:${originBot.slug}:${updatedTargetBot.slug}:${now}`,
+    kind: envelope.kind,
+    senderId: originBot.id,
+    recipientId: envelope.recipientId,
+    bodyJson: envelope.bodyJson,
+  });
+
+  return {
+    message,
+    envelope,
+    originBot,
+    targetBot: updatedTargetBot,
+    reboundOrigin,
+    hopCount: nextHopCount,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 5. Event-Driven Auto-Wakeup Poller
+// ---------------------------------------------------------------------------
+
+function getOrCreateRouterState(scope: string): BotWakeupRouterState {
+  let state = routerStateByScope.get(scope);
+  if (!state) {
+    state = createBotWakeupRouterState(DEFAULT_BOT_WAKEUP_MAX_HOPS);
+    routerStateByScope.set(scope, state);
+  }
+  return state;
+}
+
+function getOrCreateFailureMap(scope: string): Map<string, number> {
+  let map = failureAttemptsByScope.get(scope);
+  if (!map) {
+    map = new Map<string, number>();
+    failureAttemptsByScope.set(scope, map);
+  }
+  return map;
+}
+
+function boundRouterProcessedIds(state: BotWakeupRouterState): BotWakeupRouterState {
+  if (state.processedIds.size <= MAX_PROCESSED_IDS_PER_SCOPE) return state;
+  const trimmed = Array.from(state.processedIds).slice(-MAX_PROCESSED_IDS_PER_SCOPE);
+  return {
+    ...state,
+    processedIds: new Set(trimmed),
+  };
+}
+
+function matchBotForPausedCheck(
+  bots: readonly BotProfileRecord[],
+  ref: string | null,
+  allowGenericRole: boolean,
+): BotProfileRecord | null {
+  const normalized = normalizeOptionalString(ref);
+  if (!normalized) return null;
+  const lower = normalized.toLowerCase();
+  const stripped = lower.startsWith('bot:') ? lower.slice(4) : lower;
+
+  for (const bot of bots) {
+    if (bot.id.toLowerCase() === lower) return bot;
+  }
+  for (const bot of bots) {
+    if (bot.slug.toLowerCase() === stripped) return bot;
+  }
+  if (allowGenericRole && GENERIC_COORDINATOR_ROLES.has(lower)) {
+    return (
+      bots.find((bot) => bot.id === BUILTIN_BUTLER_BOT_ID)
+      ?? bots.find((bot) => bot.isBuiltin)
+      ?? null
+    );
+  }
+  return null;
+}
+
+/**
+ * Checks whether a message was skipped solely because its resolved Bot is currently
+ * `paused` (so we keep it unprocessed and wake the Bot once unpaused) rather than
+ * being deterministically unroutable / terminal / hop-exceeded.
+ */
+function isSkippedOnlyBecauseBotPaused(
+  message: BotWakeupMailboxInput,
+  bots: readonly BotProfileRecord[],
+  maxHops: number,
+): boolean {
+  if (!message.id || message.status === 'resolved' || message.status === 'rejected_stale') {
+    return false;
+  }
+  const fromMeta = extractBotRoutingMeta(message.metadataJson);
+  const fromBody = extractBotRoutingMeta(message.bodyJson);
+  const meta: BotRoutingMeta = {
+    originBotId: fromMeta.originBotId ?? fromBody.originBotId,
+    targetBotId: fromMeta.targetBotId ?? fromBody.targetBotId,
+    originThreadId: fromMeta.originThreadId ?? fromBody.originThreadId,
+    originAcpSessionKey: fromMeta.originAcpSessionKey ?? fromBody.originAcpSessionKey,
+    hopCount: Math.max(fromMeta.hopCount, fromBody.hopCount),
+    handoffKind: fromMeta.handoffKind ?? fromBody.handoffKind,
+    workspaceRoot: fromMeta.workspaceRoot ?? fromBody.workspaceRoot,
+  };
+  if (meta.hopCount > maxHops) return false;
+
+  let target: BotProfileRecord | null = null;
+  if (meta.targetBotId) {
+    target = matchBotForPausedCheck(bots, meta.targetBotId, false);
+  } else {
+    const explicitRecipient = matchBotForPausedCheck(bots, message.recipientId, false);
+    if (
+      explicitRecipient
+      && (!meta.originBotId || explicitRecipient.id !== meta.originBotId)
+      && meta.handoffKind === 'bot_to_bot'
+    ) {
+      target = explicitRecipient;
+    } else if (meta.originBotId) {
+      target = matchBotForPausedCheck(bots, meta.originBotId, false);
+    } else if (message.toRole) {
+      target = matchBotForPausedCheck(bots, message.toRole, true);
+    } else if (message.recipientId) {
+      target = matchBotForPausedCheck(bots, message.recipientId, true);
+    }
+  }
+  return Boolean(target?.paused);
+}
+
+function buildWakeupAttentionItem(
+  directive: BotWakeupDirective,
+  now: number,
+  fallbackReason?: string,
+): AttentionItem {
+  const eventLabel =
+    directive.handoffKind === 'worker_completion'
+      ? 'Worker Report'
+      : directive.handoffKind === 'workspace_handover'
+        ? 'Workspace Handover'
+        : directive.handoffKind === 'bot_to_bot'
+          ? 'Bot Message'
+          : directive.kind;
+
+  const isUrgent =
+    Boolean(fallbackReason) || directive.kind === 'escalation' || directive.kind === 'gate';
+  const bucket: AttentionItem['bucket'] =
+    isUrgent || directive.kind === 'ask' ? 'needs_you' : 'done';
+  const severity: AttentionItem['severity'] = isUrgent
+    ? 'high'
+    : directive.kind === 'ask'
+      ? 'medium'
+      : 'info';
+
+  return {
+    id: `bot-wakeup:${directive.botId}:${directive.messageId}`,
+    sourceKind: isUrgent ? 'butler_approval' : 'work_card',
+    bucket,
+    severity,
+    title: `${directive.botName} · ${eventLabel}`,
+    summary: fallbackReason
+      ? `${directive.summary} (${fallbackReason})`
+      : directive.summary,
+    workspaceRoot: directive.workspaceRoot,
+    provider: `bot:${directive.botSlug}`,
+    targetView: directive.engineKind === 'acp' ? 'acp-hub' : 'conversation',
+    targetId: directive.botId,
+    requestId: directive.messageId,
+    stateStartedAt: directive.createdAt || now,
+    updatedAt: now,
+  };
+}
+
+async function fetchCandidateMailboxMessages(): Promise<MailboxMessageRecord[]> {
+  const recent = await activeDrivers.listMailboxMessages({ limit: MAILBOX_POLL_LIMIT });
+  const byId = new Map<string, MailboxMessageRecord>();
+  for (const msg of recent) {
+    if (msg?.id) byId.set(msg.id, msg);
+  }
+
+  // Only perform a supplementary status-filtered query if the recent page hit its cap,
+  // ensuring older pending asks/escalations are never starved by resolved history.
+  if (recent.length >= MAILBOX_POLL_LIMIT) {
+    const pending = await activeDrivers.listMailboxMessages({
+      status: 'pending',
+      limit: MAILBOX_PENDING_SUPPLEMENT_LIMIT,
+    });
+    for (const msg of pending) {
+      if (msg?.id && !byId.has(msg.id)) {
+        byId.set(msg.id, msg);
+      }
+    }
+  }
+
+  return Array.from(byId.values()).sort(
+    (a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id),
+  );
+}
+
+async function deliverWakeupDirective(
+  scope: string,
+  directive: BotWakeupDirective,
+): Promise<void> {
+  if (directive.targetKind === 'codex_thread' && directive.targetThreadId) {
+    await activeDrivers.wakeCodexThread({
+      threadId: directive.targetThreadId,
+      prompt: directive.prompt,
+      workspaceRoot: directive.workspaceRoot,
+      accountScope: scope,
+      directive,
+    });
+    return;
+  }
+
+  if (directive.targetKind === 'acp_session' && directive.targetAcpSessionKey) {
+    await activeDrivers.wakeAcpSession({
+      sessionKey: directive.targetAcpSessionKey,
+      prompt: directive.prompt,
+      accountScope: scope,
+      directive,
+    });
+    return;
+  }
+
+  activeDrivers.surfaceAttention(buildWakeupAttentionItem(directive, activeDrivers.now()));
+}
+
+function isPollStillCurrentForScope(epoch: number, scope: string): boolean {
+  return epoch === runtimeEpoch && useBotProfiles.getState().accountScope === scope;
+}
+
+/**
+ * Polls DispatchMailbox for actionable Bot wakeup messages and delivers fenced
+ * wakeup prompts to matching Bot sessions (`codex_thread`, `acp_session`, or
+ * `bot_inbox_only` attention signals).
+ *
+ * - Guards against concurrent overlapping polls per `accountScope` using a per-call
+ *   lock token so pre-reset polls cannot clear a newer poll's lock
+ * - Hydrates cold/switched `useBotProfiles` stores first and never marks messages
+ *   processed while `bots` is empty or after an account scope switch
+ * - Tracks processed message IDs via `BotWakeupRouterState` ONLY AFTER delivery
+ *   succeeds or a message is deterministically skipped
+ * - Bounds repeated delivery failures (`MAX_WAKEUP_DELIVERY_ATTEMPTS = 3`) so a
+ *   single poison message never blocks other Bots or loops forever
+ */
+export async function pollAndDispatchBotWakeups(
+  accountScope: string,
+): Promise<BotWakeupPollResult> {
+  const scope = normalizeScope(accountScope);
+  if (inFlightScopes.has(scope)) {
+    return { wokenCount: 0, skippedCount: 0, errors: [] };
+  }
+
+  const epoch = runtimeEpoch;
+  const pollToken = Symbol(`bot-wakeup-poll:${scope}`);
+  inFlightScopes.set(scope, pollToken);
+
+  let wokenCount = 0;
+  let skippedCount = 0;
+  const errors: string[] = [];
+
+  try {
+    let botState = useBotProfiles.getState();
+    if (botState.accountScope !== scope || botState.bots.length === 0) {
+      await botState.hydrateBots(scope);
+      if (!isPollStillCurrentForScope(epoch, scope)) {
+        return { wokenCount: 0, skippedCount: 0, errors: [] };
+      }
+      botState = useBotProfiles.getState();
+    }
+    if (botState.bots.length === 0 || !isPollStillCurrentForScope(epoch, scope)) {
+      return { wokenCount: 0, skippedCount: 0, errors: [] };
+    }
+
+    const messages = await fetchCandidateMailboxMessages();
+    if (!isPollStillCurrentForScope(epoch, scope)) {
+      return { wokenCount: 0, skippedCount: 0, errors: [] };
+    }
+
+    let routerState = getOrCreateRouterState(scope);
+    const failureAttempts = getOrCreateFailureMap(scope);
+
+    for (const message of messages) {
+      if (!isPollStillCurrentForScope(epoch, scope)) {
+        break;
+      }
+
+      const currentBotState = useBotProfiles.getState();
+      if (currentBotState.accountScope !== scope || currentBotState.bots.length === 0) {
+        break;
+      }
+      const bots = currentBotState.bots;
+
+      if (!message.id || routerState.processedIds.has(message.id)) {
+        skippedCount += 1;
+        continue;
+      }
+
+      const directive = resolveMailboxWakeupDirective({
+        message,
+        bots,
+        processedIds: routerState.processedIds,
+        maxHops: routerState.maxHops,
+      });
+
+      if (!directive) {
+        if (!isSkippedOnlyBecauseBotPaused(message, bots, routerState.maxHops)) {
+          routerState = boundRouterProcessedIds(
+            markWakeupMessageProcessed(routerState, message.id, activeDrivers.now()),
+          );
+          routerStateByScope.set(scope, routerState);
+        }
+        skippedCount += 1;
+        continue;
+      }
+
+      if (!isPollStillCurrentForScope(epoch, scope)) {
+        break;
+      }
+
+      try {
+        await deliverWakeupDirective(scope, directive);
+        if (epoch !== runtimeEpoch) {
+          break;
+        }
+        routerState = boundRouterProcessedIds(
+          markWakeupMessageProcessed(routerState, directive.messageId, activeDrivers.now()),
+        );
+        routerStateByScope.set(scope, routerState);
+        failureAttempts.delete(directive.messageId);
+        wokenCount += 1;
+        if (useBotProfiles.getState().accountScope !== scope) {
+          break;
+        }
+      } catch (error) {
+        if (epoch !== runtimeEpoch) {
+          break;
+        }
+        const errMsg = formatError(error);
+        errors.push(
+          `Failed to wake bot "${directive.botId}" for message "${directive.messageId}": ${errMsg}`,
+        );
+        const attempts = (failureAttempts.get(directive.messageId) ?? 0) + 1;
+        if (attempts >= MAX_WAKEUP_DELIVERY_ATTEMPTS) {
+          failureAttempts.delete(directive.messageId);
+          if (useBotProfiles.getState().accountScope === scope) {
+            try {
+              activeDrivers.surfaceAttention(
+                buildWakeupAttentionItem(
+                  directive,
+                  activeDrivers.now(),
+                  `Delivery failed after ${attempts} attempts: ${errMsg}`,
+                ),
+              );
+            } catch {
+              // Never let attention fallback throw during poison-message containment
+            }
+          }
+          routerState = boundRouterProcessedIds(
+            markWakeupMessageProcessed(routerState, directive.messageId, activeDrivers.now()),
+          );
+          routerStateByScope.set(scope, routerState);
+        } else {
+          failureAttempts.set(directive.messageId, attempts);
+        }
+        if (useBotProfiles.getState().accountScope !== scope) {
+          break;
+        }
+      }
+    }
+  } catch (error) {
+    if (isPollStillCurrentForScope(epoch, scope)) {
+      errors.push(`Bot wakeup poll failed: ${formatError(error)}`);
+    }
+  } finally {
+    if (inFlightScopes.get(scope) === pollToken) {
+      inFlightScopes.delete(scope);
+    }
+  }
+
+  return { wokenCount, skippedCount, errors };
+}
+
+/**
+ * Returns a snapshot of the wakeup router state for a given `accountScope`.
+ */
+export function getBotWakeupRouterStateSnapshot(accountScope: string): BotWakeupRouterState {
+  const scope = normalizeScope(accountScope);
+  const state = getOrCreateRouterState(scope);
+  return {
+    ...state,
+    processedIds: new Set(state.processedIds),
+    pendingDirectives: [...state.pendingDirectives],
+  };
+}
+
+/**
+ * Clears all in-memory wakeup router state, retry counters, in-flight guards,
+ * worker origin mappings, and non-desktop fallback mailbox entries.
+ */
+export function resetBotWakeupRuntimeState(): void {
+  runtimeEpoch += 1;
+  routerStateByScope.clear();
+  failureAttemptsByScope.clear();
+  inFlightScopes.clear();
+  workerOriginsByDispatchId.clear();
+  workerOriginsBySessionKey.clear();
+  workerOriginsByNativeSessionId.clear();
+  workerOriginsByTodoId.clear();
+  workerOriginLedger.length = 0;
+  fallbackMailboxMessages.length = 0;
+  fallbackDispatchAuthorities.clear();
+}
+
+// ---------------------------------------------------------------------------
+// 6. Active Bot Turn Context Builder
+// ---------------------------------------------------------------------------
+
+function formatLinkedWorkersSummary(workers: readonly WorkerOriginRecord[]): string | null {
+  if (workers.length === 0) return null;
+  const ledgerSessions = useWorkLedger.getState().sessions;
+  const acpSessions = useAcpAgents.getState().sessions;
+
+  const lines = workers.slice(0, 12).map((worker) => {
+    const liveAcp = worker.sessionKey ? acpSessions[worker.sessionKey] : undefined;
+    const ledgerSession = worker.nativeSessionId
+      ? ledgerSessions.find((item) => item.nativeSessionId === worker.nativeSessionId)
+      : worker.todoId
+        ? ledgerSessions.find((item) => item.todoId === worker.todoId)
+        : undefined;
+    const status = liveAcp?.status ?? ledgerSession?.runtimeStatus ?? 'tracked';
+    const workerRef =
+      worker.sessionKey ?? worker.nativeSessionId ?? worker.dispatchId ?? worker.todoId ?? 'worker';
+    return `- worker=${workerRef} status=${status} workspace=${worker.workspaceRoot || '(unset)'} todo=${worker.todoId ?? '(none)'}`;
+  });
+  return lines.join('\n');
+}
+
+/**
+ * Loads the active (or specified) Bot profile, its isolated Bot Home snapshot
+ * (`SOUL.md` & `MEMORY.md`), and linked Workers summary, returning the fenced
+ * `buildBotSessionPreamble(...)` ready for `codexWorkspace` / `ButlerConversation`.
+ */
+export async function buildActiveBotTurnContext(
+  accountScope: string,
+  botId?: string | null,
+): Promise<ActiveBotTurnContext> {
+  const scope = normalizeScope(accountScope);
+  let state = useBotProfiles.getState();
+  if (state.accountScope !== scope || state.bots.length === 0) {
+    await state.hydrateBots(scope);
+    state = useBotProfiles.getState();
+  }
+
+  let bot: BotProfileRecord | null = null;
+  const requestedId = normalizeOptionalString(botId);
+  if (requestedId) {
+    bot = resolveBotProfileByRef(state.bots, requestedId);
+    if (!bot) {
+      throw new Error(`Bot not found: "${requestedId}".`);
+    }
+  } else {
+    bot =
+      state.bots.find((item) => item.id === state.activeBotId)
+      ?? state.bots.find((item) => item.id === BUILTIN_BUTLER_BOT_ID)
+      ?? state.bots[0]
+      ?? createDefaultLocalButlerBot(scope);
+  }
+
+  let home: BotHomeSnapshot | null = state.homeByBotId[bot.id] ?? null;
+  if (!home) {
+    try {
+      home = await useBotProfiles.getState().loadBotHome(scope, bot.id);
+    } catch {
+      home = null;
+    }
+  }
+
+  const linkedWorkers = listWorkerOriginsForBot(bot.id);
+  const linkedWorkersSummary = formatLinkedWorkersSummary(linkedWorkers);
+  const preamble = buildBotSessionPreamble({
+    bot,
+    soulContent: home?.soulContent ?? null,
+    memoryContent: home?.memoryContent ?? null,
+    linkedWorkersSummary,
+  });
+
+  return {
+    accountScope: scope,
+    bot,
+    home,
+    preamble,
+    linkedWorkers,
+    linkedWorkersSummary,
+  };
+}

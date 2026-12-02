@@ -154,6 +154,12 @@ test('AI 讨论组：每条消息无需 @ 直接回复、保存线程上下文�
     assert.equal(sent.length, 1);
     assert.equal(sent[0].rid, 'disc-ai-1');
     assert.match(sent[0].text, /^🤖 Pi 管家（[^）]+）\n已收到并处理：帮我梳理本周待拍板项/u);
+    const followup = {
+      ...useChat.getState().messages['disc-ai-1'][0],
+      _id: 'quoted-followup', tmid: 'm-1',
+      msg: '[ ](https://rc.example/group/ai-plan?msg=nested) 🤖 管家跟进结论 · 已核对。',
+    };
+    assert.equal(await handleRoomAiParticipantMessage('disc-ai-1', followup), false);
 
     // 二轮继续发送：应带出第一轮返回的 threadId，且不会因为上面写回的 `🤖 Pi 管家...` 消息触发自激循环
     useChat.setState((state) => ({

@@ -254,6 +254,11 @@ test('新任务先启用原生 Memory，再更新设置和开始 Turn', async ()
       'skill_evolve',
       'dispatch_mailbox_list',
       'dispatch_mailbox_send',
+      'bot_list',
+      'bot_delegate_worker',
+      'bot_send_message',
+      'bot_handover_workspace',
+      'bot_propose_create',
     ],
   );
 

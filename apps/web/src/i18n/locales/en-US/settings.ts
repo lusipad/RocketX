@@ -726,6 +726,7 @@ export const enSettings = {
 
   'settings.kernel.module.workbench': 'Workbench',
   'settings.kernel.module.butler': 'Butler',
+  'settings.kernel.module.workPanel': 'Work',
   'settings.kernel.module.todos': 'Todos',
   'settings.kernel.module.calendar': 'Calendar',
   'settings.kernel.module.contacts': 'Contacts',

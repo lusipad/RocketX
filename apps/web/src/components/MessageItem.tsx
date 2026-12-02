@@ -86,6 +86,7 @@ import { useDialogBehavior } from './Dialog';
 import CreateDiscussionDialog from './CreateDiscussionDialog';
 import { findQuoteImage, quoteAttachmentText } from '../lib/messageQuote';
 import { codexSkillGateway } from '../agent/codexSkillGateway';
+import { useMessageFollowupStatus } from '../agent/messageFollowupRecords';
 import { askButlerAboutMessages } from '../kernel/butler';
 import {
   parseSharedSkillFromMessage,
@@ -1060,7 +1061,8 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
   const resendMessage = useChat((s) => s.resendMessage);
   const discardMessage = useChat((s) => s.discardMessage);
   const receipt = useChat((s) => s.readReceipts[message.rid]);
-  const roomType = useChat((s) => s.subscriptions[message.rid]?.t);
+  const roomType = useChat((s) => s.subscriptions[message.rid]?.t ?? s.rooms[message.rid]?.t);
+  const followupStatus = useMessageFollowupStatus(message);
   const senderStatus = useChat((s) => s.userStatus[message.u.username]);
   // 多选合并转发（issue #16）
   const selectMode = useChat((s) => s.selectMode);
@@ -1094,6 +1096,7 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
   const [calendarOpen, setCalendarOpen] = useState(false);
   const [createDiscussionOpen, setCreateDiscussionOpen] = useState(false);
   const [createWi, setCreateWi] = useState(false);
+  const [handingOver, setHandingOver] = useState(false);
   const [aiExtracting, setAiExtracting] = useState(false);
   const [aiTodo, setAiTodo] = useState<TodoPrefill | null>(null);
   const [aiWorkItem, setAiWorkItem] = useState<WorkItemPrefill | null>(null);
@@ -1127,8 +1130,27 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
   const discussionsEnabled = useChat((s) => s.discussionsEnabled);
 
   const displayName = message.u.name || message.u.username;
-  const handOverToButler = (): void => {
-    askButlerAboutMessages(message.rid, [message], t('chat.message.butlerPrompt'));
+  const groupFollowup = roomType === 'c' || roomType === 'p';
+  const canHandOverToButler = features.butler && (!groupFollowup || (
+    !message.pending && !message.failed && !message.rocketxOffline && !message.rocketxLanHash && !message.t
+  ));
+  const handOverToButler = async (): Promise<void> => {
+    if (!groupFollowup) {
+      askButlerAboutMessages(message.rid, [message], t('chat.message.butlerPrompt'));
+      return;
+    }
+    if (handingOver) return;
+    setHandingOver(true);
+    const toastId = toast.loading(t('chat.message.butlerFollowupStarting'));
+    try {
+      const { startMessageFollowup } = await import('../agent/messageFollowup');
+      const result = await startMessageFollowup(message);
+      toast.update(toastId, { kind: 'success', message: t(`chat.message.butlerFollowupResult.${result}`) });
+    } catch (error) {
+      toast.update(toastId, { kind: 'error', message: humanError(error, t('chat.message.butlerFollowupFailed')) });
+    } finally {
+      setHandingOver(false);
+    }
   };
 
   const loadExtractionContext = async (text: string) => {
@@ -1405,7 +1427,10 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
           },
         ]
       : []),
-    ...(features.butler ? [{ label: t('chat.message.handOverToButler'), icon: Bot, onClick: () => handOverToButler() }] : []),
+    ...(canHandOverToButler ? [groupFollowup
+      ? { label: t('chat.message.butlerFollowup'), icon: Bot, onClick: () => void handOverToButler() }
+      : { label: t('chat.message.handOverToButler'), icon: Bot, onClick: () => void handOverToButler() }
+    ] : []),
     ...extensionActions.map((action) => ({
       label: action.label,
       icon: action.icon,
@@ -1594,12 +1619,13 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
                 >
                   <Share2 size={14} />
                 </button>
-                {features.butler && !isLanFile ? (
+                {canHandOverToButler && !isLanFile ? (
                   <button
                     type="button"
                     draggable
-                    title={t('chat.butlerBridge.dragMessageToButlerTooltip')}
-                    aria-label={t('chat.butlerBridge.dragMessageToButlerAria')}
+                    title={groupFollowup ? t('chat.message.butlerFollowupTip') : t('chat.butlerBridge.dragMessageToButlerTooltip')}
+                    aria-label={groupFollowup ? t('chat.message.butlerFollowup') : t('chat.butlerBridge.dragMessageToButlerAria')}
+                    disabled={handingOver}
                     className={`${hoverBtn} cursor-grab active:cursor-grabbing`}
                     onDragStart={(e) => {
                       const state = useChat.getState();
@@ -1621,7 +1647,7 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
                         })),
                       });
                     }}
-                    onClick={() => handOverToButler()}
+                    onClick={() => void handOverToButler()}
                   >
                     <Bot size={14} />
                   </button>
@@ -1862,7 +1888,31 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
           </span>
         )}
 
-        {!inThread && message.tcount ? (
+        {followupStatus === 'needs_setup' ? (
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              setModule('settings', features.mode === 'performance' ? 'desktop' : 'ai');
+            }}
+            className="mt-1 text-xs text-primary hover:underline"
+          >
+            {t('chat.message.butlerFollowupStatus.needs_setup')}
+          </button>
+        ) : followupStatus && (inThread || selectMode || followupStatus === 'unavailable' ? (
+          <span className="mt-1 text-xs text-ink-3">{t(`chat.message.butlerFollowupStatus.${followupStatus}`)}</span>
+        ) : (
+          <button
+            onClick={() => void openThread(message.tmid || message._id)}
+            className="mt-1 flex items-center gap-1 text-xs text-primary hover:underline"
+          >
+            <Bot size={14} />
+            {t(`chat.message.butlerFollowupStatus.${followupStatus}`)}
+            {message.tcount ? ` · ${tp(message.tcount, 'chat.message.threadRepliesOne', 'chat.message.threadRepliesOther')}` : null}
+          </button>
+        ))}
+
+        {(!followupStatus || followupStatus === 'needs_setup') && !inThread && message.tcount ? (
           <button
             onClick={() => void openThread(message._id)}
             className="mt-1 flex items-center gap-1 text-xs text-primary hover:underline"
@@ -1872,7 +1922,7 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
           </button>
         ) : null}
 
-        {!inThread && replyThreadId ? (
+        {(!followupStatus || followupStatus === 'needs_setup') && !inThread && replyThreadId ? (
           <button
             onClick={() => void openThread(replyThreadId)}
             className="mt-1 flex items-center gap-1 text-xs text-primary hover:underline"
