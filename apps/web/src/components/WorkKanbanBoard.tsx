@@ -1,15 +1,17 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent } from 'react';
-import { GitPullRequest, History, Inbox, LayoutList, PanelLeft, Plus, Search, SquareKanban } from 'lucide-react';
-import { openOrResumeWorkSession, parseWorkSessionProviderMeta, promoteWorkSessionToCard } from '../agent/superAgentBridge';
+import { History, Inbox, LayoutList, PanelLeft, Plus, Search, SquareKanban } from 'lucide-react';
+import { openOrResumeWorkSession, parseWorkSessionProviderMeta } from '../agent/superAgentBridge';
 import { manualTransitionWorkCard, reconcileAutoTrackedCardStages, runWorkPanelSyncCycle } from '../agent/workPanelTracker';
-import { analyzeRemoteCandidateWithButler, formatRemoteRadarForButlerReview, importRemoteCandidateToWorkCard } from '../agent/workRemoteRadar';
+import { runWorkIntelligencePipeline } from '../agent/workIntelligenceRuntime';
+import { formatRemoteRadarForButlerReview } from '../agent/workRemoteRadar';
 import type { NativeWorkSessionRecord, WorkCardWaitState } from '../platform/desktopCommands';
 import type { NativeWorkSnapshot } from '../platform/nativeWorkRuntime';
 import { handoffToButlerTask } from '../lib/butlerTaskHandoff';
 import { isTauriRuntime } from '../lib/http';
 import { findWorkResultReply, pendingInvestigation, unresolvedWorkDelivery } from '../lib/nativeWorkResult';
-import { analyzeWorkInspection, distillWorkCardDigest, extractConciseSentences, resolveQuickStatusFromCard, type WorkInspectionItem, type WorkPanelViewMode, type WorkQuickStatusKey } from '../lib/workCardDigest';
-import { buildRemoteInspectionItems, buildRemoteRadarSummary, formatRemoteCardPulseText } from '../lib/workRemoteRadar';
+import { distillWorkCardDigest, extractConciseSentences, resolveQuickStatusFromCard, type WorkPanelViewMode, type WorkQuickStatusKey } from '../lib/workCardDigest';
+import { buildCardEntityFootprint, buildTriageInboxItems } from '../lib/workIntelligence';
+import { buildRemoteRadarSummary, formatRemoteCardPulseText } from '../lib/workRemoteRadar';
 import { workContextPathKey } from '../lib/workContext';
 import { captureButlerAccountGeneration, captureButlerRuntimeAccountContext, subscribeButlerAccountSelection } from '../platform/butlerAccountReady';
 import { openDesktopDialog } from '../platform/desktopDialog';
@@ -17,7 +19,7 @@ import { listenDesktopEvent } from '../platform/desktopEvents';
 import { useI18n } from '../i18n';
 import { compareLocaleText } from '../i18n/format';
 import { useAcpAgents } from '../stores/acpAgents';
-import { resolveButlerAccountScope } from '../stores/butlerMemory';
+import { resolveButlerAccountScope, useButlerMemory } from '../stores/butlerMemory';
 import { useCodexWorkspace } from '../stores/codexWorkspace';
 import { absoluteWorkspace, beginWorkInvestigation, chooseStartProfile, eligibleCodexProfiles, isWorkStartPending, useNativeWorkStarts, workStartKey } from '../stores/nativeWorkStarts';
 import { newWorkDraftKey, useNewWorkDraft, useNewWorkDrafts } from '../stores/newWorkDrafts';
@@ -28,15 +30,16 @@ import { useWorkbench } from '../stores/workbench';
 import { useWorkLedger } from '../stores/workLedger';
 import { useWorkPanelView } from '../stores/workPanelView';
 import { canAnswerWorkDecision } from './NativeWorkCardControls';
+import WorkCardDelegateBar from './WorkCardDelegateBar';
 import WorkCardPortal from './WorkCardPortal';
 import WorkContextSearch from './WorkContextSearch';
 import WorkInspectionStrip from './WorkInspectionStrip';
 import { AUTONOMY_MODE_LABELS, decisionHeadline, ISSUE_DESCRIPTION_KEYS, PENDING_DESCRIPTION_KEYS, SESSION_CONTROL_BADGES, shortWorkspaceName, WAIT_STATE_LABELS, WORK_GROUPS, WORK_KANBAN_STAGES, type WorkGroup } from './workKanbanConstants';
 import WorkNewForm from './WorkNewForm';
 import WorkPanelRow from './WorkPanelRow';
-import WorkRemoteRadarDrawer from './WorkRemoteRadarDrawer';
 import WorkSessionHistoryPreview from './WorkSessionHistoryPreview';
 import WorkSessionImport from './WorkSessionImport';
+import WorkTriageView from './WorkTriageView';
 import { areNativeWorkSnapshotsEqual, nativeObservationKey } from './workSnapshotEquality';
 
 export { AUTONOMY_MODE_LABELS, SESSION_CONTROL_BADGES, WAIT_STATE_LABELS, WORK_KANBAN_STAGES };
@@ -57,8 +60,9 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
   const todos = useTodos((state) => state.todos);
   const butlerSidebarCollapsed = useUI((state) => state.butlerSidebarCollapsed);
   const toggleButlerSidebarCollapsed = useUI((state) => state.toggleButlerSidebarCollapsed);
-  const setModule = useUI((state) => state.setModule);
 
+  const activeSurface = useWorkPanelView((state) => state.activeSurface);
+  const setActiveSurface = useWorkPanelView((state) => state.setActiveSurface);
   const explicitViewMode = useWorkPanelView((state) => state.viewMode);
   const viewMode: WorkPanelViewMode = explicitViewMode ?? defaultViewMode;
   const setViewMode = useWorkPanelView((state) => state.setViewMode);
@@ -66,23 +70,29 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
   const customSummaries = useWorkPanelView((state) => state.customSummaries);
   const gitBriefs = useWorkPanelView((state) => state.gitBriefs);
   const githubRadar = useWorkPanelView((state) => state.githubRadar);
-  const dismissedInspectionIds = useWorkPanelView((state) => state.dismissedInspectionIds);
-  const dismissInspection = useWorkPanelView((state) => state.dismissInspection);
+  const episodicMemory = useWorkPanelView((state) => state.episodicMemory);
+  const triageAnnotations = useWorkPanelView((state) => state.triageAnnotations);
+  const preparedBriefs = useWorkPanelView((state) => state.preparedBriefs);
+  const cardCompletionNotes = useWorkPanelView((state) => state.cardCompletionNotes);
+  const triageRunning = useWorkPanelView((state) => state.triageRunning);
+  const preInvestigatingCount = useWorkPanelView((state) => state.preInvestigatingCount);
   const trackerSyncing = useWorkPanelView((state) => state.syncing);
-  const lastSyncedAt = useWorkPanelView((state) => state.lastSyncedAt);
+  const focusWorkId = useWorkPanelView((state) => state.focusWorkId);
   const adoConfig = useWorkbench((state) => state.config);
   const adoError = useWorkbench((state) => state.error);
   const adoLastRefresh = useWorkbench((state) => state.lastRefresh);
   const adoWorkItems = useWorkbench((state) => state.workItems);
   const adoPrs = useWorkbench((state) => state.prs);
   const adoBuilds = useWorkbench((state) => state.builds);
+  const butlerMemories = useButlerMemory((state) => state.memories);
+  const memoryPaused = useButlerMemory((state) => state.memoryPaused);
 
   const [waitFilter, setWaitFilter] = useState<'all' | 'attention' | WorkCardWaitState>('all');
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
+  const [multiSelectedIds, setMultiSelectedIds] = useState<string[]>([]);
   const [resultEntry, setResultEntry] = useState<WorkEntry | null>(null);
   const consumedEntry = useRef<WorkEntry | null>(null);
   const [poolOpen, setPoolOpen] = useState(false);
-  const [remoteOpen, setRemoteOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [compactLayout, setCompactLayout] = useState(false);
   const [dropGroupKey, setDropGroupKey] = useState<string | null>(null);
@@ -149,7 +159,7 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
     const unsubscribe = subscribeButlerAccountSelection(() => {
       if (subscribing) return;
       directoryRequest.current += 1; newWorkTarget.current += 1;
-      setNativeSnapshots({}); setNativeEventVersions({}); setSelectedCardId(null); setResultEntry(null);
+      setNativeSnapshots({}); setNativeEventVersions({}); setSelectedCardId(null); setMultiSelectedIds([]); setResultEntry(null);
       setChoosingDirectory(false);
       useWorkPanelView.getState().hydrateScope(resolveButlerAccountScope());
     });
@@ -207,6 +217,15 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
     setResultEntry(initialWork);
     setSelectedCardId(initialWork.id);
   }, [initialWork, hydrated, cards]);
+
+  useEffect(() => {
+    if (!focusWorkId || !hydrated) return;
+    if (cards.some((card) => card.id === focusWorkId)) {
+      setActiveSurface('my-work');
+      setSelectedCardId(focusWorkId);
+    }
+    useWorkPanelView.getState().setFocusWorkId(null);
+  }, [focusWorkId, hydrated, cards, setActiveSurface]);
 
   const closeWork = () => {
     const closedId = selectedCardId;
@@ -347,14 +366,34 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
     mutations.observe(content, { childList: true, subtree: true });
     updateOverlay();
     return () => { observer.disconnect(); mutations.disconnect(); restore(); };
-  }, [selectedCardId, searchOpen, poolOpen, remoteOpen, newWorkOpen]);
+  }, [selectedCardId, searchOpen, poolOpen, activeSurface, newWorkOpen]);
 
   const remoteRadar = useMemo(() => buildRemoteRadarSummary({
     adoConfigured: Boolean(adoConfig?.adoBase), adoAccount: adoConfig?.account ?? '', adoError, adoLastRefresh,
     adoWorkItems, adoPrs, adoBuilds, githubRadar, cards, links, sessions, gitBriefs, todayKey: todayKey(),
   }), [adoConfig, adoError, adoLastRefresh, adoWorkItems, adoPrs, adoBuilds, githubRadar, cards, links, sessions, gitBriefs]);
 
-  const rows = useMemo(() => cards.map((card) => {
+  const triageItems = useMemo(() => buildTriageInboxItems({
+    remoteSummary: remoteRadar, cards, links, sessions, todos, gitBriefs, episodicMemory,
+    aiAnnotations: triageAnnotations, longTermMemories: memoryPaused ? [] : butlerMemories, accountScope: selectedAccountScope,
+  }), [remoteRadar, cards, links, sessions, todos, gitBriefs, episodicMemory, triageAnnotations, butlerMemories, memoryPaused, selectedAccountScope]);
+
+  const boardCards = useMemo(
+    () => cards.filter((c) => c.state.waitState !== 'canceled'),
+    [cards],
+  );
+
+  const openCommittedCards = useMemo(
+    () => boardCards.filter((c) => !c.done && c.state.stage !== 'done'),
+    [boardCards],
+  );
+
+  const actionableTriageCount = useMemo(
+    () => triageItems.filter((item) => item.recommendation !== 'ignore_resolved').length,
+    [triageItems],
+  );
+
+  const rows = useMemo(() => boardCards.map((card) => {
     const cardSessions = sessions.filter((session) => session.todoId === card.id).sort((a, b) => b.updatedAt - a.updatedAt);
     const pending = actions.filter((action) => action.todoId === card.id && action.state === 'awaiting_approval');
     const session = cardSessions[0];
@@ -419,9 +458,14 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
       else if (card.state.waitState === 'waiting_external' || liveRunning) group = 'active';
       else if (latestEvidence || remotePulse?.readyToClose || (snapshot?.runtimeStatus === 'idle' && resultReply)) group = 'results';
     }
-    const boundRoot = links.find((link) => link.todoId === card.id && link.kind === 'kanban_card' && link.stateSnapshot === 'workspace')?.repo;
+    const cardLinks = links.filter((link) => link.todoId === card.id);
+    const boundRoot = cardLinks.find((link) => link.kind === 'kanban_card' && link.stateSnapshot === 'workspace')?.repo;
     const roots = [...new Set([...cardSessions.map((item) => item.workspaceRoot), boundRoot].filter((value): value is string => Boolean(value)))];
     const gitBrief = roots.map((r) => gitBriefs[workContextPathKey(r)]).find(Boolean) ?? null;
+    const completionNote = cardCompletionNotes[card.id] ?? null;
+    const entityFootprint = buildCardEntityFootprint({
+      card, cardSessions, cardLinks, remotePulse, gitBrief, completionNote,
+    });
     const project = card.state.projectKey || card.adoProject || (roots.length === 1 ? shortWorkspaceName(roots[0], t) : roots.length > 1 ? t('agent.kanban.projectMultiple') : t('agent.kanban.projectPersonal'));
     const sessionMetas = cardSessions.map((s) => parseWorkSessionProviderMeta(s));
     const sessionSourceLabels = [...new Set(sessionMetas.map((m) => m.label))].join(' / ');
@@ -445,7 +489,7 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
     const waiting = card.state.waitState !== 'none';
     const waitingLabel = t(WAIT_STATE_LABELS[card.state.waitState].labelKey);
     const isUnverifiedStatus = Boolean(
-      !manualLock && !snapshot?.admissionWait && group !== 'active' && group !== 'history' && !waiting && !observedIssue && !pending.length && !remotePulse?.readyToClose
+      !manualLock && !snapshot?.admissionWait && group !== 'active' && group !== 'history' && !waiting && !observedIssue && !pending.length && !remotePulse
       && (snapshot?.runtimeStatus === 'unknown' || snapshot?.connectionStatus === 'unknown' || (!snapshot && (session?.runtimeStatus === 'unknown' || card.state.stage === 'in_progress'))),
     );
     const statusBadgeText = isUnverifiedStatus ? t('agent.kanban.status.unverifiedExecution') : null;
@@ -455,6 +499,7 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
     const pendingStart = pendingInvestigation(snapshot);
     const stoppedText = group === 'stopped' && card.state.waitState !== 'paused' ? t('agent.kanban.situation.stopped') : null;
     const fallbackText = group === 'history' ? t('agent.kanban.situation.noCurrentEvidence')
+      : (group === 'results' && completionNote) ? completionNote
       : (!remoteBlocked && remotePulseText) ? remotePulseText
       : !session && roots.length ? t('agent.kanban.situation.boundWaitingExecutor') : null;
     const digest = distillWorkCardDigest({
@@ -465,7 +510,8 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
       goal: card.state.goal?.trim() !== card.title.trim() ? card.state.goal : null, note: card.note,
       gitBrief, providerLabel: sessionMetas[0]?.label, stepCount: sessionMetas[0]?.stepCount, fallbackText: fallbackText || (waiting ? waitingLabel : null),
     });
-    const provenance = group !== 'stopped' && !reason && !pendingStart && !snapshot?.admissionWait && !waiting && evidenceLabel;
+    const provenance = group !== 'stopped' && !reason && !pendingStart && !snapshot?.admissionWait && !waiting
+      && (evidenceLabel || (group === 'results' ? completionNote : null));
     const quickStatus = resolveQuickStatusFromCard(card, {
       hasLiveRunning: liveRunning,
       hasAttention: attention,
@@ -476,11 +522,11 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
 
     return {
       card, cardSessions, session, nativeProfile, observationKey, snapshot, latestEvidence, verifiedRecord, observedIssue, pending,
-      group, project, source, hasDisplaySource, digest, provenance, statusBadgeText, updatedAt, roots, gitBrief, decision, reason,
+      group, project, source, hasDisplaySource, digest, provenance, statusBadgeText, updatedAt, roots, gitBrief, entityFootprint, decision, reason,
       resultReply, uncertain, opening, attention, liveRunning, quickStatus, isManualLocked: Boolean(manualLock),
     };
   }).sort((a, b) => b.updatedAt - a.updatedAt || compareLocaleText(a.card.id, b.card.id, locale)), [
-    cards, sessions, links, evidences, actions, nativeSnapshots, nativeEventVersions, startTrials, selectedAccountScope, manualOverrides, customSummaries, gitBriefs, remoteRadar, locale, t,
+    boardCards, sessions, links, evidences, actions, nativeSnapshots, nativeEventVersions, startTrials, selectedAccountScope, manualOverrides, customSummaries, cardCompletionNotes, gitBriefs, remoteRadar, locale, t,
   ]);
 
   const effectiveLayout = compactLayout || viewMode === 'list' ? 'list' : 'kanban';
@@ -523,81 +569,14 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
     if (featured.group === 'results') viewResult(featured); else selectWork(featured.card.id);
   };
 
-  const inspectionItems = useMemo(() => {
-    const remoteItems = buildRemoteInspectionItems({
-      summary: remoteRadar, cards, dismissedIds: dismissedInspectionIds, maxItems: 3,
-      labels: {
-        ciFailedTitle: (ref, title) => t('agent.workPanel.remote.inspectCiFailedTitle', { ref, title }),
-        ciFailedDetail: (checks) => t('agent.workPanel.remote.inspectCiFailedDetail', { checks }),
-        changesRequestedTitle: (ref, title) => t('agent.workPanel.remote.inspectChangesTitle', { ref, title }),
-        changesRequestedDetail: (reviewer) => t('agent.workPanel.remote.inspectChangesDetail', { reviewer }),
-        reviewNeededTitle: (ref, title) => t('agent.workPanel.remote.inspectReviewTitle', { ref, title }),
-        reviewNeededDetail: (repo, hours) => t('agent.workPanel.remote.inspectReviewDetail', { repo, hours }),
-        overdueTitle: (ref, title) => t('agent.workPanel.remote.inspectOverdueTitle', { ref, title }),
-        overdueDetail: (date, project) => t('agent.workPanel.remote.inspectOverdueDetail', { date, project }),
-        mergedReadyTitle: (title, ref) => t('agent.workPanel.remote.inspectMergedTitle', { title, ref }),
-        mergedReadyDetail: (repo) => t('agent.workPanel.remote.inspectMergedDetail', { repo }),
-        actionAiAnalyze: t('agent.workPanel.remote.aiFixCiBtn'),
-        actionAiReviewDiff: t('agent.workPanel.remote.aiReviewDiffBtn'),
-        actionImportWork: t('agent.workPanel.remote.importBtn'),
-        actionMarkDone: t('agent.workPanel.inspect.readyToCloseAction'),
-      },
-    });
-    const localItems = analyzeWorkInspection({
-      cards, sessions, evidences, actions, todos, gitBriefs, dismissedIds: dismissedInspectionIds, todayKey: todayKey(),
-      labels: {
-        needsDecisionTitle: (title) => t('agent.workPanel.inspect.needsDecisionTitle', { title }),
-        needsDecisionAction: t('agent.workPanel.inspect.needsDecisionAction'),
-        uncommittedTitle: (repo, count) => t('agent.workPanel.inspect.uncommittedTitle', { repo, count }),
-        uncommittedDetail: (branch) => t('agent.workPanel.inspect.uncommittedDetail', { branch }),
-        uncommittedOpenCardAction: t('agent.workPanel.inspect.uncommittedOpenCardAction'),
-        uncommittedAskButlerAction: t('agent.workPanel.inspect.uncommittedAskButlerAction'),
-        stalledTitle: (title) => t('agent.workPanel.inspect.stalledTitle', { title }),
-        stalledDetail: (hours) => t('agent.workPanel.inspect.stalledDetail', { hours }),
-        stalledAction: t('agent.workPanel.inspect.stalledAction'),
-        readyToCloseTitle: (title) => t('agent.workPanel.inspect.readyToCloseTitle', { title }),
-        readyToCloseDetail: t('agent.workPanel.inspect.readyToCloseDetail'),
-        readyToCloseAction: t('agent.workPanel.inspect.readyToCloseAction'),
-        untrackedSessionTitle: (title) => t('agent.workPanel.inspect.untrackedSessionTitle', { title }),
-        untrackedSessionDetail: (provider) => t('agent.workPanel.inspect.untrackedSessionDetail', { provider }),
-        untrackedSessionAction: t('agent.workPanel.inspect.untrackedSessionAction'),
-        overdueTodoTitle: (count) => t('agent.workPanel.inspect.overdueTodoTitle', { count }),
-        overdueTodoDetail: (sample) => t('agent.workPanel.inspect.overdueTodoDetail', { sample }),
-        overdueTodoAction: t('agent.workPanel.inspect.overdueTodoAction'),
-      },
-    });
-    const sevRank = { high: 3, medium: 2, info: 1 } as const;
-    return [...remoteItems, ...localItems].sort((a, b) => sevRank[b.severity] - sevRank[a.severity]).slice(0, 5);
-  }, [remoteRadar, cards, sessions, evidences, actions, todos, gitBriefs, dismissedInspectionIds, t]);
-
-  const handleRunInspectionAction = async (item: WorkInspectionItem) => {
-    try {
-      if (item.primaryAction === 'open_card' && item.cardId) selectWork(item.cardId);
-      else if (item.primaryAction === 'mark_verifying' && item.cardId) {
-        await manualTransitionWorkCard(item.cardId, 'verifying');
-        toast.success(t('agent.workPanel.toastStatusUpdated', { status: t('agent.workPanel.status.verifying') }));
-      } else if (item.primaryAction === 'mark_done' && item.cardId) {
-        await manualTransitionWorkCard(item.cardId, 'done');
-        toast.success(t('agent.workPanel.toastStatusUpdated', { status: t('agent.workPanel.status.done') }));
-      } else if (item.primaryAction === 'promote_session' && item.sessionId) {
-        const card = await promoteWorkSessionToCard(item.sessionId);
-        selectWork(card.id);
-        toast.success(t('agent.workPanel.toastSessionPromoted'));
-      } else if (item.primaryAction === 'ask_butler_commit' && item.workspaceRoot) {
-        await handoffToButlerTask(t('agent.workPanel.askButlerCommitPrompt', { path: item.workspaceRoot }), t('agent.workPanel.askButlerCommitTitle', { repo: shortWorkspaceName(item.workspaceRoot, t) }));
-      } else if (item.primaryAction === 'ai_analyze_remote' && item.remoteKey) {
-        const cand = remoteRadar.items.find((c) => c.key === item.remoteKey);
-        if (cand) await analyzeRemoteCandidateWithButler(cand);
-      } else if (item.primaryAction === 'import_remote' && item.remoteKey) {
-        const cand = remoteRadar.items.find((c) => c.key === item.remoteKey);
-        if (cand) { const card = await importRemoteCandidateToWorkCard(cand); selectWork(card.id); toast.success(t('agent.workPanel.remote.toastImported', { title: card.title })); }
-      } else if (item.primaryAction === 'open_todos') setModule('todos');
-    } catch (error) { toast.error(error instanceof Error ? error.message : String(error)); }
-  };
+  useEffect(() => {
+    const timer = setTimeout(() => { void runWorkIntelligencePipeline(); }, 500);
+    return () => clearTimeout(timer);
+  }, [remoteRadar, cards.length, sessions.length, gitBriefs]);
 
   const handleAskButlerReview = () => {
     const summaryLines = rows.filter((r) => r.group !== 'history').slice(0, 10).map((r) => `- [${r.group}] ${r.card.title} (${r.project})${r.digest ? `：${r.digest}` : ''}`);
-    const dirtyLines = Object.values(gitBriefs).filter((g) => g.dirtyCount > 0).map((g) => `- ${shortWorkspaceName(g.workspaceRoot, t)} (${g.branch ?? 'HEAD'}): ${g.dirtyCount} uncommitted`);
+    const dirtyLines = Object.values(gitBriefs).filter((g) => g.dirtyCount > 0 && !g.isWorktree).map((g) => `- ${shortWorkspaceName(g.workspaceRoot, t)} (${g.branch ?? 'HEAD'}): ${g.dirtyCount} uncommitted`);
     const remoteLines = formatRemoteRadarForButlerReview(remoteRadar);
     const prompt = [t('agent.workPanel.butlerInspectPromptIntro'), ...(summaryLines.length ? summaryLines : [t('agent.workPanel.butlerInspectNoActive')]), ...(dirtyLines.length ? ['', t('agent.workPanel.butlerInspectDirtyHeading'), ...dirtyLines] : []), ...(remoteLines.length ? ['', t('agent.workPanel.remote.butlerInspectHeading'), ...remoteLines] : [])].join('\n');
     void handoffToButlerTask(prompt, t('agent.workPanel.butlerInspectTaskTitle')).catch((err) => toast.error(err instanceof Error ? err.message : String(err)));
@@ -655,13 +634,38 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
     } catch (error) { useNewWorkDrafts.getState().finish(draftKey, request.id, error instanceof Error ? error.message : String(error)); }
   };
 
+  const toggleMultiSelect = useCallback((cardId: string) => {
+    setMultiSelectedIds((prev) => (prev.includes(cardId) ? prev.filter((id) => id !== cardId) : [...prev, cardId]));
+  }, []);
+
+  const selectedDelegateRefs = useMemo(() => {
+    if (multiSelectedIds.length === 0) return [];
+    const byId = new Map(rows.map((r) => [r.card.id, r]));
+    return multiSelectedIds
+      .map((id) => byId.get(id))
+      .filter((row): row is (typeof rows)[number] => Boolean(row && !row.card.done))
+      .map((row) => ({
+        id: row.card.id,
+        title: row.card.title,
+        project: row.project,
+        stage: row.card.state.stage,
+        priority: row.card.priority,
+        waitState: row.card.state.waitState,
+        due: row.card.due,
+        remoteSummary: row.digest || null,
+      }));
+  }, [multiSelectedIds, rows]);
+
   const renderRow = (row: (typeof rows)[number]) => (
     <WorkPanelRow
       key={row.card.id} card={row.card} session={row.session} nativeProfile={row.nativeProfile} observationKey={row.observationKey}
       group={row.group} project={row.project} source={row.source} hasDisplaySource={row.hasDisplaySource} digest={row.digest}
       customSummary={customSummaries[row.card.id]} provenance={row.provenance} statusBadgeText={row.statusBadgeText} updatedAt={row.updatedAt}
-      roots={row.roots} gitBrief={row.gitBrief} quickStatus={row.quickStatus} hasAttention={row.attention} isLiveRunning={row.liveRunning}
-      isManualLocked={row.isManualLocked} selected={selectedCardId === row.card.id} viewMode={effectiveLayout} actingSessionId={actingSessionId}
+      roots={row.roots} gitBrief={row.gitBrief} entityFootprint={row.entityFootprint} preparedBrief={preparedBriefs[row.card.id]}
+      quickStatus={row.quickStatus} hasAttention={row.attention} isLiveRunning={row.liveRunning}
+      isManualLocked={row.isManualLocked} selected={selectedCardId === row.card.id}
+      multiSelected={multiSelectedIds.includes(row.card.id)} onToggleMultiSelect={() => toggleMultiSelect(row.card.id)}
+      viewMode={effectiveLayout} actingSessionId={actingSessionId}
       onSelect={() => selectWork(row.card.id)} onViewResult={() => viewResult(row)} onOpenSession={(sess) => void handleOpenSession(sess)}
       onSnapshot={(snap, observed) => { if (row.session) updateNativeSnapshot(row.session.id, snap, observed); }}
     />
@@ -672,17 +676,42 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
       <header className="rcx-glass-header flex h-[52px] min-h-[52px] shrink-0 items-center justify-between gap-3 border-b border-line px-5 lg:px-6">
         <div className="flex min-w-0 items-center gap-2.5">
           {!standalone && butlerSidebarCollapsed ? <button type="button" onClick={toggleButlerSidebarCollapsed} title={t('agent.kanban.expandSidebarTitle')} aria-label={t('agent.kanban.expandSidebarAria')} className="rounded-lg p-1.5 text-ink-3 transition hover:bg-fill-hover hover:text-ink active:scale-[0.96]"><PanelLeft size={16} /></button> : null}
-          <h1 className="text-base font-semibold text-ink">{t('agent.kanban.headerTitle')}</h1>
-          <span className="rounded-full border border-line bg-surface-4 px-2 py-0.5 text-2xs font-medium tabular-nums text-ink-3 shadow-raise">{cards.length}</span>
-        </div>
-        {!poolOpen && !remoteOpen && !selectedCard && (
-          <div className="work-board-entry-actions">
-            <button type="button" aria-label={t('agent.workPanel.remote.entryBtnAria')} className="work-first-secondary-button" onClick={() => { setRemoteOpen(true); if (!remoteRadar.fetchedAt) void runWorkPanelSyncCycle({ forceRemote: true }); }}>
-              <GitPullRequest size={14} />{t('agent.workPanel.remote.entryBtn')}
-              {remoteRadar.actionableCount > 0 ? <span className="rounded-full bg-primary/15 px-1.5 py-0.5 text-2xs font-semibold tabular-nums text-primary">{remoteRadar.actionableCount}</span> : null}
+          <h1 className="sr-only">{t('agent.kanban.headerTitle')}</h1>
+          <div role="tablist" aria-label={t('agent.workPanel.surfaceTabsAria')} className="inline-flex items-center rounded-lg border border-line bg-surface-2 p-0.5">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSurface === 'my-work'}
+              onClick={() => { setActiveSurface('my-work'); setPoolOpen(false); }}
+              className={`inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-xs font-semibold transition ${activeSurface === 'my-work' ? 'bg-surface-4 text-ink shadow-raise' : 'text-ink-3 hover:text-ink'}`}
+            >
+              <span>{t('agent.kanban.headerTitle')}</span>
+              <span className="rounded-full bg-fill-2 px-1.5 py-0.5 text-2xs font-medium tabular-nums text-ink-2">{boardCards.length}</span>
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSurface === 'triage'}
+              onClick={() => {
+                setActiveSurface('triage');
+                setPoolOpen(false);
+                if (!remoteRadar.fetchedAt) void runWorkPanelSyncCycle({ forceRemote: true });
+              }}
+              className={`inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-xs font-semibold transition ${activeSurface === 'triage' ? 'bg-surface-4 text-ink shadow-raise' : 'text-ink-3 hover:text-ink'}`}
+            >
+              <span>{t('agent.workPanel.triage.tabLabel')}</span>
+              {actionableTriageCount > 0 ? (
+                <span className="rounded-full bg-primary/15 px-1.5 py-0.5 text-2xs font-semibold tabular-nums text-primary">
+                  {actionableTriageCount}
+                </span>
+              ) : null}
+            </button>
+          </div>
+        </div>
+        {!poolOpen && !selectedCard && (
+          <div className="work-board-entry-actions">
             <button type="button" className="work-first-secondary-button" onClick={() => setPoolOpen(true)}><History size={14} />{t('agent.kanban.addExistingSession')}</button>
-            <button type="button" aria-expanded={newWorkOpen} className="work-first-primary-button" onClick={() => showNewWork(!newWorkOpen)}><Plus size={14} />{t('agent.kanban.newWorkBtn')}</button>
+            <button type="button" aria-expanded={newWorkOpen} className="work-first-primary-button" onClick={() => { if (activeSurface !== 'my-work') setActiveSurface('my-work'); showNewWork(!newWorkOpen); }}><Plus size={14} />{t('agent.kanban.newWorkBtn')}</button>
           </div>
         )}
       </header>
@@ -701,25 +730,25 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
         <div ref={boardContent} data-detail-open={Boolean(selectedCard) || undefined} data-view-mode={effectiveLayout} className="work-first-board-content flex min-h-0 flex-1 flex-col">
           {poolOpen ? (
             <div className="min-h-0 flex-1 overflow-auto p-5">
-              <WorkSessionImport scanning={scanningSessions} scanError={sessionSyncError} onRefresh={() => refreshSessions(false)} onSelectWork={(id) => { selectWork(id); setPoolOpen(false); }} onClose={() => setPoolOpen(false)} />
+              <WorkSessionImport scanning={scanningSessions} scanError={sessionSyncError} onRefresh={() => refreshSessions(false)} onSelectWork={(id) => { selectWork(id); setPoolOpen(false); setActiveSurface('my-work'); }} onClose={() => setPoolOpen(false)} />
             </div>
-          ) : remoteOpen ? (
-            <div className="min-h-0 flex-1 overflow-auto p-5">
-              <WorkRemoteRadarDrawer summary={remoteRadar} syncing={trackerSyncing} onRefresh={() => void runWorkPanelSyncCycle({ forceRemote: true })} onSelectWork={(id) => { selectWork(id); setRemoteOpen(false); }} onClose={() => setRemoteOpen(false)} />
-            </div>
+          ) : activeSurface === 'triage' ? (
+            <WorkTriageView
+              items={triageItems} openCards={openCommittedCards} remoteSummary={remoteRadar}
+              syncing={trackerSyncing || scanningSessions} triageRunning={triageRunning}
+              onRefresh={() => void runWorkPanelSyncCycle({ forceGit: true, forceRemote: true })}
+              onSelectCard={(id) => { setActiveSurface('my-work'); selectWork(id); }}
+              onPreviewSession={(sess) => setPreviewSession(sess)}
+            />
           ) : (
             <>
-              {!newWorkOpen && (rows.length > 0 || inspectionItems.length > 0) && (
+              {!newWorkOpen && rows.length > 0 && (
                 <WorkInspectionStrip
                   activeCount={activeCount} queuedCount={queuedCount} attentionCount={counts.attention} resultsCount={resultsCount}
-                  waitingExternalCount={counts.waiting_external} syncing={trackerSyncing || scanningSessions} lastSyncedAt={lastSyncedAt}
+                  waitingExternalCount={counts.waiting_external} syncing={trackerSyncing || scanningSessions} preInvestigatingCount={preInvestigatingCount}
                   showFeatured={viewMode === 'kanban' || compactLayout || (waitFilter !== 'all' && waitFilter !== 'attention')}
-                  visibleAttentionIds={new Set(filteredRows.filter((r) => r.group === 'attention').map((r) => r.card.id))}
-                  visibleResultIds={new Set(filteredRows.filter((r) => r.group === 'results').map((r) => r.card.id))}
-                  visibleCardIds={new Set(filteredRows.filter((r) => r.group !== 'history').map((r) => r.card.id))}
                   featured={featured ? { group: featured.group, cardTitle: featured.card.title, verifiedRecord: featured.verifiedRecord, text: featureText, actionLabel: featureAction, onOpen: openFeatured } : null}
-                  inspectionItems={inspectionItems} onRunInspectionAction={(item) => void handleRunInspectionAction(item)}
-                  onDismissInspection={dismissInspection} onSyncNow={() => void runWorkPanelSyncCycle({ forceGit: true, forceRemote: true })}
+                  onSyncNow={() => void runWorkPanelSyncCycle({ forceGit: true, forceRemote: true })}
                   onAskButlerReview={handleAskButlerReview}
                 />
               )}
@@ -790,6 +819,13 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
                   </div>
                 )}
               </div>
+              {!selectedCard && selectedDelegateRefs.length > 0 && (
+                <WorkCardDelegateBar
+                  selectedRefs={selectedDelegateRefs}
+                  onRemoveRef={(id) => setMultiSelectedIds((prev) => prev.filter((item) => item !== id))}
+                  onClearSelection={() => setMultiSelectedIds([])}
+                />
+              )}
             </>
           )}
         </div>

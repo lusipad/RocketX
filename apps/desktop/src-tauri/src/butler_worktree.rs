@@ -665,8 +665,17 @@ pub(crate) fn inspect_workspace_git_sync(
         .ok()
         .filter(|value| !value.is_empty());
 
-    let recent_log =
-        run_git(&canonical_ws, &["log", "-n", "5", "--pretty=format:%h %s"]).unwrap_or_default();
+    let recent_log = run_git(
+        &canonical_ws,
+        &[
+            "log",
+            "-n",
+            "12",
+            "--decorate=short",
+            "--pretty=format:%h%d %cr | %s",
+        ],
+    )
+    .unwrap_or_default();
     let recent_commits = recent_log
         .lines()
         .map(str::trim)

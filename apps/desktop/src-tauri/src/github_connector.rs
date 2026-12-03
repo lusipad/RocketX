@@ -128,6 +128,38 @@ pub struct GitHubPrFailedChecksResult {
     pub failed_checks: Vec<GitHubPrFailedCheckItem>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubPrCheckRunItem {
+    pub id: u64,
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub html_url: Option<String>,
+    pub details_url: Option<String>,
+    pub head_sha: String,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+    pub app_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubPrChecksResult {
+    pub api_base_url: String,
+    pub owner: String,
+    pub repo: String,
+    pub pr_number: u64,
+    pub pr_title: String,
+    pub pr_state: String,
+    pub merged: bool,
+    pub html_url: String,
+    pub head_ref: String,
+    pub head_sha: String,
+    pub total_checks: usize,
+    pub checks: Vec<GitHubPrCheckRunItem>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitHubRadarRepoInput {
@@ -1027,6 +1059,167 @@ pub async fn butler_github_get_pr_failed_checks(
         head_sha,
         total_checks,
         failed_checks,
+    })
+}
+
+#[tauri::command]
+pub async fn butler_github_get_pr_checks(
+    app: tauri::AppHandle,
+    owner: String,
+    repo: String,
+    number: u64,
+) -> Result<GitHubPrChecksResult, String> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let api_base = load_api_base(&data_dir);
+    let owner = validate_repo_segment(&owner, "owner")?;
+    let repo = validate_repo_segment(&repo, "repo")?;
+    if number == 0 {
+        return Err("PR 编号无效".to_string());
+    }
+    let token = resolve_effective_token()?;
+    let client = build_client(token.as_deref())?;
+
+    let pr_resp = client
+        .get(format!("{api_base}/repos/{owner}/{repo}/pulls/{number}"))
+        .send()
+        .await
+        .map_err(|error| format!("读取 PR 信息失败：{error}"))?;
+    if !pr_resp.status().is_success() {
+        return Err(format!("读取 PR 信息失败（HTTP {}）", pr_resp.status()));
+    }
+    let pr_json: serde_json::Value = pr_resp
+        .json()
+        .await
+        .map_err(|error| format!("解析 PR 信息失败：{error}"))?;
+    let pr_title = pr_json
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let pr_state = pr_json
+        .get("state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("open")
+        .to_string();
+    let merged = pr_json
+        .get("merged")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| pr_json.get("merged_at").and_then(|v| v.as_str()).is_some());
+    let html_url = pr_json
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let head_ref = pr_json
+        .pointer("/head/ref")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let head_sha = pr_json
+        .pointer("/head/sha")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if head_sha.is_empty() {
+        return Err("未找到 PR 的 head commit SHA".to_string());
+    }
+
+    let checks_resp = client
+        .get(format!(
+            "{api_base}/repos/{owner}/{repo}/commits/{head_sha}/check-runs?per_page=100"
+        ))
+        .send()
+        .await
+        .map_err(|error| format!("读取 PR Check Runs 失败：{error}"))?;
+    if !checks_resp.status().is_success() {
+        return Err(format!(
+            "读取 PR Check Runs 失败（HTTP {}）",
+            checks_resp.status()
+        ));
+    }
+    let checks_json: serde_json::Value = checks_resp
+        .json()
+        .await
+        .map_err(|error| format!("解析 PR Check Runs 失败：{error}"))?;
+    let runs = checks_json
+        .get("check_runs")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let total_checks = runs.len();
+
+    let mut checks = Vec::with_capacity(runs.len());
+    for run in runs {
+        let Some(id) = run.get("id").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let name = run
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unnamed-check")
+            .to_string();
+        let status = run
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let conclusion = run
+            .get("conclusion")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let run_html_url = run
+            .get("html_url")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let details_url = run
+            .get("details_url")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let run_head_sha = run
+            .get("head_sha")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&head_sha)
+            .to_string();
+        let started_at = run
+            .get("started_at")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let completed_at = run
+            .get("completed_at")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let app_name = run
+            .pointer("/app/name")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+
+        checks.push(GitHubPrCheckRunItem {
+            id,
+            name,
+            status,
+            conclusion,
+            html_url: run_html_url,
+            details_url,
+            head_sha: run_head_sha,
+            started_at,
+            completed_at,
+            app_name,
+        });
+    }
+
+    Ok(GitHubPrChecksResult {
+        api_base_url: api_base,
+        owner,
+        repo,
+        pr_number: number,
+        pr_title,
+        pr_state,
+        merged,
+        html_url,
+        head_ref,
+        head_sha,
+        total_checks,
+        checks,
     })
 }
 

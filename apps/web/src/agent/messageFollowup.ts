@@ -12,6 +12,7 @@ import { decideMessageFollowup, isFollowupModelConfigError } from './messageFoll
 import { readFollowupWorkEvidence, type FollowupWorkEvidence } from './messageFollowupEvidence';
 import { MessageFollowupSourceGone, publishMessageFollowupReply, readMessageFollowupRoom } from './messageFollowupRoom';
 import { followupRecords, hydrateFollowups, isFollowupStorageChange, readRecord, recordKey, saveFollowup, type FollowupRecord } from './messageFollowupRecords';
+import { createWorkAccountGuard } from './workAccountGuard';
 
 const defaults = { read: readMessageFollowupRoom, decide: decideMessageFollowup, publish: publishMessageFollowupReply };
 let drivers = defaults;
@@ -48,10 +49,12 @@ function discussion(room: Awaited<ReturnType<typeof drivers.read>>): RcMessage[]
   return [...byId.values()];
 }
 
-async function fingerprint(messages: RcMessage[], evidence: FollowupWorkEvidence[], answeredQuestionId?: string): Promise<string> {
+async function fingerprint(messages: RcMessage[], evidence: FollowupWorkEvidence[], answeredQuestionId?: string, ownerDecisionChoice?: string): Promise<string> {
   // Reply counts and reactions change on our own posts. Only hash context the model reads.
   const content = messages.map(m => [m._id, m.u._id, m.u.name, m.u.username, m.msg, (m.files ?? (m.file ? [m.file] : [])).map(f => f.name)]);
-  const snapshot = answeredQuestionId ? [content, evidence, answeredQuestionId] : [content, evidence];
+  const snapshot = ownerDecisionChoice
+    ? [content, evidence, answeredQuestionId ?? null, ownerDecisionChoice]
+    : answeredQuestionId ? [content, evidence, answeredQuestionId] : [content, evidence];
   const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(snapshot)));
   return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
 }
@@ -80,7 +83,7 @@ function askOwner(record: FollowupRecord, question: string) {
 
 async function advance(key: string, signal: AbortSignal, retrySetup: boolean) {
   let record = readRecord(key);
-  if (!record || finished(record)) return;
+  if (!record || finished(record) || record.frozen) return;
   if ((record.retryAt ?? 0) > Date.now() && !(retrySetup && record.status === 'needs_setup')) return;
   const { accountScope } = record;
   if (signal.aborted || currentScope() !== accountScope) return;
@@ -89,7 +92,11 @@ async function advance(key: string, signal: AbortSignal, retrySetup: boolean) {
     if (!runtime.aiRuntimeProbing && record.status !== 'needs_setup') saveFollowup({ ...record, status: 'needs_setup' });
     return;
   }
-  const valid = () => !signal.aborted && currentScope() === accountScope && useUI.getState().aiRuntimeProvider !== 'none';
+  const valid = () => {
+    if (signal.aborted || currentScope() !== accountScope || useUI.getState().aiRuntimeProvider === 'none') return false;
+    const latestRec = readRecord(key);
+    return !latestRec?.frozen;
+  };
   if (!valid()) return;
   try {
     const room = await drivers.read(record);
@@ -118,8 +125,14 @@ async function advance(key: string, signal: AbortSignal, retrySetup: boolean) {
       ? ownerReplies.filter(m => !priorOwnerReplies.has(m._id)).map(m => m._id)
       : questionIndex < 0 ? [] : room.replies.slice(questionIndex + 1)
         .filter(m => m.u._id === ownerId && isHumanMessage(m)).map(m => m._id);
-    const answeredQuestionId = ownerReplyIds.length ? question?.id : undefined;
-    const reviewed = await fingerprint(messages, workEvidence, answeredQuestionId);
+    const designatedDecider = question?.deciderId || ownerId;
+    const externalResolution =
+      question?.resolution && question.resolution.answeredBy === designatedDecider
+        ? question.resolution
+        : undefined;
+    const ownerDecisionChoice = externalResolution?.answer;
+    const answeredQuestionId = (ownerReplyIds.length || ownerDecisionChoice) ? question?.id : undefined;
+    const reviewed = await fingerprint(messages, workEvidence, answeredQuestionId, ownerDecisionChoice);
     if (!valid()) return;
     const pendingId = record.pending?.id;
     if (record.pending && record.pending.reviewed !== reviewed &&
@@ -130,7 +143,7 @@ async function advance(key: string, signal: AbortSignal, retrySetup: boolean) {
     }
     if (!record.pending) {
       if (question) {
-        if ((priorOwnerReplies || questionIndex >= 0) && ownerReplyIds.length === 0) {
+        if ((priorOwnerReplies || questionIndex >= 0) && ownerReplyIds.length === 0 && !ownerDecisionChoice) {
           if (record.status !== 'decision') saveFollowup({ ...record, status: 'decision', attempts: 0, retryAt: 0 });
           return;
         }
@@ -140,14 +153,22 @@ async function advance(key: string, signal: AbortSignal, retrySetup: boolean) {
         if (record.status === 'retrying' || record.status === 'needs_setup') saveFollowup({ ...record, status: 'following', attempts: 0, retryAt: 0 });
         return;
       }
-      const next = await drivers.decide({ source: room.source, messages, workEvidence, previousQuestion: question?.text, ownerReplyIds, ownerId }, signal);
+      const next = await drivers.decide({
+        source: room.source,
+        messages,
+        workEvidence,
+        previousQuestion: question?.text,
+        ownerReplyIds,
+        ownerDecisionChoice,
+        ownerId,
+      }, signal);
       if (!valid()) return;
       if (next.kind === 'wait' || (next.kind === 'decision' && next.text === record.question?.text)) {
         saveFollowup({ ...record, reviewed, status: 'following', attempts: 0, retryAt: 0 });
         return;
       }
       // Discard an answer to an outdated snapshot. The next pass will inspect the new replies.
-      const latest = await fingerprint(discussion(await drivers.read(record)), readFollowupWorkEvidence(record), answeredQuestionId);
+      const latest = await fingerprint(discussion(await drivers.read(record)), readFollowupWorkEvidence(record), answeredQuestionId, ownerDecisionChoice);
       if (!valid()) return;
       if (latest !== reviewed) return 'changed';
       const links = [...new Set(next.evidenceIds)].map((id, i) => {
@@ -163,14 +184,36 @@ async function advance(key: string, signal: AbortSignal, retrySetup: boolean) {
       saveFollowup(record);
     }
     const pending = record.pending!;
+    if (!valid()) return;
     await drivers.publish(record, pending.id, pending.text);
     if (!valid()) return;
     if (pending.question) {
-      const question = { id: pending.id, text: pending.question, priorOwnerReplyIds: pending.priorOwnerReplyIds };
-      saveFollowup({ ...record, status: 'decision', question, reviewed: pending.reviewed, pending: undefined, retryAt: 0, attempts: 0 });
-      askOwner(record, question.text);
+      const nextQuestion = {
+        id: pending.id,
+        text: pending.question,
+        priorOwnerReplyIds: pending.priorOwnerReplyIds,
+        deciderId: ownerId,
+      };
+      saveFollowup({ ...record, status: 'decision', question: nextQuestion, reviewed: pending.reviewed, pending: undefined, retryAt: 0, attempts: 0, updatedAt: Date.now() });
+      askOwner(record, nextQuestion.text);
     } else {
-      saveFollowup({ ...record, status: 'done', reviewed: undefined, question: undefined, pending: undefined, retryAt: 0, attempts: 0 });
+      saveFollowup({
+        ...record,
+        status: 'done',
+        reviewed: undefined,
+        question: undefined,
+        pending: undefined,
+        deliveredReceipt: {
+          messageId: pending.id,
+          rid: record.rid,
+          rootId: record.rootId,
+          deliveredAt: Date.now(),
+          text: pending.text,
+        },
+        retryAt: 0,
+        attempts: 0,
+        updatedAt: Date.now(),
+      });
     }
   } catch (error) {
     if (!valid()) return;
@@ -227,8 +270,10 @@ export async function startMessageFollowup(message: RcMessage): Promise<'started
     if (accountScope !== currentScope()) throw new Error(t('nav.butlerAccount.switchedCanceled'));
     const prior = readRecord(key);
     if (prior?.status === 'done') return 'done' as const;
+    const preview = (message.msg || '').trim().slice(0, 140) || undefined;
     const record: FollowupRecord = prior && prior.status !== 'unavailable'
-      ? { ...prior, retryAt: 0 } : { ...source, status: 'following' };
+      ? { ...prior, retryAt: 0, sourcePreview: prior.sourcePreview ?? preview, updatedAt: Date.now() }
+      : { ...source, status: 'following', sourcePreview: preview, updatedAt: Date.now() };
     saveFollowup(record);
     void processRecord(record);
     return prior && prior.status !== 'unavailable' ? 'following' as const : 'started' as const;
@@ -239,6 +284,52 @@ export async function refreshMessageFollowups(): Promise<void> {
   const scope = currentScope();
   for (const record of followupRecords()) {
     if (record.accountScope === scope && !finished(record)) await processRecord(record);
+  }
+}
+
+/**
+ * Explicitly binds a delegated group message to an existing work card on user confirmation
+ * so verified ADO builds, GitHub checks, and versioned client retest records on that card
+ * feed directly into the original thread delivery without leaking private work cards.
+ */
+export async function linkFollowupMessageToWorkCard(
+  message: Pick<RcMessage, '_id' | 'rid' | 'msg'>,
+  cardId: string,
+): Promise<void> {
+  const guard = createWorkAccountGuard();
+  guard.assertCurrent();
+  const scope = currentScope();
+  if (!scope || scope !== guard.scope || !message._id || !message.rid) {
+    throw new Error(t('butler.followup.invalidSource'));
+  }
+  const ledger = useWorkLedger.getState();
+  const card = ledger.cards.find((item) => item.id === cardId);
+  if (!card) throw new Error('工作卡片不存在，无法关联群消息。');
+  if (card.rid && card.rid !== message.rid) {
+    throw new Error('该工作卡片已绑定到其他群聊，不能跨群共享。');
+  }
+
+  if (card.state.visibility !== 'room_shared') {
+    await ledger.updateCard(cardId, { visibility: 'room_shared' });
+    guard.assertCurrent();
+  }
+  await useWorkLedger.getState().upsertLink({
+    todoId: cardId,
+    kind: 'message',
+    externalId: message._id,
+    project: card.state.projectKey,
+    repo: null,
+    rid: message.rid,
+    headSha: null,
+    title: (message.msg || card.title).slice(0, 120),
+    webUrl: null,
+    stateSnapshot: 'followup_bound',
+  });
+
+  const key = recordKey({ accountScope: scope, rid: message.rid, sourceId: message._id, rootId: message._id });
+  const existingFollowup = readRecord(key);
+  if (existingFollowup) {
+    saveFollowup({ ...existingFollowup, linkedCardId: cardId, updatedAt: Date.now() });
   }
 }
 

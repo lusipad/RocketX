@@ -128,11 +128,11 @@ test('一级「工作」入口一键直达：默认紧凑列表、简短一两�
   await expect(payRow).toContainText('fix/idempotent-callback');
   await expect(payRow).toContainText('4 处未提交');
 
-  // 4. 验证顶部 AI 主动巡检栏识别停滞工作，支持一键转为「待验收」
-  const inspectionList = page.getByRole('list', { name: 'AI 主动工作巡检建议' });
-  await expect(inspectionList).toContainText('「清理历史日志归档任务」已停滞');
-  await inspectionList.getByRole('button', { name: '转为待验收' }).click();
-  await expect(page.getByRole('region', { name: '结果待看', exact: true })).toContainText('清理历史日志归档任务');
+  // 4. 验证顶部轻量「管家简报」呈现在推进统计与巡检入口，且闲置数小时的任务不会误报停滞噪音条
+  const briefRegion = page.getByRole('region', { name: '管家简报' });
+  await expect(briefRegion).toBeVisible();
+  await expect(briefRegion.getByRole('button', { name: 'AI 巡检分析' })).toBeVisible();
+  await expect(page.getByText('「清理历史日志归档任务」已停滞')).toHaveCount(0);
 
   // 5. 验证行内直接点击状态胶囊修改状态，并支持一键勾选完成（即使是有验收条件的受跟进卡片）
   await payRow.getByRole('button', { name: /修改「重构支付回调幂等校验」状态/ }).click();

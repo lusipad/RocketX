@@ -316,12 +316,24 @@ test('后台自动跟踪与主动巡检：自动纳管近期活跃会话、同�
           roomName: '研发群',
           author: 'alice',
           excerpt: '周五前补齐压测报告',
-          due: '2020-01-01',
+          due: '2026-11-30',
           done: false,
           createdAt: now - 24 * HOUR,
         },
       ],
-      gitBriefs: view.gitBriefs,
+      gitBriefs: {
+        ...view.gitBriefs,
+        'd:/repos/old-worktree': {
+          workspaceRoot: 'D:/Repos/old-worktree',
+          branch: 'wt/legacy',
+          dirtyCount: 5,
+          ahead: 0,
+          behind: 0,
+          headSha: '99999999',
+          isWorktree: true,
+          updatedAt: now,
+        },
+      },
       dismissedIds: view.dismissedInspectionIds,
       todayKey: '2026-12-01',
       now,
@@ -348,7 +360,8 @@ test('后台自动跟踪与主动巡检：自动纳管近期活跃会话、同�
     });
 
     assert.ok(findings.some((f) => f.kind === 'uncommitted_changes' && f.title.includes('BuildTools')));
-    assert.ok(findings.some((f) => f.kind === 'stalled_work' && f.cardId === stalledCard.id));
+    assert.ok(!findings.some((f) => f.title.includes('old-worktree')), '未绑卡的旧 Worktree 脏文件不得误报');
+    assert.ok(!findings.some((f) => f.kind === 'stalled_work'), '闲置数小时的卡片不得机械误报已停滞');
     assert.ok(findings.some((f) => f.kind === 'untracked_activity' && f.primaryAction === 'open_todos'));
   } finally {
     restore();

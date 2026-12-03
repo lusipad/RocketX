@@ -32,6 +32,7 @@ import { todayKey } from '../stores/todos';
 import { useWorkbench } from '../stores/workbench';
 import { useWorkLedger } from '../stores/workLedger';
 import { useWorkPanelView } from '../stores/workPanelView';
+import { createWorkAccountGuard } from './workAccountGuard';
 
 export const REMOTE_RADAR_THROTTLE_MS = 120_000;
 
@@ -85,8 +86,12 @@ export function resetWorkRemoteRadarForTests(): void {
   customDrivers = null;
 }
 
-function getDrivers(): WorkRemoteRadarDrivers {
+export function getWorkRemoteRadarDrivers(): WorkRemoteRadarDrivers {
   return customDrivers ? { ...DEFAULT_DRIVERS, ...customDrivers } : DEFAULT_DRIVERS;
+}
+
+function getDrivers(): WorkRemoteRadarDrivers {
+  return getWorkRemoteRadarDrivers();
 }
 
 function collectKnownWorkspaceRoots(accountScope: string): string[] {
@@ -144,18 +149,19 @@ export async function pollRemoteWorkSources(
   accountScope = resolveButlerAccountScope(),
   force = false,
 ): Promise<void> {
-  const initialLiveScope = resolveButlerAccountScope();
+  const guard = createWorkAccountGuard(accountScope);
+  if (!guard.isCurrent()) return;
   const now = Date.now();
-  const lastAt = lastRemotePolledAtByScope.get(accountScope) ?? 0;
+  const lastAt = lastRemotePolledAtByScope.get(guard.scope) ?? 0;
   if (!force && now - lastAt < REMOTE_RADAR_THROTTLE_MS) {
     return;
   }
-  lastRemotePolledAtByScope.set(accountScope, now);
+  lastRemotePolledAtByScope.set(guard.scope, now);
 
   const drivers = getDrivers();
   const wbConfig = useWorkbench.getState().config;
   const ledger = useWorkLedger.getState();
-  const workspaceRoots = collectKnownWorkspaceRoots(accountScope);
+  const workspaceRoots = collectKnownWorkspaceRoots(guard.scope);
   const explicitRepos = extractExplicitGitHubReposFromLedger(ledger.cards, ledger.links);
 
   const adoTask = wbConfig?.adoBase
@@ -166,7 +172,7 @@ export async function pollRemoteWorkSources(
     ? drivers
         .fetchGithubRadar({ workspaceRoots, explicitRepos })
         .then((snapshot) => {
-          if (resolveButlerAccountScope() === initialLiveScope) {
+          if (guard.isCurrent()) {
             useWorkPanelView.getState().setGithubRadar(snapshot);
           }
         })
@@ -183,10 +189,11 @@ export async function pollRemoteWorkSources(
 export async function reconcileRemoteLinkedCards(
   accountScope = resolveButlerAccountScope(),
 ): Promise<number> {
-  const initialLiveScope = resolveButlerAccountScope();
+  const guard = createWorkAccountGuard(accountScope);
+  if (!guard.isCurrent()) return 0;
   const viewState = useWorkPanelView.getState();
-  if (viewState.scope !== accountScope) {
-    viewState.hydrateScope(accountScope);
+  if (viewState.scope !== guard.scope) {
+    viewState.hydrateScope(guard.scope);
   }
   const overrides = useWorkPanelView.getState().manualOverrides;
   const summary = readCurrentRemoteRadarSummary();
@@ -194,6 +201,7 @@ export async function reconcileRemoteLinkedCards(
   let updated = 0;
 
   for (const card of ledger.cards) {
+    if (!guard.isCurrent()) break;
     if (card.done || card.state.stage === 'done') continue;
     if (card.state.waitState === 'paused' || card.state.waitState === 'canceled') continue;
     if (overrides[card.id]) continue;
@@ -204,13 +212,13 @@ export async function reconcileRemoteLinkedCards(
     const hasRunning = ledger.sessions.some(
       (s) =>
         s.todoId === card.id &&
-        (!s.accountScope || s.accountScope === accountScope) &&
+        (!s.accountScope || s.accountScope === guard.scope) &&
         s.runtimeStatus === 'running',
     );
     if (hasRunning) continue;
 
     if (card.state.stage === 'in_progress' || card.state.stage === 'ready' || card.state.stage === 'triage') {
-      if (resolveButlerAccountScope() !== initialLiveScope) break;
+      if (!guard.isCurrent()) break;
       const res = await useWorkLedger.getState().moveCardStage(card.id, 'verifying');
       if (res.ok) updated += 1;
     }
@@ -219,9 +227,91 @@ export async function reconcileRemoteLinkedCards(
   return updated;
 }
 
+export async function attachRemoteCandidateToCard(
+  candidate: RemoteWorkItemCandidate,
+  cardId: string,
+): Promise<void> {
+  const guard = createWorkAccountGuard();
+  guard.assertCurrent();
+  const ledger = useWorkLedger.getState();
+  const card = ledger.cards.find((c) => c.id === cardId);
+  if (!card) return;
+
+  if (candidate.provider === 'ado') {
+    const linkKind =
+      candidate.kind === 'work_item'
+        ? 'ado_work_item'
+        : candidate.kind === 'ci_build'
+          ? 'ci_build'
+          : 'ado_pr';
+    await ledger.upsertLink({
+      todoId: cardId,
+      kind: linkKind,
+      externalId: String(candidate.number),
+      project: candidate.owner ?? candidate.projectOrRepo,
+      repo: candidate.repoName,
+      rid: card.rid,
+      headSha: candidate.headSha,
+      title: candidate.title,
+      webUrl: candidate.webUrl || null,
+      stateSnapshot: candidate.state,
+    });
+  } else {
+    await ledger.upsertLink({
+      todoId: cardId,
+      kind: 'kanban_card',
+      externalId: candidate.externalId,
+      project: candidate.projectOrRepo,
+      repo: candidate.repoName,
+      rid: card.rid,
+      headSha: candidate.headSha,
+      title: candidate.title,
+      webUrl: candidate.webUrl || null,
+      stateSnapshot: `github_${candidate.kind}:${candidate.state}`,
+    });
+  }
+  guard.assertCurrent();
+
+  if (candidate.branch) {
+    await useWorkLedger.getState().upsertLink({
+      todoId: cardId,
+      kind: 'git_branch',
+      externalId: candidate.branch,
+      project: candidate.projectOrRepo,
+      repo: candidate.repoName ?? candidate.workspaceRoot,
+      rid: card.rid,
+      headSha: candidate.headSha,
+      title: candidate.branch,
+      webUrl: candidate.webUrl || null,
+      stateSnapshot: candidate.state,
+    });
+    guard.assertCurrent();
+  }
+
+  const hasWorkspaceLink = useWorkLedger.getState().links.some(
+    (l) => l.todoId === cardId && l.kind === 'kanban_card' && l.stateSnapshot === 'workspace',
+  );
+  if (candidate.workspaceRoot && !hasWorkspaceLink) {
+    await useWorkLedger.getState().upsertLink({
+      todoId: cardId,
+      kind: 'kanban_card',
+      externalId: cardId,
+      project: candidate.projectOrRepo,
+      repo: candidate.workspaceRoot,
+      rid: card.rid,
+      headSha: candidate.headSha,
+      title: t('agent.kanban.linkTitleWorkspace'),
+      webUrl: null,
+      stateSnapshot: 'workspace',
+    });
+  }
+}
+
 export async function importRemoteCandidateToWorkCard(
   candidate: RemoteWorkItemCandidate,
 ): Promise<NativeWorkCard> {
+  const guard = createWorkAccountGuard();
+  guard.assertCurrent();
   const ledger = useWorkLedger.getState();
   if (candidate.linkedCardId) {
     const existing = ledger.cards.find((c) => c.id === candidate.linkedCardId);
@@ -252,6 +342,7 @@ export async function importRemoteCandidateToWorkCard(
         : {}),
     projectKey: candidate.projectOrRepo,
   });
+  guard.assertCurrent();
 
   if (candidate.provider === 'ado') {
     const linkKind =
@@ -286,6 +377,7 @@ export async function importRemoteCandidateToWorkCard(
       stateSnapshot: `github_${candidate.kind}:${candidate.state}`,
     });
   }
+  guard.assertCurrent();
 
   if (candidate.workspaceRoot) {
     await useWorkLedger.getState().upsertLink({
@@ -312,6 +404,8 @@ function fenceUntrustedJson(payload: unknown): string {
 export async function analyzeRemoteCandidateWithButler(
   candidate: RemoteWorkItemCandidate,
 ): Promise<void> {
+  const guard = createWorkAccountGuard();
+  guard.assertCurrent();
   const drivers = getDrivers();
   const taskTitle = `${candidate.provider === 'ado' ? 'ADO' : 'GitHub'} ${candidate.displayRef} · ${candidate.title}`.slice(
     0,
@@ -332,11 +426,13 @@ export async function analyzeRemoteCandidateWithButler(
         repo: candidate.repoName,
         number: candidate.number,
       });
+      guard.assertCurrent();
       if (checks.failedChecks.length > 0) {
         await drivers.handoffToButler(buildPrChecksFixPrompt(checks), taskTitle);
         return;
       }
-    } catch {
+    } catch (error) {
+      if (!guard.isCurrent()) throw error;
       // Fall through to PR diff analysis if check logs endpoint fails
     }
   }
@@ -361,6 +457,7 @@ export async function analyzeRemoteCandidateWithButler(
     } catch {
       diffSnippet = '';
     }
+    guard.assertCurrent();
 
     const prompt = [
       t('agent.workPanel.remote.promptReviewPrIntro', {
@@ -410,6 +507,7 @@ export async function analyzeRemoteCandidateWithButler(
     } catch {
       detail = null;
     }
+    guard.assertCurrent();
     const prompt = [
       t('agent.workPanel.remote.promptAnalyzeItemIntro', {
         source: `GitHub ${candidate.projectOrRepo} ${candidate.displayRef}`,
@@ -472,6 +570,7 @@ export async function analyzeRemoteCandidateWithButler(
       extraAdoContext = {};
     }
   }
+  guard.assertCurrent();
 
   const prompt = [
     t('agent.workPanel.remote.promptAnalyzeItemIntro', {

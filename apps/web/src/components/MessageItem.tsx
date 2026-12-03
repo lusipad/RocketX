@@ -87,6 +87,7 @@ import CreateDiscussionDialog from './CreateDiscussionDialog';
 import { findQuoteImage, quoteAttachmentText } from '../lib/messageQuote';
 import { codexSkillGateway } from '../agent/codexSkillGateway';
 import { useMessageFollowupStatus } from '../agent/messageFollowupRecords';
+import MessageFollowupInlineBar from './MessageFollowupInlineBar';
 import { askButlerAboutMessages } from '../kernel/butler';
 import {
   parseSharedSkillFromMessage,
@@ -1888,29 +1889,15 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
           </span>
         )}
 
-        {followupStatus === 'needs_setup' ? (
-          <button
-            type="button"
-            onClick={(event) => {
-              event.stopPropagation();
-              setModule('settings', features.mode === 'performance' ? 'desktop' : 'ai');
-            }}
-            className="mt-1 text-xs text-primary hover:underline"
-          >
-            {t('chat.message.butlerFollowupStatus.needs_setup')}
-          </button>
-        ) : followupStatus && (inThread || selectMode || followupStatus === 'unavailable' ? (
-          <span className="mt-1 text-xs text-ink-3">{t(`chat.message.butlerFollowupStatus.${followupStatus}`)}</span>
-        ) : (
-          <button
-            onClick={() => void openThread(message.tmid || message._id)}
-            className="mt-1 flex items-center gap-1 text-xs text-primary hover:underline"
-          >
-            <Bot size={14} />
-            {t(`chat.message.butlerFollowupStatus.${followupStatus}`)}
-            {message.tcount ? ` · ${tp(message.tcount, 'chat.message.threadRepliesOne', 'chat.message.threadRepliesOther')}` : null}
-          </button>
-        ))}
+        {followupStatus ? (
+          <MessageFollowupInlineBar
+            message={message}
+            inThread={inThread}
+            selectMode={selectMode}
+            settingsSection={features.mode === 'performance' ? 'desktop' : 'ai'}
+            onOpenThread={(rootId) => void openThread(rootId)}
+          />
+        ) : null}
 
         {(!followupStatus || followupStatus === 'needs_setup') && !inThread && message.tcount ? (
           <button

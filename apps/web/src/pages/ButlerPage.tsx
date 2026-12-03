@@ -7,6 +7,7 @@ import AcpWorkspaceSurface from '../components/AcpWorkspaceSurface';
 import AppCloseSurvivalBridge from '../components/AppCloseSurvivalBridge';
 import BotWakeupBridge from '../components/BotWakeupBridge';
 import ButlerAssistantCenter from '../components/ButlerAssistantCenter';
+import ButlerAwayDigestCard from '../components/ButlerAwayDigestCard';
 import ButlerConversation from '../components/ButlerConversation';
 import ButlerConversationBrief, { type ConversationWorkTarget } from '../components/ButlerConversationBrief';
 import ButlerConversationHistory from '../components/ButlerConversationHistory';
@@ -232,7 +233,13 @@ export default function ButlerPage() {
         ) : aiRuntimeProbing ? (
           <ManagedSurface>{workBrief}<AiProbingSurface /></ManagedSurface>
         ) : aiRuntimeProvider === 'none' ? (
-          <ManagedSurface>{workBrief}<AiDisabledSurface /></ManagedSurface>
+          <ManagedSurface>
+            {workBrief}
+            <div className="mx-auto w-full max-w-2xl px-4 pt-3">
+              <ButlerAwayDigestCard />
+            </div>
+            <AiDisabledSurface />
+          </ManagedSurface>
         ) : (
           <section aria-label={t('butler.page.tasksAria')} className="butler-task-surface">
             <div className="butler-task-content">

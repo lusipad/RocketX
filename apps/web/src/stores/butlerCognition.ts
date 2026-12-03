@@ -12,6 +12,7 @@ import {
   type PrWatchIncomingEvent,
 } from '../lib/prWatchpoint';
 import { resolveButlerAccountScope, useButlerMemory } from './butlerMemory';
+import { useWorkPanelView } from './workPanelView';
 import { useButlerSkills } from './butlerSkills';
 import { useCodexWorkspace } from './codexWorkspace';
 import { usePrefs } from './prefs';
@@ -800,6 +801,7 @@ export const useButlerCognition = create<ButlerCognitionState>((set, get) => ({
     const hasMaterial =
       state.observations.length > 0
       || state.insights.length > 0
+      || useWorkPanelView.getState().episodicMemory.length > 0
       || useButlerMemory.getState().memories.length > 0;
     if (!hasMaterial) return false;
     await get().runDreamNow(now, 'auto');

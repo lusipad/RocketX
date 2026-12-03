@@ -51,6 +51,7 @@ import WorkflowReportCard from './WorkflowReportCard';
 import WorkSessionHistoryPreview from './WorkSessionHistoryPreview';
 import NativeCodexWorkScene from './NativeCodexWorkScene';
 import WorkDiffDrawer from './WorkDiffDrawer';
+import WorkPreparedDraftBanner from './WorkPreparedDraftBanner';
 import ButlerTerminalDrawer from './ButlerTerminalDrawer';
 import WorkCardPortalExecutionSettings, {
   WAIT_STATE_LABELS,
@@ -483,7 +484,8 @@ export default function WorkCardPortal({ card, onClose, onSelectWork, layout = '
   };
 
   const manualOverride = useWorkPanelView((state) => state.manualOverrides[card.id]);
-  const portalHasAttention = ['waiting_input', 'waiting_approval', 'blocked'].includes(card.state.waitState) || pendingDecisions.length > 0;
+  const hasBlockerDraft = useWorkPanelView((state) => { const b = state.preparedBriefs[card.id]; return Boolean(b && !b.dismissedAt && !b.dispatchedAt && b.anomaly !== 'kickoff' && !card.done); });
+  const portalHasAttention = ['waiting_input', 'waiting_approval', 'blocked'].includes(card.state.waitState) || pendingDecisions.length > 0 || (hasBlockerDraft && !manualOverride && card.state.waitState !== 'paused');
   const portalIsStopped = primarySession?.runtimeStatus === 'interrupted' || primarySession?.runtimeStatus === 'stopped';
   const portalQuickStatus = resolveQuickStatusFromCard(card, { hasLiveRunning: canStopExecution || primarySession?.runtimeStatus === 'running', hasAttention: portalHasAttention, isStopped: portalIsStopped, isManualLocked: Boolean(manualOverride) });
 
@@ -580,6 +582,7 @@ export default function WorkCardPortal({ card, onClose, onSelectWork, layout = '
         {!['briefing', 'evidence'].includes(activeTab) && <span className="py-2 text-primary">{t({ sessions: 'agent.portal.subtabSessions', timeline: 'agent.portal.subtabTimeline', report: 'agent.portal.subtabReport', settings: 'agent.portal.moreSettings' }[activeTab as 'sessions' | 'timeline' | 'report' | 'settings'] as MessageKey)}</span>}
       </div>
 
+      <WorkPreparedDraftBanner card={card} />
       {/* Portal 内容滚动区 */}
       <div ref={contentArea} className={`work-first-detail-body flex-1 text-xs ${nativePage ? '' : 'space-y-4 overflow-y-auto p-4'}`}>
         {actionError && <div role="alert" className="rounded border border-danger/30 bg-danger/10 p-2 text-danger">{actionError}</div>}

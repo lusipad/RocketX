@@ -13,16 +13,21 @@ import { useSharedAgent } from '../stores/sharedAgent';
 import { useWorkLedger } from '../stores/workLedger';
 import { useWorkPanelView } from '../stores/workPanelView';
 import { observeWorkArtifacts } from './workArtifacts';
+import { createWorkAccountGuard } from './workAccountGuard';
 import { evaluateCardCompletionGate, isFollowedWork } from './workCoordinator';
 import {
+  resetWorkIntelligenceForTests,
+  runWorkIntelligencePipeline,
+} from './workIntelligenceRuntime';
+import { recordCompletedWorkLongTermMemory } from './workMemoryBridge';
+import {
   pollRemoteWorkSources,
-  reconcileRemoteLinkedCards,
+  readCurrentRemoteRadarSummary,
   resetWorkRemoteRadarForTests,
 } from './workRemoteRadar';
 import {
-  AUTO_BOARDED_SESSIONS_STORAGE_KEY,
+  bindWorkSessionToCard,
   getSuperAgentRuntimeDrivers,
-  promoteWorkSessionToCard,
   syncLiveSessionsIntoLedger,
 } from './superAgentBridge';
 
@@ -31,7 +36,7 @@ const BACKGROUND_HEARTBEAT_MS = 30_000;
 const MAX_GIT_WORKSPACES_PER_CYCLE = 6;
 
 const lastGitInspectedAt = new Map<string, number>();
-let syncInFlight: Promise<void> | null = null;
+let syncInFlight: { scope: string; promise: Promise<void> } | null = null;
 
 function currentActorId(): string {
   const user = useAuth.getState().user;
@@ -44,9 +49,11 @@ function currentActorId(): string {
  */
 export async function manualTransitionWorkCard(
   cardId: string,
-  target: WorkQuickStatusKey | 'unlock_auto',
+  target: WorkQuickStatusKey | 'unlock_auto' | 'archive_remove',
 ): Promise<void> {
-  const scope = resolveButlerAccountScope();
+  const guard = createWorkAccountGuard();
+  guard.assertCurrent();
+  const scope = guard.scope;
   useWorkPanelView.getState().hydrateScope(scope);
   const ledger = useWorkLedger.getState();
   const card = ledger.cards.find((item) => item.id === cardId);
@@ -57,11 +64,59 @@ export async function manualTransitionWorkCard(
     return;
   }
 
+  if (target === 'archive_remove') {
+    const boundSessions = ledger.sessions.filter((s) => s.todoId === cardId);
+    for (const sess of boundSessions) {
+      if (!guard.isCurrent()) return;
+      useWorkPanelView.getState().recordEpisodicDecision(
+        {
+          kind: 'declined_triage',
+          targetKey: `session:${sess.id}`,
+          title: sess.title || card.title,
+          reason: 'Removed from My Work by user',
+        },
+        scope,
+      );
+      await bindWorkSessionToCard(sess.id, null).catch(() => undefined);
+    }
+    guard.assertCurrent();
+    const updated = await ledger.updateCard(cardId, {
+      waitState: 'canceled',
+      waitReason: t('agent.portal.userCanceledFollowReason'),
+    });
+    if (!guard.isCurrent()) return;
+    useWorkPanelView.getState().setManualOverride(
+      cardId,
+      { stage: updated.state.stage, waitState: 'canceled', lockedAt: Date.now() },
+      scope,
+    );
+    useWorkPanelView.getState().recordEpisodicDecision(
+      {
+        kind: 'declined_triage',
+        targetKey: `card:${cardId}`,
+        title: card.title,
+        reason: 'Removed from My Work by user',
+      },
+      scope,
+    );
+    return;
+  }
+
   if (target === 'paused') {
     const updated = await ledger.pauseCardAutomation(cardId, t('agent.superAgent.manualPauseReason'));
+    if (!guard.isCurrent()) return;
     useWorkPanelView.getState().setManualOverride(
       cardId,
       { stage: updated.state.stage, waitState: 'paused', lockedAt: Date.now() },
+      scope,
+    );
+    useWorkPanelView.getState().recordEpisodicDecision(
+      {
+        kind: 'paused_card',
+        targetKey: `card:${cardId}`,
+        title: updated.title,
+        projectOrRepo: updated.state.projectKey ?? updated.adoProject ?? null,
+      },
       scope,
     );
     return;
@@ -69,6 +124,7 @@ export async function manualTransitionWorkCard(
 
   if (target === 'done') {
     await observeWorkArtifacts(cardId).catch(() => undefined);
+    guard.assertCurrent();
     let fresh = useWorkLedger.getState().cards.find((item) => item.id === cardId) ?? card;
 
     if (fresh.state.waitState !== 'none') {
@@ -76,7 +132,31 @@ export async function manualTransitionWorkCard(
         waitState: 'none',
         waitReason: null,
       });
+      guard.assertCurrent();
     }
+
+    const notifyCompletedMemory = (doneCard: typeof fresh) => {
+      if (!guard.isCurrent()) return;
+      const state = useWorkLedger.getState();
+      const view = useWorkPanelView.getState();
+      const root =
+        state.sessions.find((s) => s.todoId === cardId && s.workspaceRoot)?.workspaceRoot ??
+        state.links.find(
+          (l) => l.todoId === cardId && l.kind === 'kanban_card' && l.stateSnapshot === 'workspace',
+        )?.repo ??
+        null;
+      const outcomeNote =
+        view.customSummaries[cardId] ??
+        view.cardCompletionNotes[cardId] ??
+        state.evidences.find((e) => e.todoId === cardId && !e.stale)?.summary ??
+        null;
+      void recordCompletedWorkLongTermMemory({
+        card: doneCard,
+        outcomeNote,
+        workspaceRoot: root,
+        accountScope: scope,
+      });
+    };
 
     const gate = evaluateCardCompletionGate(fresh, useWorkLedger.getState().evidences, true);
     if (gate.canMarkDone) {
@@ -87,11 +167,17 @@ export async function manualTransitionWorkCard(
         expectedRequirementsVersion: fresh.state.requirementsVersion ?? 0,
         expectedContentVersion: fresh.state.contentVersion ?? 0,
       });
+      if (!guard.isCurrent()) return;
       useWorkPanelView.getState().setManualOverride(
         cardId,
         { stage: updated.state.stage, waitState: 'none', lockedAt: Date.now() },
         scope,
       );
+      useWorkPanelView.getState().recordEpisodicDecision(
+        { kind: 'completed_card', targetKey: `card:${cardId}`, title: updated.title },
+        scope,
+      );
+      notifyCompletedMemory(updated);
       return;
     }
 
@@ -105,6 +191,7 @@ export async function manualTransitionWorkCard(
           goal: ensuredGoal,
           acceptance: ensuredAcceptance,
         });
+        guard.assertCurrent();
       }
       const updated = await useWorkLedger.getState().acceptWork(cardId, {
         actorId: currentActorId(),
@@ -112,11 +199,17 @@ export async function manualTransitionWorkCard(
         requirementsVersion: fresh.state.requirementsVersion ?? 1,
         contentVersion: fresh.state.contentVersion ?? 0,
       });
+      if (!guard.isCurrent()) return;
       useWorkPanelView.getState().setManualOverride(
         cardId,
         { stage: updated.state.stage, waitState: 'none', lockedAt: Date.now() },
         scope,
       );
+      useWorkPanelView.getState().recordEpisodicDecision(
+        { kind: 'completed_card', targetKey: `card:${cardId}`, title: updated.title },
+        scope,
+      );
+      notifyCompletedMemory(updated);
       return;
     }
 
@@ -125,11 +218,17 @@ export async function manualTransitionWorkCard(
       waitState: 'none',
       waitReason: null,
     });
+    if (!guard.isCurrent()) return;
     useWorkPanelView.getState().setManualOverride(
       cardId,
       { stage: updated.state.stage, waitState: 'none', lockedAt: Date.now() },
       scope,
     );
+    useWorkPanelView.getState().recordEpisodicDecision(
+      { kind: 'completed_card', targetKey: `card:${cardId}`, title: updated.title },
+      scope,
+    );
+    notifyCompletedMemory(updated);
     return;
   }
 
@@ -144,6 +243,7 @@ export async function manualTransitionWorkCard(
     stage,
     ...(clearWait ? { waitState: 'none', waitReason: null } : {}),
   });
+  if (!guard.isCurrent()) return;
 
   useWorkPanelView.getState().setManualOverride(
     cardId,
@@ -157,21 +257,26 @@ export async function manualTransitionWorkCard(
  * that do not carry a user manual status lock.
  */
 export async function reconcileAutoTrackedCardStages(accountScope = resolveButlerAccountScope()): Promise<number> {
+  const guard = createWorkAccountGuard(accountScope);
+  if (!guard.isCurrent()) return 0;
   const viewState = useWorkPanelView.getState();
-  if (viewState.scope !== accountScope) {
-    viewState.hydrateScope(accountScope);
+  if (viewState.scope !== guard.scope) {
+    viewState.hydrateScope(guard.scope);
   }
   const overrides = useWorkPanelView.getState().manualOverrides;
+  const remotePulses = readCurrentRemoteRadarSummary().cardPulses;
   const ledger = useWorkLedger.getState();
   let updatedCount = 0;
 
   for (const card of ledger.cards) {
+    if (!guard.isCurrent()) break;
     if (card.done || card.state.stage === 'done') continue;
     if (card.state.waitState === 'paused' || card.state.waitState === 'canceled') continue;
     if (overrides[card.id]) continue;
+    const remoteHasBlocker = Boolean(remotePulses[card.id]?.attention);
 
     const cardSessions = ledger.sessions.filter(
-      (s) => s.todoId === card.id && (!s.accountScope || s.accountScope === accountScope),
+      (s) => s.todoId === card.id && (!s.accountScope || s.accountScope === guard.scope),
     );
     if (cardSessions.length === 0) continue;
 
@@ -180,14 +285,14 @@ export async function reconcileAutoTrackedCardStages(accountScope = resolveButle
     const waitingInput = cardSessions.find((s) => s.runtimeStatus === 'waiting_input');
 
     if (anyRunning && (card.state.stage === 'ready' || card.state.stage === 'triage')) {
-      if (resolveButlerAccountScope() !== accountScope) break;
+      if (!guard.isCurrent()) break;
       const res = await useWorkLedger.getState().moveCardStage(card.id, 'in_progress');
       if (res.ok) updatedCount += 1;
       continue;
     }
 
     if (!anyRunning && (waitingApproval || waitingInput) && card.state.waitState === 'none') {
-      if (resolveButlerAccountScope() !== accountScope) break;
+      if (!guard.isCurrent()) break;
       await useWorkLedger
         .getState()
         .setCardWaitState(
@@ -204,6 +309,7 @@ export async function reconcileAutoTrackedCardStages(accountScope = resolveButle
       !anyRunning &&
       !waitingApproval &&
       !waitingInput &&
+      !remoteHasBlocker &&
       card.state.stage === 'in_progress' &&
       card.state.waitState === 'none'
     ) {
@@ -220,7 +326,88 @@ export async function reconcileAutoTrackedCardStages(accountScope = resolveButle
             Boolean(s.lastTurnId || (s.lastEventSeq && s.lastEventSeq > 0)),
         );
       if (hasCompletedEvidenceOrTurn) {
-        if (resolveButlerAccountScope() !== accountScope) break;
+        if (!guard.isCurrent()) break;
+        const saDrivers = getSuperAgentRuntimeDrivers();
+        if (saDrivers.isDesktop()) {
+          const previousGitHeads = new Set(
+            useWorkLedger
+              .getState()
+              .links.filter((l) => l.todoId === card.id && l.kind === 'git_branch' && l.headSha)
+              .map((l) => l.headSha!.trim().toLowerCase()),
+          );
+          const snap = await observeWorkArtifacts(card.id, {
+            inspect: saDrivers.inspectWorkspaceGit,
+          }).catch(() => null);
+          if (snap && guard.isCurrent()) {
+            const latestCard =
+              useWorkLedger.getState().cards.find((c) => c.id === card.id) ?? card;
+            const reqVer = latestCard.state.requirementsVersion ?? 0;
+            const contentVer = latestCard.state.contentVersion ?? 0;
+            const alreadyRecorded = useWorkLedger.getState().evidences.some(
+              (ev) =>
+                ev.todoId === card.id &&
+                !ev.stale &&
+                (ev.requirementsVersion ?? 0) === reqVer &&
+                (ev.contentVersion ?? 0) === contentVer,
+            );
+            const hasObservedWorkspaceChange =
+              (snap.dirtyFiles?.length ?? 0) > 0 ||
+              Boolean(snap.diffStat?.trim()) ||
+              (snap.unpushedCommits ?? 0) > 0 ||
+              Boolean(
+                snap.headSha?.trim() &&
+                  previousGitHeads.size > 0 &&
+                  !previousGitHeads.has(snap.headSha.trim().toLowerCase()),
+              );
+            const topCommit = snap.recentCommits?.[0]?.trim() || '';
+            const outcomeDetail = hasObservedWorkspaceChange
+              ? topCommit ||
+                snap.diffStat?.trim() ||
+                (snap.dirtyFiles?.length
+                  ? `${snap.dirtyFiles.length} file(s) modified`
+                  : snap.headSha?.slice(0, 8) || '')
+              : '';
+            if (!alreadyRecorded && outcomeDetail && guard.isCurrent()) {
+              const finishSession = cardSessions.find(
+                (s) => s.runtimeStatus === 'idle' && s.workspaceRoot,
+              );
+              await useWorkLedger
+                .getState()
+                .addEvidence({
+                  todoId: card.id,
+                  sessionId: finishSession?.id ?? null,
+                  kind: 'diff_check',
+                  title: t('agent.workPanel.lifecycle.workerEvidenceTitle', {
+                    branch: snap.branch || 'HEAD',
+                  }),
+                  summary: outcomeDetail.slice(0, 200),
+                  headSha: snap.headSha ?? null,
+                  workspaceRoot: snap.workspaceRoot,
+                  webUrl: null,
+                  passed: true,
+                  requirementsVersion: reqVer,
+                  contentVersion: contentVer,
+                  // Local git diff/commit snapshots only observe code changes and never prove CI, QA, or retest criteria.
+                  criterionIds: [],
+                })
+                .catch(() => undefined);
+            }
+            if (
+              hasObservedWorkspaceChange &&
+              guard.isCurrent() &&
+              !useWorkPanelView.getState().cardCompletionNotes[card.id]
+            ) {
+              useWorkPanelView.getState().setCardCompletionNote(
+                card.id,
+                t('agent.workPanel.lifecycle.workerFinishedVerify', {
+                  branch: snap.branch || 'HEAD',
+                }),
+                guard.scope,
+              );
+            }
+          }
+        }
+        if (!guard.isCurrent()) break;
         const res = await useWorkLedger.getState().moveCardStage(card.id, 'verifying');
         if (res.ok) updatedCount += 1;
       }
@@ -234,6 +421,8 @@ async function inspectActiveWorkspacesGit(
   accountScope: string,
   force = false,
 ): Promise<void> {
+  const guard = createWorkAccountGuard(accountScope);
+  if (!guard.isCurrent()) return;
   const drivers = getSuperAgentRuntimeDrivers();
   if (!drivers.isDesktop()) return;
 
@@ -242,26 +431,35 @@ async function inspectActiveWorkspacesGit(
   const seen = new Set<string>();
   const roots: string[] = [];
 
-  for (const session of ledger.sessions) {
-    if (session.accountScope && session.accountScope !== accountScope) continue;
-    const root = session.workspaceRoot?.trim();
-    if (!root) continue;
+  const pushRoot = (raw?: string | null) => {
+    const root = raw?.trim();
+    if (!root || root === '~') return;
     const key = workContextPathKey(root);
-    if (!key || seen.has(key)) continue;
+    if (!key || seen.has(key) || roots.length >= MAX_GIT_WORKSPACES_PER_CYCLE) return;
     seen.add(key);
     roots.push(root);
-    if (roots.length >= MAX_GIT_WORKSPACES_PER_CYCLE) break;
+  };
+
+  pushRoot(useCodexWorkspace.getState().workspaceRoot);
+  for (const link of ledger.links) {
+    if (link.kind === 'kanban_card' && link.stateSnapshot === 'workspace') {
+      pushRoot(link.repo);
+    }
+  }
+  for (const session of ledger.sessions) {
+    if (session.accountScope && session.accountScope !== guard.scope) continue;
+    pushRoot(session.workspaceRoot);
   }
 
   for (const root of roots) {
-    if (resolveButlerAccountScope() !== accountScope) return;
+    if (!guard.isCurrent()) return;
     const key = workContextPathKey(root);
     const lastAt = lastGitInspectedAt.get(key) ?? 0;
     if (!force && now - lastAt < GIT_INSPECT_THROTTLE_MS) continue;
     lastGitInspectedAt.set(key, now);
     try {
       const snap = await drivers.inspectWorkspaceGit(root);
-      if (resolveButlerAccountScope() !== accountScope) return;
+      if (!guard.isCurrent()) return;
       useWorkPanelView.getState().setGitBrief({
         workspaceRoot: root,
         branch: snap.branch ?? null,
@@ -269,6 +467,8 @@ async function inspectActiveWorkspacesGit(
         ahead: snap.unpushedCommits ?? 0,
         behind: 0,
         headSha: snap.headSha ?? null,
+        isWorktree: Boolean(snap.isWorktree),
+        recentCommits: snap.recentCommits ?? [],
         updatedAt: Date.now(),
       });
     } catch {
@@ -282,81 +482,66 @@ export async function runWorkPanelSyncCycle(options: {
   forceRemote?: boolean;
   autoPromoteRecent?: boolean;
 } = {}): Promise<void> {
-  if (syncInFlight) return syncInFlight;
-  const scope = resolveButlerAccountScope();
+  const guard = createWorkAccountGuard();
+  if (!guard.isCurrent()) return;
+  const scope = guard.scope;
+  if (syncInFlight && syncInFlight.scope === scope) return syncInFlight.promise;
   useWorkPanelView.getState().hydrateScope(scope);
   useWorkPanelView.getState().setSyncStatus({ syncing: true });
 
-  const task = (async () => {
+  const entry = { scope, promise: Promise.resolve() };
+  entry.promise = (async () => {
     try {
       const ledger = useWorkLedger.getState();
       if (!ledger.hydrated && !ledger.loading) {
         await ledger.hydrate();
       }
-      if (resolveButlerAccountScope() !== scope) return;
+      if (!guard.isCurrent()) return;
 
       await syncLiveSessionsIntoLedger({
         autoPromoteRecent: options.autoPromoteRecent ?? false,
         limit: 120,
       });
-      if (resolveButlerAccountScope() !== scope) return;
-
-      // 后台自动纳管「正在运行中」的活跃会话，不把闲置历史旧记录批量灌入面板制造噪音
-      if (!options.autoPromoteRecent) {
-        let boardedKeys = new Set<string>();
-        try {
-          const raw = localStorage.getItem(AUTO_BOARDED_SESSIONS_STORAGE_KEY);
-          if (raw) boardedKeys = new Set(JSON.parse(raw) as string[]);
-        } catch { /* ignore */ }
-        const runningUnbound = useWorkLedger
-          .getState()
-          .sessions.filter(
-            (s) =>
-              !s.todoId &&
-              s.runtimeStatus === 'running' &&
-              (!s.accountScope || s.accountScope === scope) &&
-              !boardedKeys.has(`${s.runtime}:${s.nativeSessionId}`),
-          )
-          .slice(0, 6);
-        for (const sess of runningUnbound) {
-          if (resolveButlerAccountScope() !== scope) break;
-          await promoteWorkSessionToCard(sess, { stage: 'in_progress' }).catch(() => undefined);
-        }
-      }
-      if (resolveButlerAccountScope() !== scope) return;
+      if (!guard.isCurrent()) return;
 
       await reconcileAutoTrackedCardStages(scope);
-      if (resolveButlerAccountScope() !== scope) return;
+      if (!guard.isCurrent()) return;
 
       await inspectActiveWorkspacesGit(scope, Boolean(options.forceGit));
-      if (resolveButlerAccountScope() !== scope) return;
+      if (!guard.isCurrent()) return;
 
       await pollRemoteWorkSources(scope, Boolean(options.forceRemote ?? options.forceGit));
-      if (resolveButlerAccountScope() !== scope) return;
+      if (!guard.isCurrent()) return;
 
-      await reconcileRemoteLinkedCards(scope);
-      if (resolveButlerAccountScope() !== scope) return;
+      await runWorkIntelligencePipeline({
+        force: Boolean(options.forceRemote ?? options.forceGit),
+        accountScope: scope,
+      });
+      if (!guard.isCurrent()) return;
 
       useWorkPanelView.getState().setSyncStatus({
         syncing: false,
         lastSyncedAt: Date.now(),
       });
     } catch {
-      if (resolveButlerAccountScope() === scope) {
+      if (guard.isCurrent()) {
         useWorkPanelView.getState().setSyncStatus({ syncing: false });
       }
     } finally {
-      syncInFlight = null;
+      if (syncInFlight === entry) {
+        syncInFlight = null;
+      }
     }
   })();
 
-  syncInFlight = task;
-  return task;
+  syncInFlight = entry;
+  return entry.promise;
 }
 
 export function resetWorkPanelTrackerForTests(): void {
   lastGitInspectedAt.clear();
   resetWorkRemoteRadarForTests();
+  resetWorkIntelligenceForTests();
   syncInFlight = null;
 }
 

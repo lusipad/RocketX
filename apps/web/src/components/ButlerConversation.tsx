@@ -39,6 +39,7 @@ import { renderMarkdownDoc, StableStreamingMarkdown, type MarkdownLinkRenderer }
 import { createGitCheckpoint, diffWorkspaceGit, listWorkspaceFiles } from '../platform/desktopCommands';
 import { useStickToBottom } from '../lib/stickToBottom';
 import { resolvePortalWorkContext } from '../lib/workContext';
+import { buildMultiCardDelegationPrompt } from '../lib/workDelegationPrompt';
 import { useCodexStreamingView } from '../lib/useCodexStreamingText';
 import { appendCodexImages, type CodexImageInput } from '../lib/codexImages';
 import {
@@ -56,8 +57,10 @@ import {
 } from '../stores/codexWorkspace';
 import { toast } from '../stores/toast';
 import { useUI } from '../stores/ui';
+import { useWorkPanelView } from '../stores/workPanelView';
 import ShareToRoomButton from './ShareToRoomButton';
 import PullAiToChatButton from './PullAiToChatButton';
+import ButlerAwayDigestCard from './ButlerAwayDigestCard';
 import {
   formatChatMessagesForButlerPrompt,
   hasChatToButlerDrag,
@@ -440,6 +443,9 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
   const requests = useCodexWorkspace((state) => state.pendingRequests);
   const queuedMessages = useCodexWorkspace((state) => state.queuedMessages);
   const composerDraft = useCodexWorkspace((state) => state.composerDraft);
+  const composerWorkRefs = useWorkPanelView((state) => state.composerWorkRefs);
+  const removeComposerWorkRef = useWorkPanelView((state) => state.removeComposerWorkRef);
+  const clearComposerWorkRefs = useWorkPanelView((state) => state.clearComposerWorkRefs);
   const models = useCodexWorkspace((state) => state.models);
   const selectedModel = useCodexWorkspace((state) => state.selectedModel);
   const selectedEffort = useCodexWorkspace((state) => state.selectedEffort);
@@ -883,10 +889,14 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
 
   const submit = async (text = input, modeOverride?: CodexFollowUpMode): Promise<void> => {
     if (!canCompose || imageReadKeysRef.current.has(composerKey)) return;
-    const prefix = t('agent.composer.planModePrefix');
-    const plannedText = planMode && text.trim() && !text.includes(prefix)
-      ? `${prefix}\n\n${text}`
+    const activeWorkRefs = useWorkPanelView.getState().composerWorkRefs;
+    const textWithRefs = activeWorkRefs.length > 0
+      ? buildMultiCardDelegationPrompt(activeWorkRefs, text)
       : text;
+    const prefix = t('agent.composer.planModePrefix');
+    const plannedText = planMode && textWithRefs.trim() && !textWithRefs.includes(prefix)
+      ? `${prefix}\n\n${textWithRefs}`
+      : textWithRefs;
     const recall = await recallForPrompt(plannedText, workspaceRoot);
     setRecalledMemories(recall.memories);
     setRecalledExpanded(false);
@@ -895,6 +905,7 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
       : plannedText;
     const request = useAgentComposerDrafts.getState().begin(composerTarget, { mode: modeOverride }, finalText);
     if (request) {
+      if (activeWorkRefs.length > 0) clearComposerWorkRefs();
       setComposerToken(null);
       await dispatchRequest(request);
     }
@@ -1289,6 +1300,11 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
 
         {workBrief}
         <main ref={scrollRef} onScroll={onScroll} className="codex-native-transcript">
+          {messages.length === 0 && !running ? (
+            <div className="px-4 pt-3">
+              <ButlerAwayDigestCard />
+            </div>
+          ) : null}
           {!desktopRuntime ? (
             <div className="codex-native-landing">
               <span><Bot size={24} aria-hidden="true" /></span>
@@ -1548,6 +1564,37 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
               </div>
             ) : null}
             <fieldset disabled={readingImages} className="m-0 border-0 p-0"><CodexImagePreviews images={images} onChange={setImages} /></fieldset>
+            {composerWorkRefs.length > 0 && (
+              <div
+                aria-label={t('agent.workPanel.delegateBar.regionAria')}
+                className="flex flex-wrap items-center gap-1.5 px-1 pb-1.5"
+              >
+                {composerWorkRefs.map((ref) => (
+                  <span
+                    key={ref.id}
+                    data-testid="composer-work-ref-chip"
+                    className="inline-flex max-w-[220px] items-center gap-1 rounded-full border border-primary/25 bg-primary/8 px-2 py-0.5 text-xs text-ink"
+                  >
+                    <span className="truncate font-medium">{ref.title}</span>
+                    <button
+                      type="button"
+                      onClick={() => removeComposerWorkRef(ref.id)}
+                      aria-label={t('agent.workPanel.delegateBar.removeChipAria', { title: ref.title })}
+                      className="rounded-full p-0.5 text-ink-3 transition hover:bg-fill-hover hover:text-ink"
+                    >
+                      <X size={11} aria-hidden="true" />
+                    </button>
+                  </span>
+                ))}
+                <button
+                  type="button"
+                  onClick={clearComposerWorkRefs}
+                  className="ml-auto text-xs text-ink-3 hover:text-ink"
+                >
+                  {t('agent.workPanel.delegateBar.clearBtn')}
+                </button>
+              </div>
+            )}
             <textarea
               ref={textareaRef}
               data-work-composer="pi"
@@ -1613,7 +1660,13 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
               disabled={!canCompose}
               aria-label={t('butler.conversation.inputAria')}
               aria-describedby={`butler-composer-target${status === 'external' ? ' codex-external-composer-notice' : ''}`}
-              placeholder={composerPlaceholder}
+              placeholder={
+                composerWorkRefs.length > 0
+                  ? t('agent.workPanel.delegateBar.composerPlaceholderWithRefs', {
+                      count: composerWorkRefs.length,
+                    })
+                  : composerPlaceholder
+              }
               rows={1}
             />
             <div className="codex-native-composer-bar">
@@ -1729,7 +1782,7 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
                   type="button"
                   aria-label={t(running ? 'butler.conversation.sendFollowUpAria' : 'butler.conversation.sendAria')}
                   title={t(running ? 'butler.conversation.sendFollowUpTitle' : 'butler.conversation.sendTitle')}
-                  disabled={!canCompose || !draft.loaded || readingImages || Boolean(draft.pending) || (!input.trim() && images.length === 0)}
+                  disabled={!canCompose || !draft.loaded || readingImages || Boolean(draft.pending) || (!input.trim() && images.length === 0 && composerWorkRefs.length === 0)}
                   onClick={() => void submit()}
                 >
                   <Send size={14} aria-hidden="true" />

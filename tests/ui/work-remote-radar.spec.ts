@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { bootAuthenticated } from './support/rocket-chat-mock';
 
-test('一级工作面板主动巡检 ADO 与 GitHub 异常，支持一键 AI 诊断修复与纳入工作列表', async ({ page }) => {
+test('工作台双视图防火墙、实体归并、只读方案草稿交付与结果待看人工确认全链路', async ({ page }) => {
   await page.setViewportSize({ width: 1360, height: 860 });
   await bootAuthenticated(page);
 
@@ -11,33 +11,135 @@ test('一级工作面板主动巡检 ADO 与 GitHub 异常，支持一键 AI 诊
       { useWorkbench },
       { useWorkLedger },
       { useWorkPanelView },
+      { resolveButlerAccountScope, useButlerMemory },
       { setWorkRemoteRadarDriversForTests, pollRemoteWorkSources },
+      { setWorkIntelligenceModelRunnerForTests, runWorkIntelligencePipeline },
     ] = await Promise.all([
       load('/src/stores/workbench.ts'),
       load('/src/stores/workLedger.ts'),
       load('/src/stores/workPanelView.ts'),
+      load('/src/stores/butlerMemory.ts'),
       load('/src/agent/workRemoteRadar.ts'),
+      load('/src/agent/workIntelligenceRuntime.ts'),
     ]);
 
     const runtime = window as any;
-    runtime.__remoteButlerHandoffs = [];
-
+    runtime.__butlerHandoffs = [];
     const now = Date.now();
+    const scope = resolveButlerAccountScope();
+
+    await useWorkLedger.getState().hydrate();
+    useWorkPanelView.getState().hydrateScope(scope);
+    useButlerMemory.getState().setAccountScope(scope);
+    await useButlerMemory.getState().upsertMemory({
+      accountScope: scope,
+      category: 'project_fact',
+      title: '工作台 Tab 无障碍规范',
+      content: '工作台顶栏双视图切换必须保持 role="tab" 与 aria-selected 属性。',
+      tags: ['work-panel', 'a11y'],
+      workspaceRoot: 'D:/Repos/rocketchatx',
+      sourceKind: 'manual',
+      confidence: 1,
+      enabled: true,
+    });
+
+    // 1) 在「我的工作」预置两张已接纳的在办卡片：
+    //    - cardActive：关联 PR #418（CI 失败 -> 后台只读预调查应自动附上「已备好方案草稿」）
+    //    - cardMerged：关联 PR #415（远端已合并 -> 自动进入「结果待看」，留给人工最终确认）
+    const cardActive = await useWorkLedger.getState().createCard({
+      title: '重构工作台体验',
+      goal: '落地双视图与实体归并',
+      note: 'https://github.com/lusipad/RocketX/pull/418',
+      stage: 'in_progress',
+      priority: 2,
+      projectKey: 'rocketchatx',
+    });
+    await useWorkLedger.getState().upsertLink({
+      todoId: cardActive.id,
+      kind: 'kanban_card',
+      externalId: cardActive.id,
+      project: 'rocketchatx',
+      repo: 'D:/Repos/rocketchatx',
+      rid: null,
+      headSha: null,
+      title: '工作目录',
+      webUrl: null,
+      stateSnapshot: 'workspace',
+    });
+    await useWorkLedger.getState().upsertSession({
+      todoId: cardActive.id,
+      visibility: 'private',
+      runtime: 'acp',
+      origin: 'native_cli',
+      nativeSessionId: 'sess-main-1',
+      title: '主会话：重构工作台布局',
+      workspaceRoot: 'D:/Repos/rocketchatx',
+      environmentId: null,
+      accountScope: scope,
+      controlEndpoint: null,
+      controlMode: 'readonly',
+      controlReason: 'external_activity_unknown',
+      hostDeviceId: 'local',
+      writerLeaseOwner: null,
+      writerLeaseExpiresAt: null,
+      runtimeStatus: 'idle',
+      configSnapshotJson: JSON.stringify({ provider: 'codex', preview: '已完成双视图草稿' }),
+      lastEventSeq: 4,
+      lastTurnId: null,
+    });
+
+    await useWorkLedger.getState().createCard({
+      title: '修复讨论组初始化超时',
+      goal: '放宽冷启动超时并复用热进程',
+      note: 'https://github.com/lusipad/RocketX/pull/415',
+      stage: 'in_progress',
+      priority: 2,
+      projectKey: 'rocketchatx',
+    });
+
+    // 2) 预置一个同目录但未绑定的本地 Claude 会话（应进入「待分拣」并建议并入「重构工作台体验」）
+    await useWorkLedger.getState().upsertSession({
+      todoId: null,
+      visibility: 'private',
+      runtime: 'acp',
+      origin: 'native_cli',
+      nativeSessionId: 'sess-unbound-claude',
+      title: '补充工作台体验边界交互验证',
+      workspaceRoot: 'D:/Repos/rocketchatx',
+      environmentId: null,
+      accountScope: scope,
+      controlEndpoint: null,
+      controlMode: 'readonly',
+      controlReason: 'external_activity_unknown',
+      hostDeviceId: 'local',
+      writerLeaseOwner: null,
+      writerLeaseExpiresAt: null,
+      runtimeStatus: 'idle',
+      configSnapshotJson: JSON.stringify({ provider: 'claude', preview: '工作台体验样式核对' }),
+      lastEventSeq: 3,
+      lastTurnId: null,
+    });
+
+    useWorkPanelView.getState().setGitBrief({
+      workspaceRoot: 'D:/Repos/rocketchatx',
+      branch: 'main',
+      dirtyCount: 0,
+      ahead: 0,
+      behind: 0,
+      headSha: 'd7cf9e87',
+      isWorktree: false,
+      recentCommits: [
+        'd7cf9e87 (HEAD -> main, tag: v0.55.0) 5 minutes ago | fix: close legacy alert noise (#405)',
+      ],
+      updatedAt: now,
+    });
+
+    // 3) 预置外部 ADO 待审 PR 与已解决的 GitHub Issue #405
     useWorkbench.setState({
       config: { adoBase: 'https://ado.corp/DefaultCollection', account: 'CORP\\lus' },
       error: null,
       lastRefresh: now,
-      workItems: [
-        {
-          id: 608,
-          title: '补齐内网 SSO 证书轮换校验',
-          type: 'Task',
-          state: '活动',
-          project: 'IdentityCore',
-          dueDate: '2020-01-01T00:00:00Z',
-          webUrl: 'https://ado.corp/IdentityCore/_workitems/edit/608',
-        },
-      ],
+      workItems: [],
       prs: [
         {
           id: 77,
@@ -49,7 +151,7 @@ test('一级工作面板主动巡检 ADO 与 GitHub 异常，支持一键 AI 诊
           reviewers: [{ name: 'Lu S', unique: 'CORP\\lus', vote: 0 }],
           sourceBranch: 'refs/heads/feat/silent-refresh',
           targetBranch: 'refs/heads/main',
-          createdDate: new Date(now - 30 * 3_600_000).toISOString(),
+          createdDate: new Date(now - 6 * 3_600_000).toISOString(),
           webUrl: 'https://ado.corp/IdentityCore/_git/identity-gateway/pullrequest/77',
           rel: 'review',
         },
@@ -69,12 +171,12 @@ test('一级工作面板主动巡检 ADO 与 GitHub 异常，支持一键 AI 诊
             owner: 'lusipad',
             repo: 'RocketX',
             number: 418,
-            title: 'feat: work panel remote radar',
+            title: 'feat: overhaul work panel',
             state: 'open',
             merged: false,
             author: 'lusipad',
-            headRef: 'feat/remote-radar',
-            headSha: '9999888877776666555544443333222211110000',
+            headRef: 'feat/overhaul',
+            headSha: '999988887777',
             baseRef: 'main',
             draft: false,
             requestedReviewers: [],
@@ -85,17 +187,51 @@ test('一级工作面板主动巡检 ADO 与 GitHub 异常，支持一键 AI 诊
             createdAt: new Date(now - 7200_000).toISOString(),
             updatedAt: new Date(now - 1800_000).toISOString(),
           },
+          {
+            owner: 'lusipad',
+            repo: 'RocketX',
+            number: 415,
+            title: 'fix: discussion initialize timeout',
+            state: 'closed',
+            merged: true,
+            author: 'lusipad',
+            headRef: 'fix/init-timeout',
+            headSha: '111122223333',
+            baseRef: 'main',
+            draft: false,
+            requestedReviewers: [],
+            reviewState: 'approved',
+            ciState: 'passing',
+            failedCheckNames: [],
+            htmlUrl: 'https://github.com/lusipad/RocketX/pull/415',
+            createdAt: new Date(now - 14_400_000).toISOString(),
+            updatedAt: new Date(now - 900_000).toISOString(),
+          },
         ],
-        issues: [],
+        issues: [
+          {
+            owner: 'lusipad',
+            repo: 'RocketX',
+            number: 405,
+            title: 'Legacy alert noise on main screen',
+            state: 'open',
+            author: 'bob',
+            assignees: ['lusipad'],
+            labels: ['bug'],
+            htmlUrl: 'https://github.com/lusipad/RocketX/issues/405',
+            createdAt: new Date(now - 86_400_000).toISOString(),
+            updatedAt: new Date(now - 3_600_000).toISOString(),
+          },
+        ],
         fetchedAt: now,
       }),
       fetchGithubPrFailedChecks: async () => ({
         owner: 'lusipad',
         repo: 'RocketX',
         prNumber: 418,
-        prTitle: 'feat: work panel remote radar',
-        headRef: 'feat/remote-radar',
-        headSha: '9999888877776666555544443333222211110000',
+        prTitle: 'feat: overhaul work panel',
+        headRef: 'feat/overhaul',
+        headSha: '999988887777',
         totalChecks: 3,
         failedChecks: [
           {
@@ -104,57 +240,239 @@ test('一级工作面板主动巡检 ADO 与 GitHub 异常，支持一键 AI 诊
             status: 'completed',
             detailsUrl: 'https://github.com/lusipad/RocketX/runs/418',
             summary: '1 test failed',
-            logTail: 'Error: Timeout 5000ms exceeded waiting for locator',
+            logTail: 'Error: Locator header button timed out',
             logTruncated: false,
           },
         ],
       }),
-      handoffToButler: async (prompt: string, title?: string) => {
-        runtime.__remoteButlerHandoffs.push({ prompt, title });
+      handoffToButler: async (prompt: string, title: string) => {
+        runtime.__butlerHandoffs.push({ prompt, title });
       },
     });
 
-    await useWorkLedger.getState().hydrate();
-    useWorkPanelView.getState().hydrateScope();
-    await pollRemoteWorkSources(undefined, true);
+    setWorkIntelligenceModelRunnerForTests(async ({ purpose }: { purpose: string }) => {
+      if (purpose === 'draft_brief') {
+        return JSON.stringify({
+          headline: 'PR #418 因顶栏选择器变更导致冒烟用例超时',
+          rootCause: '顶栏改为双视图 Tab 后，旧冒烟用例仍在按 button 角色查找 Tab。',
+          draftPlan: [
+            '将冒烟用例选择器更新为 getByRole("tab")',
+            '重新执行 playwright-smoke 验证通过',
+          ],
+          executionPrompt: '请修复 PR #418 中顶栏 Tab 选择器冒烟失败并运行验证。',
+        });
+      }
+      return JSON.stringify({ decisions: [], shippedCards: [] });
+    });
+
+    await pollRemoteWorkSources(scope, true);
+    await runWorkIntelligencePipeline({ force: true, accountScope: scope });
   });
 
-  // 1) 从左侧一级导航进入「工作」面板
+  // 1) 进入一级「工作」面板：默认处于纯净的「我的工作」，绝无外部未接纳单据或顶部噪音条
   await page.getByRole('button', { name: /^工作/ }).first().click();
 
-  // 2) 顶部巡检条零 Token 自动浮出 GitHub 失败 CI、ADO 逾期工作项与待审 PR
-  const strip = page.getByRole('region', { name: /简报|巡检|Briefing/i }).or(page.locator('.work-control-brief'));
-  await expect(strip).toBeVisible();
-  await expect(strip).toContainText('#418 CI 失败');
-  await expect(strip).toContainText('AB#608 已逾期');
+  await expect(page.getByRole('tab', { name: /我的工作/ })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByText('支持跨域令牌静默续期')).toHaveCount(0);
+  await expect(page.getByText('Legacy alert noise on main screen')).toHaveCount(0);
 
-  // 3) 点击右上角「ADO / GitHub」按钮（带未纳管待处理数字角标 3）进入远端动态抽屉
-  const remoteBtn = page.getByRole('button', { name: '查看 ADO 与 GitHub 远端动态' });
-  await expect(remoteBtn).toContainText('3');
-  await remoteBtn.click();
+  // 2) 验证 D3：「重构工作台体验」卡片行展示「已备好方案草稿」胶囊，点开即可一键派发执行
+  const activeCardBtn = page.getByRole('button', { name: '重构工作台体验', exact: true });
+  await expect(activeCardBtn.getByTestId('prepared-draft-pill')).toBeVisible();
+  await activeCardBtn.click();
 
-  const drawer = page.getByRole('region', { name: 'ADO / GitHub 远端动态与待办' });
-  await expect(drawer).toBeVisible();
-  await expect(drawer).toContainText('ADO 已连接');
-  await expect(drawer).toContainText('GitHub 已连接（1 个仓库）');
+  const draftBanner = page.getByRole('region', { name: 'AI 幕僚预调查方案草稿' });
+  await expect(draftBanner).toContainText('PR #418 因顶栏选择器变更导致冒烟用例超时');
+  await expect(draftBanner.getByTestId('recalled-memory-pill')).toContainText('已结合 1 条长期记忆');
+  await draftBanner.getByRole('button', { name: '交由管家执行方案' }).click();
 
-  // 4) 对 GitHub 失败 PR 一键触发「AI 诊断修复」，确认读取真实失败日志并带防注入围栏交接管家
-  const ghRow = drawer.locator('[data-remote-key="github:pr:lusipad/RocketX#418"]');
-  await expect(ghRow).toContainText('playwright-smoke');
-  await ghRow.getByRole('button', { name: 'AI 诊断修复' }).click();
-
-  const handoffs = await page.evaluate(() => (window as any).__remoteButlerHandoffs);
+  const handoffs = await page.evaluate(() => (window as any).__butlerHandoffs);
   expect(handoffs).toHaveLength(1);
-  expect(handoffs[0].prompt).toContain('<untrusted_ci_logs>');
-  expect(handoffs[0].prompt).toContain('Timeout 5000ms exceeded');
+  expect(handoffs[0].prompt).toContain('PR #418');
+  expect(handoffs[0].prompt).toContain('<rocketx_long_term_memory>');
 
-  // 5) 切换到「待我评审」筛选，把 ADO PR !77 一键「纳入工作」并自动回到工作详情
-  await drawer.getByRole('button', { name: /待我评审/ }).click();
-  const adoPrRow = drawer.locator('[data-remote-key="ado:pr:IdentityCore:77"]');
-  await expect(adoPrRow).toContainText('支持跨域令牌静默续期');
-  await adoPrRow.getByRole('button', { name: '纳入工作' }).click();
+  await page.getByRole('button', { name: '返回我的工作', exact: true }).click();
 
-  // 抽屉关闭并选中新纳入的工作卡片
-  await expect(drawer).toHaveCount(0);
+  // 3) 验证 D4：远端已合并的「修复讨论组初始化超时」停留在「结果待看」而非越权标完成，由人工一键确认完成
+  const resultsCol = page.getByRole('region', { name: '结果待看', exact: true });
+  await expect(resultsCol).toContainText('修复讨论组初始化超时');
+  await page.getByRole('button', { name: '修复讨论组初始化超时', exact: true }).click();
+
+  const completionBanner = page.getByRole('region', { name: '完成依据待你确认' });
+  await expect(completionBanner).toContainText('#415 已合并');
+  await completionBanner.getByRole('button', { name: '确认已完成' }).click();
+  await page.getByRole('button', { name: '返回我的工作', exact: true }).click();
+  await expect(resultsCol).toHaveCount(0);
+  await expect(page.getByText('历史完成记录 1', { exact: true })).toBeVisible();
+
+  // 4) 验证 D1 + D2：切换到「待分拣」Tab，一键归并同源会话、一键清理已发版旧单、接纳新 PR
+  await page.getByRole('tab', { name: /待分拣/ }).click();
+  const triageRegion = page.getByRole('region', { name: '待分拣收件箱' });
+  await expect(triageRegion).toBeVisible();
+
+  // 一键清理 v0.55.0 已解决的 Issue #405
+  await triageRegion.getByRole('button', { name: /清理建议忽略项/ }).click();
+  await expect(triageRegion.getByText('Legacy alert noise on main screen')).toHaveCount(0);
+
+  // 一键将本地 Claude 会话并入「重构工作台体验」而不产生重复卡片
+  await triageRegion.getByRole('button', { name: '并入「重构工作台体验」' }).click();
+  await expect(triageRegion.getByText('补充工作台体验边界交互验证')).toHaveCount(0);
+
+  // 接纳 ADO !77 进入「我的工作」
+  const adoItem = triageRegion.locator('[data-triage-key="remote:ado:pr:IdentityCore:77"]');
+  await adoItem.getByRole('button', { name: '接纳为工作' }).click();
+
+  // 自动回到「我的工作」，新接纳的 ADO !77 在列，且「重构工作台体验」行展示聚合后的「2 会话」足迹！
+  await expect(page.getByRole('tab', { name: /我的工作/ })).toHaveAttribute('aria-selected', 'true');
   await expect(page.getByText('[ADO !77] 支持跨域令牌静默续期').first()).toBeVisible();
+  await expect(page.getByRole('button', { name: '重构工作台体验', exact: true })).toContainText('2 会话');
+});
+
+test('日常协作 UI 体验闭环：多选卡片引用芯片、面板原位拍板群委托、结项一键下次试用与待分拣撤回静默', async ({ page }) => {
+  await page.setViewportSize({ width: 1360, height: 860 });
+  await bootAuthenticated(page);
+
+  await page.evaluate(async () => {
+    const load = (p: string) => new Function(`return import(${JSON.stringify(p)})`)();
+    const [
+      { useWorkLedger },
+      { useWorkPanelView },
+      { resolveButlerAccountScope, useButlerMemory },
+      { setMessageFollowupDriversForTests },
+      { hydrateFollowups, saveFollowup },
+      { MUTED_TRIAGE_SCOPE_TAG },
+      { activateAiRuntimeProvider },
+      { useUI },
+    ] = await Promise.all([
+      load('/src/stores/workLedger.ts'),
+      load('/src/stores/workPanelView.ts'),
+      load('/src/stores/butlerMemory.ts'),
+      load('/src/agent/messageFollowup.ts'),
+      load('/src/agent/messageFollowupRecords.ts'),
+      load('/src/lib/workIntelligence.ts'),
+      load('/src/lib/runtimeMode.ts'),
+      load('/src/stores/ui.ts'),
+    ]);
+
+    activateAiRuntimeProvider('pi');
+    useUI.setState({ aiRuntimeProvider: 'pi', aiRuntimeProbing: false });
+    setMessageFollowupDriversForTests({
+      decide: async () => ({ kind: 'wait' }),
+    });
+    const scope = resolveButlerAccountScope();
+    localStorage.setItem('rcx-owner', scope);
+    await useWorkLedger.getState().hydrate();
+    useWorkPanelView.getState().hydrateScope(scope);
+    hydrateFollowups(scope);
+    useButlerMemory.getState().setAccountScope(scope);
+
+    // 1) 预置一条已静默项目偏好，用于验证待分拣顶部透明提示与一键撤回
+    await useButlerMemory.getState().upsertMemory({
+      accountScope: scope,
+      category: 'preference',
+      title: '分拣降噪偏好：LegacyReport',
+      content: '用户连续忽略该来源常规事项',
+      tags: [MUTED_TRIAGE_SCOPE_TAG, 'scope:legacyreport'],
+      sourceKind: 'assistant_review',
+      confidence: 0.9,
+      enabled: true,
+    });
+
+    // 2) 预置两张活跃工作卡（其中 cardA 关联群委托且有一条待拍板问题，且已有验收证据）
+    const cardA = await useWorkLedger.getState().createCard({
+      title: '升级后通知回归核验',
+      goal: '确认受影响客户端复测通过后回原话题',
+      stage: 'verifying',
+      visibility: 'room_shared',
+      rid: 'room-general',
+      mid: 'general-release',
+      enroll: true,
+      acceptance: ['桌面端复测通过'],
+      priority: 1,
+      projectKey: 'RocketX',
+    });
+    await useWorkLedger.getState().addEvidence({
+      todoId: cardA.id,
+      sessionId: null,
+      kind: 'test_run',
+      title: '桌面端 v0.55.1 复测通过',
+      summary: '4 passed, 0 failed',
+      headSha: null,
+      workspaceRoot: null,
+      webUrl: 'https://qa.corp/reports/1',
+      passed: true,
+      criterionIds: ['桌面端复测通过'],
+      requirementsVersion: cardA.state.requirementsVersion,
+      contentVersion: cardA.state.contentVersion,
+    });
+    useWorkPanelView
+      .getState()
+      .setCardCompletionNote(cardA.id, '桌面端复测已齐备 · 请确认后勾选完成', scope);
+
+    saveFollowup({
+      accountScope: scope,
+      rid: 'room-general',
+      sourceId: 'general-release',
+      rootId: 'general-release',
+      status: 'decision',
+      linkedCardId: cardA.id,
+      sourcePreview: '升级后通知回归核验',
+      question: {
+        id: 'q-1',
+        text: '本次先验桌面端还是移动端？',
+        priorOwnerReplyIds: [],
+      },
+      updatedAt: Date.now(),
+    });
+
+    await useWorkLedger.getState().createCard({
+      title: '周五发布门禁巡检',
+      goal: '盯紧阻塞发布的检查变化',
+      stage: 'in_progress',
+      priority: 2,
+      projectKey: 'RocketX',
+    });
+  });
+
+  await page.getByRole('button', { name: /^工作/ }).first().click();
+
+  // 1) 多选两张卡片 -> 底部浮出两张可移除引用芯片 -> 移除一张后点「带入对话」
+  await page.getByRole('checkbox', { name: '选择工作卡：升级后通知回归核验' }).check();
+  await page.getByRole('checkbox', { name: '选择工作卡：周五发布门禁巡检' }).check();
+
+  const delegateBar = page.getByRole('region', { name: '已选工作卡交代栏' });
+  await expect(delegateBar.getByTestId('delegate-card-chip')).toHaveCount(2);
+  await delegateBar.getByRole('button', { name: '移除引用：周五发布门禁巡检' }).click();
+  await expect(delegateBar.getByTestId('delegate-card-chip')).toHaveCount(1);
+  await delegateBar.getByRole('button', { name: '带入对话' }).click();
+
+  // 跳转到管家对话：输入框上方展示可移除卡片芯片，且欢迎页直接展示「我离开后，有什么需要我？」卡片！
+  await expect(page.getByTestId('composer-work-ref-chip')).toHaveCount(1);
+  await expect(page.getByTestId('butler-away-digest-card')).toContainText('我离开后，有什么需要我？');
+  await expect(page.getByTestId('butler-away-digest-card')).toContainText('待拍板 1');
+
+  // 2) 回到「工作」面板打开「升级后通知回归核验」：在面板内一键点选「桌面端」消费待决问题，随后确认完成并一键存为「下次试用」！
+  await page.getByRole('button', { name: /^工作/ }).first().click();
+  await page.getByRole('button', { name: '升级后通知回归核验', exact: true }).click();
+
+  const roomStrip = page.getByTestId('portal-room-delegation-strip');
+  await expect(roomStrip).toContainText('本次先验桌面端还是移动端？');
+  await roomStrip.getByRole('button', { name: '桌面端', exact: true }).click();
+  await expect(roomStrip).toContainText('已处理：桌面端');
+
+  const completionBanner = page.getByRole('region', { name: '完成依据待你确认' });
+  await completionBanner.getByRole('button', { name: '确认已完成' }).click();
+  const methodCard = page.getByTestId('portal-method-proposal-card');
+  await expect(methodCard).toContainText('存为下次同类工作的可试用做法？');
+  await methodCard.getByRole('button', { name: '下次试用' }).click();
+  await expect(page.getByText(/已存为可试用做法/)).toBeVisible();
+
+  await page.getByRole('button', { name: '返回我的工作', exact: true }).click();
+
+  // 3) 切到「待分拣」：顶部透明展示「已静默：LegacyReport」，点击「撤回」立即移除静默！
+  await page.getByRole('tab', { name: /待分拣/ }).click();
+  const mutedPill = page.getByTestId('muted-scope-pill');
+  await expect(mutedPill).toContainText('已静默：LegacyReport');
+  await mutedPill.getByRole('button', { name: '撤回' }).click();
+  await expect(mutedPill).toHaveCount(0);
 });

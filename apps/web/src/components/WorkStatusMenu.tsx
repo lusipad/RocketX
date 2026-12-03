@@ -12,6 +12,7 @@ import {
   PauseCircle,
   PlayCircle,
   RotateCcw,
+  Trash2,
 } from 'lucide-react';
 import { manualTransitionWorkCard } from '../agent/workPanelTracker';
 import { useT, type MessageKey } from '../i18n';
@@ -129,7 +130,9 @@ export default function WorkStatusMenu({
     STATUS_OPTIONS.find((opt) => opt.key === currentStatus) ?? STATUS_OPTIONS[1];
   const isDone = currentStatus === 'done';
 
-  const handleSelectStatus = async (target: WorkQuickStatusKey | 'unlock_auto') => {
+  const handleSelectStatus = async (
+    target: WorkQuickStatusKey | 'unlock_auto' | 'archive_remove',
+  ) => {
     if (busy) return;
     setBusy(true);
     setOpen(false);
@@ -137,6 +140,8 @@ export default function WorkStatusMenu({
       await manualTransitionWorkCard(card.id, target);
       if (target === 'unlock_auto') {
         toast.success(t('agent.workPanel.toastAutoSyncRestored'));
+      } else if (target === 'archive_remove') {
+        toast.success(t('agent.workPanel.toastRemovedFromWork'));
       } else {
         const option = STATUS_OPTIONS.find((item) => item.key === target);
         toast.success(
@@ -316,6 +321,17 @@ export default function WorkStatusMenu({
               </button>
             ))}
           </div>
+
+          <div className="my-1 h-px bg-line-soft" />
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => void handleSelectStatus('archive_remove')}
+            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-ink-3 transition hover:bg-danger/10 hover:text-danger"
+          >
+            <Trash2 size={12} aria-hidden="true" />
+            <span>{t('agent.workPanel.removeFromMyWork')}</span>
+          </button>
         </div>
       )}
     </div>

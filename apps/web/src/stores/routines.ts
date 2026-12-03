@@ -99,10 +99,18 @@ export interface RoutineRun {
   archived?: boolean;
 }
 
+export type ReusableWorkMethodLifecycle = 'trial' | 'authorized_routine' | 'paused' | 'revoked';
+
 export interface ReusableWorkMethod {
   sourceWorkId: string;
   accountScope: string;
   projectKey: string | null;
+  roomId?: string | null;
+  allowedActions?: string[];
+  lifecycleState?: ReusableWorkMethodLifecycle;
+  trialRunsCompleted?: number;
+  authorizedAt?: number | null;
+  revokedAt?: number | null;
   inputs: string;
   steps: string;
   acceptance: string[];

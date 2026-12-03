@@ -31,6 +31,8 @@ export interface WorkspaceGitBrief {
   ahead: number;
   behind: number;
   headSha: string | null;
+  isWorktree?: boolean;
+  recentCommits?: string[];
   updatedAt: number;
 }
 
@@ -291,13 +293,26 @@ export interface AnalyzeWorkInspectionLabels {
   overdueTodoAction: string;
 }
 
-const STALLED_WORK_THRESHOLD_MS = 2 * 60 * 60 * 1_000;
-const RECENT_UNTRACKED_SESSION_MS = 24 * 60 * 60 * 1_000;
+const ACTIVE_DIRTY_REPO_WINDOW_MS = 12 * 60 * 60 * 1_000;
 
 function basenameOfPath(raw: string): string {
   const clean = raw.trim().replace(/\\/gu, '/').replace(/\/+$/u, '');
   const parts = clean.split('/').filter(Boolean);
   return parts[parts.length - 1] || clean;
+}
+
+export function isInspectionItemDismissed(
+  dismissedIds: Record<string, number>,
+  item: { id: string; cardId?: string; remoteKey?: string; workspaceRoot?: string; kind: WorkInspectionKind },
+): boolean {
+  if (dismissedIds[item.id]) return true;
+  if (item.remoteKey && dismissedIds[`remote:${item.remoteKey}`]) return true;
+  if (item.cardId && dismissedIds[`card:${item.cardId}:${item.kind}`]) return true;
+  if (item.workspaceRoot) {
+    const normRoot = item.workspaceRoot.trim().replace(/\\/gu, '/').replace(/\/+$/u, '').toLowerCase();
+    if (dismissedIds[`repo:${normRoot}:${item.kind}`]) return true;
+  }
+  return false;
 }
 
 export function analyzeWorkInspection(input: {
@@ -316,13 +331,12 @@ export function analyzeWorkInspection(input: {
   const now = input.now ?? Date.now();
   const maxItems = input.maxItems ?? 4;
   const items: WorkInspectionItem[] = [];
-  const isDismissed = (id: string) => Boolean(input.dismissedIds[id]);
 
   const openCards = input.cards.filter(
     (c) => !c.done && c.state.stage !== 'done' && c.state.waitState !== 'canceled',
   );
 
-  // 1. Blocked / waiting decision cards
+  // 1. Blocked / waiting decision cards (hard human-in-the-loop waits only)
   for (const card of openCards) {
     const pendingAction = input.actions.find(
       (a) => a.todoId === card.id && a.state === 'awaiting_approval',
@@ -337,48 +351,47 @@ export function analyzeWorkInspection(input: {
       Boolean(pendingAction) ||
       Boolean(waitingSession);
     if (!needsDecision) continue;
-    const id = `decision:${card.id}:${card.updatedAt}`;
-    if (isDismissed(id)) continue;
-    const detail =
-      extractConciseSentences(card.state.waitReason || card.state.nextStep, {
-        maxSentences: 1,
-        maxChars: 72,
-      }) || card.title;
-    items.push({
+    const id = `decision:${card.id}`;
+    const candidate: WorkInspectionItem = {
       id,
       kind: 'needs_decision',
       severity: 'high',
       title: input.labels.needsDecisionTitle(card.title),
-      detail,
+      detail:
+        extractConciseSentences(card.state.waitReason || card.state.nextStep, {
+          maxSentences: 1,
+          maxChars: 72,
+        }) || card.title,
       actionLabel: input.labels.needsDecisionAction,
       primaryAction: 'open_card',
       cardId: card.id,
-    });
+    };
+    if (isInspectionItemDismissed(input.dismissedIds, candidate)) continue;
+    items.push(candidate);
     if (items.length >= maxItems) return items;
   }
 
-  // 2. Uncommitted git changes in idle workspaces
+  // 2. Uncommitted git changes ONLY in recently active non-worktree workspaces (never nag old worktrees!)
   for (const brief of Object.values(input.gitBriefs)) {
     if (brief.dirtyCount <= 0) continue;
     const normRoot = brief.workspaceRoot.trim().replace(/\\/gu, '/').replace(/\/+$/u, '').toLowerCase();
-    const runningInRepo = input.sessions.some(
-      (s) =>
-        s.runtimeStatus === 'running' &&
-        s.workspaceRoot.trim().replace(/\\/gu, '/').replace(/\/+$/u, '').toLowerCase() === normRoot,
+    const repoSessions = input.sessions.filter(
+      (s) => s.workspaceRoot.trim().replace(/\\/gu, '/').replace(/\/+$/u, '').toLowerCase() === normRoot,
     );
-    if (runningInRepo) continue;
+    if (repoSessions.some((s) => s.runtimeStatus === 'running')) continue;
     const matchedCard = openCards.find((card) =>
-      input.sessions.some(
-        (s) =>
-          s.todoId === card.id &&
-          s.workspaceRoot.trim().replace(/\\/gu, '/').replace(/\/+$/u, '').toLowerCase() === normRoot,
-      ),
+      repoSessions.some((s) => s.todoId === card.id),
     );
-    const id = `git-dirty:${normRoot}:${brief.dirtyCount}:${brief.headSha ?? 'head'}`;
-    if (isDismissed(id)) continue;
+    if (brief.isWorktree && !matchedCard) continue;
+    const latestTouch = Math.max(
+      matchedCard?.updatedAt ?? 0,
+      ...repoSessions.map((s) => s.updatedAt || 0),
+    );
+    if (latestTouch > 0 && now - latestTouch > ACTIVE_DIRTY_REPO_WINDOW_MS) continue;
+
     const repoName = basenameOfPath(brief.workspaceRoot);
-    items.push({
-      id,
+    const candidate: WorkInspectionItem = {
+      id: `git-dirty:${normRoot}`,
       kind: 'uncommitted_changes',
       severity: 'medium',
       title: input.labels.uncommittedTitle(repoName, brief.dirtyCount),
@@ -389,39 +402,13 @@ export function analyzeWorkInspection(input: {
       primaryAction: matchedCard ? 'open_card' : 'ask_butler_commit',
       cardId: matchedCard?.id,
       workspaceRoot: brief.workspaceRoot,
-    });
+    };
+    if (isInspectionItemDismissed(input.dismissedIds, candidate)) continue;
+    items.push(candidate);
     if (items.length >= maxItems) return items;
   }
 
-  // 3. Stalled in-progress work (sessions idle/stopped and untouched >= 2h)
-  for (const card of openCards) {
-    if (card.state.stage !== 'in_progress' || card.state.waitState === 'paused') continue;
-    const cardSessions = input.sessions.filter((s) => s.todoId === card.id);
-    const anyRunning = cardSessions.some((s) => s.runtimeStatus === 'running');
-    if (anyRunning) continue;
-    const lastActive = Math.max(
-      card.updatedAt || card.createdAt || 0,
-      ...cardSessions.map((s) => s.updatedAt || 0),
-    );
-    const idleMs = now - lastActive;
-    if (idleMs < STALLED_WORK_THRESHOLD_MS) continue;
-    const hours = Math.max(2, Math.floor(idleMs / 3_600_000));
-    const id = `stalled:${card.id}:${Math.floor(lastActive / 60_000)}`;
-    if (isDismissed(id)) continue;
-    items.push({
-      id,
-      kind: 'stalled_work',
-      severity: 'medium',
-      title: input.labels.stalledTitle(card.title),
-      detail: input.labels.stalledDetail(hours),
-      actionLabel: input.labels.stalledAction,
-      primaryAction: 'mark_verifying',
-      cardId: card.id,
-    });
-    if (items.length >= maxItems) return items;
-  }
-
-  // 4. Verifying cards with passed evidence ready to mark done
+  // 3. Verifying cards with passed evidence ready to mark done
   for (const card of openCards) {
     if (card.state.stage !== 'verifying' || card.state.waitState !== 'none') continue;
     const passedEv = input.evidences.find(
@@ -434,10 +421,8 @@ export function analyzeWorkInspection(input: {
         ['test_run', 'ci_build', 'diff_check', 'manual_ack'].includes(ev.kind),
     );
     if (!passedEv) continue;
-    const id = `ready-close:${card.id}:${passedEv.id}`;
-    if (isDismissed(id)) continue;
-    items.push({
-      id,
+    const candidate: WorkInspectionItem = {
+      id: `ready-close:${card.id}`,
       kind: 'ready_to_close',
       severity: 'info',
       title: input.labels.readyToCloseTitle(card.title),
@@ -449,55 +434,35 @@ export function analyzeWorkInspection(input: {
       actionLabel: input.labels.readyToCloseAction,
       primaryAction: 'mark_done',
       cardId: card.id,
-    });
+    };
+    if (isInspectionItemDismissed(input.dismissedIds, candidate)) continue;
+    items.push(candidate);
     if (items.length >= maxItems) return items;
   }
 
-  // 5. Untracked recent sessions or overdue commitments
-  const unboundRecent = input.sessions
-    .filter(
-      (s) =>
-        !s.todoId &&
-        (s.runtimeStatus === 'running' || now - (s.updatedAt || 0) <= RECENT_UNTRACKED_SESSION_MS),
-    )
-    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
-  if (unboundRecent) {
-    const id = `untracked-session:${unboundRecent.id}`;
-    if (!isDismissed(id)) {
-      const sTitle = unboundRecent.title?.trim() || basenameOfPath(unboundRecent.workspaceRoot) || unboundRecent.nativeSessionId.slice(0, 8);
-      items.push({
-        id,
-        kind: 'untracked_activity',
-        severity: 'info',
-        title: input.labels.untrackedSessionTitle(sTitle),
-        detail: input.labels.untrackedSessionDetail(unboundRecent.runtime.toUpperCase()),
-        actionLabel: input.labels.untrackedSessionAction,
-        primaryAction: 'promote_session',
-        sessionId: unboundRecent.id,
-      });
-      if (items.length >= maxItems) return items;
-    }
-  }
-
+  // 4. Recent overdue personal todos (ignore ancient forgotten items > 14 days old unless recent)
   const overdueTodos = input.todos.filter(
-    (todo) => !todo.done && Boolean(todo.due && todo.due < input.todayKey),
+    (todo) =>
+      !todo.done &&
+      Boolean(todo.due && todo.due < input.todayKey) &&
+      now - (todo.createdAt || now) <= 14 * 24 * 3_600_000,
   );
   if (overdueTodos.length > 0) {
-    const id = `overdue-todos:${input.todayKey}:${overdueTodos.length}`;
-    if (!isDismissed(id)) {
-      const sample = overdueTodos[0].note || overdueTodos[0].title || overdueTodos[0].excerpt || '';
-      items.push({
-        id,
-        kind: 'untracked_activity',
-        severity: 'medium',
-        title: input.labels.overdueTodoTitle(overdueTodos.length),
-        detail: input.labels.overdueTodoDetail(
-          extractConciseSentences(sample, { maxSentences: 1, maxChars: 56 }) || sample.slice(0, 56),
-        ),
-        actionLabel: input.labels.overdueTodoAction,
-        primaryAction: 'open_todos',
-        todoId: overdueTodos[0].id,
-      });
+    const sample = overdueTodos[0].note || overdueTodos[0].title || overdueTodos[0].excerpt || '';
+    const candidate: WorkInspectionItem = {
+      id: `overdue-todos:${overdueTodos[0].id}`,
+      kind: 'untracked_activity',
+      severity: 'medium',
+      title: input.labels.overdueTodoTitle(overdueTodos.length),
+      detail: input.labels.overdueTodoDetail(
+        extractConciseSentences(sample, { maxSentences: 1, maxChars: 56 }) || sample.slice(0, 56),
+      ),
+      actionLabel: input.labels.overdueTodoAction,
+      primaryAction: 'open_todos',
+      todoId: overdueTodos[0].id,
+    };
+    if (!isInspectionItemDismissed(input.dismissedIds, candidate)) {
+      items.push(candidate);
     }
   }
 

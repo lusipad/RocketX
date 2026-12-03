@@ -70,6 +70,14 @@ import {
 } from '../platform/desktopCommands';
 import { isTauriRuntime } from '../lib/client';
 import { verifyWorkCiEvidence } from './workCiEvidence';
+import {
+  answerFollowupDecision,
+  buildChangesSinceAwayDigest,
+  freezeDelegatedDelivery,
+  resolveDelegationQuery,
+} from './workDelegationContinuity';
+import { verifyWorkGithubCheckEvidence } from './workGithubEvidence';
+import { recordVerifiedClientRetestEvidence } from './workRetestEvidence';
 import { executePreparedExternalAction, publishWorkReport, syncWorkAdoState } from './externalWorkActions';
 import {
   buildWorkflowExecutionReport,
@@ -281,6 +289,50 @@ export const ROCKETX_DYNAMIC_TOOLS: DynamicToolSpec[] = [
       requirementsVersion: { type: 'integer', minimum: 0 }, contentVersion: { type: 'integer', minimum: 0 },
       criterionIds: { type: 'array', items: { type: 'string' }, minItems: 1 },
     }, required: ['todoId', 'project', 'buildId', 'requirementsVersion', 'contentVersion', 'criterionIds'], additionalProperties: false },
+  },
+  {
+    type: 'function', name: 'verify_work_github_check_evidence',
+    get description() { return t('agent.hostTools.tool.verify_work_github_check_evidence'); },
+    inputSchema: { type: 'object', properties: {
+      todoId: { type: 'string' }, owner: { type: 'string' }, repo: { type: 'string' },
+      prNumber: { type: 'integer', minimum: 1 }, checkName: { type: 'string' },
+      expectedHeadSha: { type: 'string' },
+      requirementsVersion: { type: 'integer', minimum: 0 }, contentVersion: { type: 'integer', minimum: 0 },
+      criterionIds: { type: 'array', items: { type: 'string' }, minItems: 1 },
+    }, required: ['todoId', 'owner', 'repo', 'prNumber', 'checkName', 'requirementsVersion', 'contentVersion', 'criterionIds'], additionalProperties: false },
+  },
+  {
+    type: 'function', name: 'record_client_retest_evidence',
+    get description() { return t('agent.hostTools.tool.record_client_retest_evidence'); },
+    inputSchema: { type: 'object', properties: {
+      todoId: { type: 'string' }, clientPlatform: { type: 'string' }, releaseVersion: { type: 'string' },
+      expectedReleaseVersion: { type: 'string' }, headSha: { type: 'string' }, expectedHeadSha: { type: 'string' },
+      checkName: { type: 'string' }, outcome: { type: 'string', enum: ['passed', 'failed'] },
+      passedCount: { type: 'integer', minimum: 0 }, failedCount: { type: 'integer', minimum: 0 },
+      sourceKind: { type: 'string', enum: ['room_message', 'external_report'] },
+      sourceRef: { type: 'string' }, sourceUrl: { type: 'string' },
+      requirementsVersion: { type: 'integer', minimum: 0 }, contentVersion: { type: 'integer', minimum: 0 },
+      criterionIds: { type: 'array', items: { type: 'string' }, minItems: 1 },
+    }, required: ['todoId', 'clientPlatform', 'releaseVersion', 'checkName', 'outcome', 'sourceKind', 'sourceRef', 'sourceUrl', 'requirementsVersion', 'contentVersion', 'criterionIds'], additionalProperties: false },
+  },
+  {
+    type: 'function', name: 'query_work_delegation_status',
+    get description() { return t('agent.hostTools.tool.query_work_delegation_status'); },
+    inputSchema: { type: 'object', properties: {
+      query: { type: 'string' },
+      sinceMs: { type: 'integer', minimum: 0 },
+    }, additionalProperties: false },
+  },
+  {
+    type: 'function', name: 'control_work_delegation',
+    get description() { return t('agent.hostTools.tool.control_work_delegation'); },
+    inputSchema: { type: 'object', properties: {
+      action: { type: 'string', enum: ['freeze_delivery', 'answer_decision'] },
+      recordKey: { type: 'string' },
+      todoId: { type: 'string' },
+      reason: { type: 'string' },
+      answer: { type: 'string' },
+    }, required: ['action'], additionalProperties: false },
   },
   {
     type: 'function',
@@ -1241,6 +1293,81 @@ export async function executeRocketxDynamicTool(params: unknown): Promise<Dynami
       const evidence = await verifyWorkCiEvidence({ workId: requiredString(args, 'todoId'), project: requiredString(args, 'project'), buildId, requirementsVersion, contentVersion,
         criterionIds: Array.isArray(args.criterionIds) ? args.criterionIds.filter((item): item is string => typeof item === 'string') : [] });
       return response({ evidence, verification: 'ado_build_api', scope: 'ci_status_only' });
+    }
+    if (tool === 'verify_work_github_check_evidence') {
+      const prNumber = args.prNumber;
+      const requirementsVersion = args.requirementsVersion;
+      const contentVersion = args.contentVersion;
+      if (typeof prNumber !== 'number' || !Number.isInteger(prNumber) || typeof requirementsVersion !== 'number' || !Number.isInteger(requirementsVersion) || typeof contentVersion !== 'number' || !Number.isInteger(contentVersion)) throw new Error(t('agent.hostTools.ciParamsRequired'));
+      const evidence = await verifyWorkGithubCheckEvidence({
+        workId: requiredString(args, 'todoId'),
+        owner: requiredString(args, 'owner'),
+        repo: requiredString(args, 'repo'),
+        prNumber,
+        checkName: requiredString(args, 'checkName'),
+        expectedHeadSha: optionalString(args, 'expectedHeadSha') ?? null,
+        requirementsVersion,
+        contentVersion,
+        criterionIds: Array.isArray(args.criterionIds) ? args.criterionIds.filter((item): item is string => typeof item === 'string') : [],
+      });
+      return response({ evidence, verification: 'github_check_runs_api', scope: 'ci_status_only' });
+    }
+    if (tool === 'record_client_retest_evidence') {
+      const requirementsVersion = args.requirementsVersion;
+      const contentVersion = args.contentVersion;
+      if (typeof requirementsVersion !== 'number' || !Number.isInteger(requirementsVersion) || typeof contentVersion !== 'number' || !Number.isInteger(contentVersion)) throw new Error(t('agent.hostTools.ciParamsRequired'));
+      const outcome = requiredString(args, 'outcome') === 'failed' ? 'failed' : 'passed';
+      const sourceKind = requiredString(args, 'sourceKind') === 'room_message' ? 'room_message' : 'external_report';
+      const evidence = await recordVerifiedClientRetestEvidence({
+        workId: requiredString(args, 'todoId'),
+        clientPlatform: requiredString(args, 'clientPlatform'),
+        releaseVersion: requiredString(args, 'releaseVersion'),
+        expectedReleaseVersion: optionalString(args, 'expectedReleaseVersion') ?? null,
+        headSha: optionalString(args, 'headSha') ?? null,
+        expectedHeadSha: optionalString(args, 'expectedHeadSha') ?? null,
+        checkName: requiredString(args, 'checkName'),
+        outcome,
+        passedCount: typeof args.passedCount === 'number' && Number.isInteger(args.passedCount) ? args.passedCount : null,
+        failedCount: typeof args.failedCount === 'number' && Number.isInteger(args.failedCount) ? args.failedCount : null,
+        sourceKind,
+        sourceRef: requiredString(args, 'sourceRef'),
+        sourceUrl: requiredString(args, 'sourceUrl'),
+        requirementsVersion,
+        contentVersion,
+        criterionIds: Array.isArray(args.criterionIds) ? args.criterionIds.filter((item): item is string => typeof item === 'string') : [],
+      });
+      return response({ evidence, verification: 'client_retest_record', scope: 'client_retest_only' });
+    }
+    if (tool === 'query_work_delegation_status') {
+      const sinceMs = typeof args.sinceMs === 'number' && Number.isFinite(args.sinceMs) ? args.sinceMs : undefined;
+      if (sinceMs !== undefined) {
+        return response({ mode: 'away_digest', digest: buildChangesSinceAwayDigest(sinceMs) });
+      }
+      const query = optionalString(args, 'query') ?? '';
+      return response({ mode: 'query', result: resolveDelegationQuery(query) });
+    }
+    if (tool === 'control_work_delegation') {
+      const action = requiredString(args, 'action');
+      if (action === 'freeze_delivery') {
+        const res = await freezeDelegatedDelivery({
+          key: optionalString(args, 'recordKey'),
+          cardId: optionalString(args, 'todoId'),
+          reason: optionalString(args, 'reason') ?? '用户要求暂缓对外发送',
+          channel: 'dm',
+        });
+        return response({ action, result: res });
+      }
+      if (action === 'answer_decision') {
+        const actorId = useAuth.getState().user?._id ?? 'local-user';
+        const res = answerFollowupDecision({
+          key: requiredString(args, 'recordKey'),
+          answer: requiredString(args, 'answer'),
+          actorId,
+          channel: 'dm',
+        });
+        return response({ action, result: res });
+      }
+      throw new Error(`Unsupported control_work_delegation action: ${action}`);
     }
     if (tool === 'memory_search') {
       const query = optionalString(args, 'query');

@@ -15,6 +15,7 @@ import {
   formatRemoteCardPulseText,
 } from '../../apps/web/src/lib/workRemoteRadar';
 import { useWorkbench } from '../../apps/web/src/stores/workbench';
+import { resolveButlerAccountScope } from '../../apps/web/src/stores/butlerMemory';
 import { useWorkLedger } from '../../apps/web/src/stores/workLedger';
 import { useWorkPanelView } from '../../apps/web/src/stores/workPanelView';
 
@@ -247,8 +248,9 @@ test('后台远端对账尊重手动状态锁，且深度分析将不可信 CI �
   const prevPanel = useWorkPanelView.getState();
 
   try {
+    const scope = resolveButlerAccountScope();
     useWorkPanelView.setState({
-      scope: 'default',
+      scope,
       manualOverrides: {
         'card-locked': { stage: 'in_progress', waitState: 'none', lockedAt: Date.now() },
       },
@@ -424,10 +426,10 @@ test('后台远端对账尊重手动状态锁，且深度分析将不可信 CI �
       },
     });
 
-    await pollRemoteWorkSources('default', true);
+    await pollRemoteWorkSources(scope, true);
     assert.equal(adoRefreshed, 1);
 
-    const reconciled = await reconcileRemoteLinkedCards('default');
+    const reconciled = await reconcileRemoteLinkedCards(scope);
     assert.equal(reconciled, 1);
     assert.deepEqual(movedCards, [{ id: 'card-auto', stage: 'verifying' }]);
 

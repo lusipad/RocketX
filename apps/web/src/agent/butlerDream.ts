@@ -10,6 +10,8 @@ import {
 import { useButlerSkills } from '../stores/butlerSkills';
 import { useCodexWorkspace } from '../stores/codexWorkspace';
 import { useWorkLedger } from '../stores/workLedger';
+import { useWorkPanelView } from '../stores/workPanelView';
+import { distillWorkEpisodicToLongTermMemory } from './workMemoryBridge';
 
 export interface DreamMemoryArtifact {
   id: string;
@@ -349,6 +351,7 @@ export function buildDreamReflectionPrompt(input: {
   existingSkillSlugs: readonly string[];
   activeCardsSummary: readonly string[];
   acpErrorsSummary: readonly string[];
+  workDecisionsSummary?: readonly string[];
 }): string {
   return [
     '[Butler Daily Dream — Sleep-Time Consolidation & Self-Evolution]',
@@ -358,6 +361,9 @@ export function buildDreamReflectionPrompt(input: {
     ...(input.episodes.length > 0
       ? input.episodes.slice(0, 30).map((e) => `- [${e.source}/${e.kind}] ${e.summary}`)
       : ['- (no observations logged today)']),
+    ...(input.workDecisionsSummary && input.workDecisionsSummary.length > 0
+      ? ['', 'Work Panel Triage & Decision Trajectory Today:', ...input.workDecisionsSummary.slice(0, 15)]
+      : []),
     '',
     'Work Card & Sub-Agent Highlights:',
     ...(input.activeCardsSummary.length > 0 ? input.activeCardsSummary.slice(0, 12) : ['- (no active cards)']),
@@ -404,20 +410,37 @@ export async function executeButlerDreamCycle(
     useButlerSkills.getState().skills.map((s) => [s.slug, `${s.updatedAt}:${s.instructionsMd.length}`]),
   );
 
-  // Stage 1: Deterministic local hygiene (deduplicate memories, calibrate attention, prune watchpoints)
+  // Stage 1: Deterministic local hygiene (deduplicate memories, calibrate attention, distill work triage preferences, prune watchpoints)
   const memoriesConsolidated = await consolidateDuplicateMemories();
   const calibratedCount = await calibrateAttentionPreferences(options.insights, now);
+  const workTriageDistilledCount = await distillWorkEpisodicToLongTermMemory(
+    useButlerMemory.getState().accountScope,
+  );
   const watchpointsPruned = options.pruneExpiredWatchpoints(now);
 
   const recentWindow = now - 24 * 60 * 60_000;
   const recentEpisodes = options.observations.filter((o) => o.at >= recentWindow);
+  const recentWorkDecisions = useWorkPanelView
+    .getState()
+    .episodicMemory.filter((rec) => rec.createdAt >= recentWindow);
+  const workDecisionsSummary = recentWorkDecisions.slice(0, 15).map((rec) => {
+    const scopePart = rec.projectOrRepo ? ` (${rec.projectOrRepo})` : '';
+    const linkPart = rec.linkedCardTitle ? ` -> "${rec.linkedCardTitle}"` : '';
+    return `- [${rec.kind}]${scopePart} ${rec.title}${linkPart}${rec.reason ? `: ${rec.reason}` : ''}`;
+  });
   const recentInsights = options.insights.filter((i) => i.createdAt >= recentWindow);
-  const dismissedTitles = recentInsights
-    .filter((i) => i.userFeedback === 'dismissed')
-    .map((i) => i.title);
-  const acceptedTitles = recentInsights
-    .filter((i) => i.userFeedback === 'accepted')
-    .map((i) => i.title);
+  const dismissedTitles = [
+    ...recentInsights.filter((i) => i.userFeedback === 'dismissed').map((i) => i.title),
+    ...recentWorkDecisions
+      .filter((r) => r.kind === 'declined_triage')
+      .map((r) => (r.projectOrRepo ? `[${r.projectOrRepo}] ${r.title}` : r.title)),
+  ];
+  const acceptedTitles = [
+    ...recentInsights.filter((i) => i.userFeedback === 'accepted').map((i) => i.title),
+    ...recentWorkDecisions
+      .filter((r) => r.kind === 'accepted_triage' || r.kind === 'merged_entity')
+      .map((r) => r.title),
+  ];
 
   const activeCardsSummary = useWorkLedger.getState().cards
     .filter((c) => !c.done && Boolean(c.state))
@@ -450,6 +473,7 @@ export async function executeButlerDreamCycle(
       existingSkillSlugs: useButlerSkills.getState().skills.map((s) => s.slug),
       activeCardsSummary,
       acpErrorsSummary,
+      workDecisionsSummary,
     });
     const res = await options.runner({
       workspaceRoot,
@@ -541,7 +565,10 @@ export async function executeButlerDreamCycle(
   }
 
   const memCountAfter = memAfterList.length;
-  const memoriesCreated = Math.max(0, calibratedCount + (memCountAfter - (memCountBefore - memoriesConsolidated)));
+  const memoriesCreated = Math.max(
+    0,
+    calibratedCount + workTriageDistilledCount + (memCountAfter - (memCountBefore - memoriesConsolidated)),
+  );
   let skillsEvolved = 0;
   const skillSnapshots: DreamSkillSnapshot[] = [];
   for (const skill of useButlerSkills.getState().skills) {
@@ -577,8 +604,9 @@ export async function executeButlerDreamCycle(
     }
   }
 
+  const totalEpisodesReviewed = recentEpisodes.length + recentWorkDecisions.length;
   const highlights: string[] = [];
-  highlights.push(t('agent.dream.highlightEpisodes', { count: recentEpisodes.length }));
+  highlights.push(t('agent.dream.highlightEpisodes', { count: totalEpisodesReviewed }));
   if (memoriesConsolidated > 0) {
     highlights.push(t('agent.dream.highlightMerged', { count: memoriesConsolidated }));
   }
@@ -603,7 +631,7 @@ export async function executeButlerDreamCycle(
     dateKey: dateStr,
     at: now,
     trigger,
-    episodesReviewed: recentEpisodes.length,
+    episodesReviewed: totalEpisodesReviewed,
     memoriesConsolidated,
     memoriesCreated,
     skillsEvolved,

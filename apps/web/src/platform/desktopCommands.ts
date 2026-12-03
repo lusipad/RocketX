@@ -1892,6 +1892,42 @@ export async function butlerGithubGetPrFailedChecks(input: {
   return invoke<GitHubPrFailedChecksResult>('butler_github_get_pr_failed_checks', input);
 }
 
+export interface GitHubPrCheckRunItem {
+  id: number;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  htmlUrl?: string | null;
+  detailsUrl?: string | null;
+  headSha: string;
+  startedAt?: string | null;
+  completedAt?: string | null;
+  appName?: string | null;
+}
+
+export interface GitHubPrChecksResult {
+  apiBaseUrl: string;
+  owner: string;
+  repo: string;
+  prNumber: number;
+  prTitle: string;
+  prState: string;
+  merged: boolean;
+  htmlUrl: string;
+  headRef: string;
+  headSha: string;
+  totalChecks: number;
+  checks: GitHubPrCheckRunItem[];
+}
+
+export async function butlerGithubGetPrChecks(input: {
+  owner: string;
+  repo: string;
+  number: number;
+}): Promise<GitHubPrChecksResult> {
+  return invoke<GitHubPrChecksResult>('butler_github_get_pr_checks', input);
+}
+
 export interface GitHubRadarRepoInput {
   owner: string;
   repo: string;

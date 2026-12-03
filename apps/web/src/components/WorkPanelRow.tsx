@@ -1,5 +1,5 @@
 import { useState, type DragEvent } from 'react';
-import { ArrowRight, Check, GitBranch, History, Pencil, X } from 'lucide-react';
+import { ArrowRight, Check, GitBranch, GitPullRequest, History, Pencil, Sparkles, X } from 'lucide-react';
 import { parseWorkSessionProviderMeta } from '../agent/superAgentBridge';
 import { useI18n, type ResolvedLocale } from '../i18n';
 import { formatDate, formatDateTime } from '../i18n/format';
@@ -8,6 +8,10 @@ import type {
   WorkQuickStatusKey,
   WorkspaceGitBrief,
 } from '../lib/workCardDigest';
+import type {
+  CardEntityFootprint,
+  PreparedWorkBrief,
+} from '../lib/workIntelligence';
 import type { NativeWorkCard, NativeWorkSessionRecord } from '../platform/desktopCommands';
 import type { NativeWorkSnapshot } from '../platform/nativeWorkRuntime';
 import { useWorkPanelView } from '../stores/workPanelView';
@@ -43,11 +47,15 @@ export interface WorkPanelRowProps {
   updatedAt: number;
   roots: string[];
   gitBrief?: WorkspaceGitBrief | null;
+  entityFootprint?: CardEntityFootprint;
+  preparedBrief?: PreparedWorkBrief | null;
   quickStatus: WorkQuickStatusKey;
   hasAttention: boolean;
   isLiveRunning: boolean;
   isManualLocked: boolean;
   selected: boolean;
+  multiSelected?: boolean;
+  onToggleMultiSelect?: () => void;
   viewMode: WorkPanelViewMode;
   actingSessionId: string | null;
   onSelect: () => void;
@@ -72,11 +80,15 @@ export default function WorkPanelRow({
   updatedAt,
   roots,
   gitBrief,
+  entityFootprint,
+  preparedBrief,
   quickStatus,
   hasAttention,
   isLiveRunning,
   isManualLocked,
   selected,
+  multiSelected = false,
+  onToggleMultiSelect,
   viewMode,
   actingSessionId,
   onSelect,
@@ -132,7 +144,22 @@ export default function WorkPanelRow({
               : 'default'
       }
     >
-      <div className="work-first-row-status">
+      <div className="work-first-row-status flex items-center gap-1">
+        {onToggleMultiSelect && !card.done && (
+          <label
+            onClick={(e) => e.stopPropagation()}
+            onDragStart={(e) => e.stopPropagation()}
+            className="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded transition hover:bg-fill-hover"
+          >
+            <input
+              type="checkbox"
+              checked={multiSelected}
+              onChange={onToggleMultiSelect}
+              aria-label={t('agent.workPanel.delegateBar.selectCardAria', { title: card.title })}
+              className="h-3.5 w-3.5 cursor-pointer rounded border-line accent-primary opacity-55 transition group-hover:opacity-100 checked:opacity-100"
+            />
+          </label>
+        )}
         <WorkStatusMenu
           card={card}
           currentStatus={quickStatus}
@@ -164,6 +191,32 @@ export default function WorkPanelRow({
             </span>
           )}
           <span className={`align-middle ${card.done ? 'line-through opacity-70' : ''}`}>{card.title}</span>
+          {preparedBrief &&
+            !preparedBrief.dismissedAt &&
+            !card.done &&
+            !(
+              card.state.stage === 'verifying' &&
+              (preparedBrief.dispatchedAt || preparedBrief.anomaly === 'kickoff')
+            ) && (
+              <span
+                data-testid="prepared-draft-pill"
+                className={`ml-1.5 inline-flex items-center gap-1 rounded-full px-2 py-0.5 align-middle text-2xs font-medium ${
+                  preparedBrief.dispatchedAt
+                    ? 'bg-sky-500/12 text-sky-600 dark:text-sky-400'
+                    : 'bg-primary/12 text-primary'
+                }`}
+                title={preparedBrief.headline}
+              >
+                <Sparkles size={10} aria-hidden="true" />
+                <span>
+                  {preparedBrief.dispatchedAt
+                    ? t('agent.workPanel.draft.dispatchedPill')
+                    : preparedBrief.anomaly === 'kickoff'
+                      ? t('agent.workPanel.draft.kickoffPill')
+                      : t('agent.workPanel.draft.rowPill')}
+                </span>
+              </span>
+            )}
         </span>
         {digest && (
           <span
@@ -179,6 +232,23 @@ export default function WorkPanelRow({
             {project}
             {card.adoWorkItemId ? ` · #${card.adoWorkItemId}` : ''}
           </span>
+          {entityFootprint && entityFootprint.sessionCount > 1 && (
+            <span className="rounded-full bg-fill-2 px-1.5 py-0.5 text-2xs font-medium text-ink-2">
+              {t('agent.workPanel.footprint.sessionsCount', {
+                count: entityFootprint.sessionCount,
+              })}
+            </span>
+          )}
+          {entityFootprint &&
+            entityFootprint.prRefs.map((pr) => (
+              <span
+                key={pr.label}
+                className="inline-flex items-center gap-0.5 rounded bg-primary/10 px-1.5 py-0.5 font-medium text-primary"
+              >
+                <GitPullRequest size={10} aria-hidden="true" />
+                <span>{pr.label}</span>
+              </span>
+            ))}
           {gitBrief?.branch && (
             <span
               className="inline-flex max-w-[180px] items-center gap-0.5"

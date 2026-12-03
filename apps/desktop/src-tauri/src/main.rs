@@ -1770,6 +1770,7 @@ fn main() {
             github_connector::butler_github_get_issue_detail,
             github_connector::butler_github_get_pr_diff,
             github_connector::butler_github_get_pr_failed_checks,
+            github_connector::butler_github_get_pr_checks,
             github_connector::butler_github_create_comment,
             github_connector::butler_github_detect_workspace_repo,
             github_connector::butler_github_work_radar,

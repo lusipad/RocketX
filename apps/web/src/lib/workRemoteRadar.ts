@@ -7,7 +7,11 @@ import type {
 } from '../platform/desktopCommands';
 import type { Build, PullRequest, WorkItem } from '../stores/workbench';
 import { workContextPathKey } from './workContext';
-import type { WorkInspectionItem, WorkspaceGitBrief } from './workCardDigest';
+import {
+  isInspectionItemDismissed,
+  type WorkInspectionItem,
+  type WorkspaceGitBrief,
+} from './workCardDigest';
 
 export type RemoteWorkProvider = 'ado' | 'github';
 export type RemoteWorkKind = 'pr' | 'work_item' | 'issue' | 'ci_build';
@@ -115,12 +119,14 @@ function bareAccount(raw: string): string {
   return val;
 }
 
-function matchIdentity(account: string, unique: string, display = ''): boolean {
-  const q = account.trim().toLowerCase();
+function matchIdentity(account: string, unique: string | undefined, display = ''): boolean {
+  const q = (account ?? '').trim().toLowerCase();
   if (!q) return false;
-  if (unique.trim().toLowerCase() === q || display.trim().toLowerCase() === q) return true;
-  const qb = bareAccount(account);
-  return Boolean(qb && (bareAccount(unique) === qb || (display && bareAccount(display) === qb)));
+  const u = (unique ?? '').trim();
+  const d = (display ?? '').trim();
+  if (u.toLowerCase() === q || d.toLowerCase() === q) return true;
+  const qb = bareAccount(account ?? '');
+  return Boolean(qb && ((u && bareAccount(u) === qb) || (d && bareAccount(d) === qb)));
 }
 
 const DONE_STATES = new Set([
@@ -306,6 +312,22 @@ export function buildRemoteRadarSummary(input: {
     return null;
   };
 
+  // Deduplicate ADO builds to ONLY the latest build per (project, definition, PR/branch)
+  // so an older failed build never causes a false positive after a newer build succeeded!
+  const latestAdoBuildsMap = new Map<string, Build>();
+  for (const b of input.adoBuilds) {
+    const slotKey = `${(b.project || '').toLowerCase()}::${(b.definition || '').toLowerCase()}::${
+      b.pullRequestId ? `pr:${b.pullRequestId}` : (normalizeBranch(b.sourceBranch) || '').toLowerCase()
+    }`;
+    const prev = latestAdoBuildsMap.get(slotKey);
+    const bTs = parseTimestamp(b.finishTime || b.queueTime, 0);
+    const prevTs = prev ? parseTimestamp(prev.finishTime || prev.queueTime, 0) : -1;
+    if (!prev || bTs > prevTs || (bTs === prevTs && b.id > prev.id)) {
+      latestAdoBuildsMap.set(slotKey, b);
+    }
+  }
+  const latestAdoBuilds = [...latestAdoBuildsMap.values()];
+
   const candidates: RemoteWorkItemCandidate[] = [];
   const consumedAdoBuildIds = new Set<number>();
 
@@ -321,7 +343,7 @@ export function buildRemoteRadarSummary(input: {
       : !isMine && pr.reviewers.some((r) => matchIdentity(input.adoAccount, r.unique, r.name));
     const myVote = pr.reviewers.find((r) => matchIdentity(input.adoAccount, r.unique, r.name))?.vote ?? 0;
 
-    const matchingBuilds = input.adoBuilds.filter((b) => {
+    const matchingBuilds = latestAdoBuilds.filter((b) => {
       if (b.pullRequestId && b.pullRequestId === pr.id) return true;
       const bBranch = normalizeBranch(b.sourceBranch);
       if (
@@ -334,11 +356,11 @@ export function buildRemoteRadarSummary(input: {
       }
       return false;
     });
+    for (const mb of matchingBuilds) consumedAdoBuildIds.add(mb.id);
     const failedBuilds = matchingBuilds.filter((b) => {
       const res = (b.result || '').toLowerCase();
       return res === 'failed' || res === 'partiallysucceeded';
     });
-    for (const fb of failedBuilds) consumedAdoBuildIds.add(fb.id);
 
     const rejectingReviewer = pr.reviewers.find((r) => r.vote <= -5);
     const voted = pr.reviewers.filter((r) => r.vote !== 0);
@@ -433,12 +455,17 @@ export function buildRemoteRadarSummary(input: {
     // Closed remote ADO items are only relevant when linked to a still-open local card
     if (closed && !linkedCard) continue;
 
+    const changedAtMs = parseTimestamp(wi.changedDate, now);
+    const isStaleBacklog = Boolean(
+      wi.changedDate && !linkedCard && now - changedAtMs > 14 * 24 * 3_600_000,
+    );
+
     let anomaly: RemoteWorkAnomaly = null;
     let severity: 'high' | 'medium' | 'info' = 'info';
     if (closed && linkedCard) {
       anomaly = 'closed_ready_to_close';
       severity = 'info';
-    } else if (!closed && localDue && localDue < input.todayKey) {
+    } else if (!closed && !isStaleBacklog && localDue && localDue < input.todayKey) {
       anomaly = 'overdue';
       severity = 'high';
     }
@@ -468,17 +495,19 @@ export function buildRemoteRadarSummary(input: {
       targetBranch: null,
       headSha: null,
       webUrl: wi.webUrl,
-      updatedAt: parseTimestamp(wi.changedDate, now),
+      updatedAt: changedAtMs,
       workspaceRoot: findWorkspaceForRepoName(wi.project),
       linkedCardId: linkedCard?.id ?? null,
     });
   }
 
-  // 3) Normalize standalone failed ADO builds requested for me or matching a local card branch
-  for (const b of input.adoBuilds) {
+  // 3) Normalize standalone latest failed ADO builds requested for me or matching a local card branch
+  for (const b of latestAdoBuilds) {
     if (consumedAdoBuildIds.has(b.id)) continue;
     const res = (b.result || '').toLowerCase();
     if (res !== 'failed') continue;
+    const buildTs = parseTimestamp(b.finishTime || b.queueTime, now);
+    if (now - buildTs > 7 * 24 * 3_600_000) continue;
     const branch = normalizeBranch(b.sourceBranch);
     const mine = input.adoAccount ? matchIdentity(input.adoAccount, b.requestedFor, b.requestedFor) : true;
     const linkedCard = openCards.find((card) => {
@@ -793,21 +822,22 @@ export function buildRemoteInspectionItems(input: {
   const now = input.now ?? Date.now();
   const maxItems = input.maxItems ?? 3;
   const items: WorkInspectionItem[] = [];
-  const isDismissed = (id: string) => Boolean(input.dismissedIds[id]);
   const cardTitleById = new Map(input.cards.map((c) => [c.id, c.title]));
 
   for (const cand of input.summary.items) {
     if (!cand.anomaly) continue;
+    if (cand.isDraft && !cand.linkedCardId) continue;
+    if (cand.relation === 'repo_active' && !cand.linkedCardId) continue;
+    if (!cand.linkedCardId && now - cand.updatedAt > 14 * 24 * 3_600_000) continue;
 
+    let item: WorkInspectionItem | null = null;
     if (cand.anomaly === 'ci_failed') {
-      const id = `remote-ci:${cand.key}:${cand.headSha ?? cand.updatedAt}`;
-      if (isDismissed(id)) continue;
       const checkInfo =
         cand.failedCheckNames.length > 0
           ? cand.failedCheckNames.join(', ')
           : cand.branch || cand.projectOrRepo;
-      items.push({
-        id,
+      item = {
+        id: `remote-ci:${cand.key}`,
         kind: 'remote_risk',
         severity: 'high',
         title: input.labels.ciFailedTitle(
@@ -820,12 +850,10 @@ export function buildRemoteInspectionItems(input: {
         cardId: cand.linkedCardId ?? undefined,
         workspaceRoot: cand.workspaceRoot ?? undefined,
         remoteKey: cand.key,
-      });
+      };
     } else if (cand.anomaly === 'changes_requested') {
-      const id = `remote-changes:${cand.key}:${cand.updatedAt}`;
-      if (isDismissed(id)) continue;
-      items.push({
-        id,
+      item = {
+        id: `remote-changes:${cand.key}`,
         kind: 'remote_risk',
         severity: 'high',
         title: input.labels.changesRequestedTitle(
@@ -838,13 +866,11 @@ export function buildRemoteInspectionItems(input: {
         cardId: cand.linkedCardId ?? undefined,
         workspaceRoot: cand.workspaceRoot ?? undefined,
         remoteKey: cand.key,
-      });
+      };
     } else if (cand.anomaly === 'review_needed') {
-      const id = `remote-review:${cand.key}`;
-      if (isDismissed(id)) continue;
       const hours = Math.max(1, Math.floor(Math.max(0, now - cand.updatedAt) / 3_600_000));
-      items.push({
-        id,
+      item = {
+        id: `remote-review:${cand.key}`,
         kind: 'remote_risk',
         severity: cand.severity,
         title: input.labels.reviewNeededTitle(
@@ -857,12 +883,10 @@ export function buildRemoteInspectionItems(input: {
         cardId: cand.linkedCardId ?? undefined,
         workspaceRoot: cand.workspaceRoot ?? undefined,
         remoteKey: cand.key,
-      });
+      };
     } else if (cand.anomaly === 'overdue' && !cand.linkedCardId) {
-      const id = `remote-overdue:${cand.key}:${cand.dueDate ?? ''}`;
-      if (isDismissed(id)) continue;
-      items.push({
-        id,
+      item = {
+        id: `remote-overdue:${cand.key}`,
         kind: 'remote_risk',
         severity: 'high',
         title: input.labels.overdueTitle(cand.displayRef, cand.title),
@@ -870,16 +894,14 @@ export function buildRemoteInspectionItems(input: {
         actionLabel: input.labels.actionImportWork,
         primaryAction: 'import_remote',
         remoteKey: cand.key,
-      });
+      };
     } else if (
       (cand.anomaly === 'merged_ready_to_close' || cand.anomaly === 'closed_ready_to_close') &&
       cand.linkedCardId
     ) {
-      const id = `remote-merged:${cand.linkedCardId}:${cand.key}`;
-      if (isDismissed(id)) continue;
       const cardTitle = cardTitleById.get(cand.linkedCardId) || cand.title;
-      items.push({
-        id,
+      item = {
+        id: `remote-merged:${cand.linkedCardId}:${cand.key}`,
         kind: 'ready_to_close',
         severity: 'info',
         title: input.labels.mergedReadyTitle(cardTitle, cand.displayRef),
@@ -888,9 +910,12 @@ export function buildRemoteInspectionItems(input: {
         primaryAction: 'mark_done',
         cardId: cand.linkedCardId,
         remoteKey: cand.key,
-      });
+      };
     }
 
+    if (item && !isInspectionItemDismissed(input.dismissedIds, item)) {
+      items.push(item);
+    }
     if (items.length >= maxItems) break;
   }
 
