@@ -22,11 +22,13 @@ const MEMORY_TOPICS_DIR: &str = "memory";
 const SKILLS_DIR: &str = "skills";
 const UNDO_HISTORY_DIR: &str = ".history";
 const UNDO_HISTORY_FILE: &str = "undo.jsonl";
+const SCOPE_META_FILENAME: &str = ".scope.json";
 
 const MAX_UNDO_REVISIONS: usize = 20;
 const MAX_MARKDOWN_BYTES: usize = 256 * 1024;
 const MAX_UNDO_HISTORY_BYTES: usize = MAX_MARKDOWN_BYTES * 8;
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+const MAX_SCOPE_META_BYTES: usize = 4 * 1024;
 const MAX_SLUG_LEN: usize = 48;
 const MAX_NAME_LEN: usize = 80;
 const MAX_PURPOSE_LEN: usize = 512;
@@ -247,9 +249,17 @@ fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn scope_folder_name(account_scope: &str) -> String {
+fn canonical_account_scope(account_scope: &str) -> &str {
     let trimmed = account_scope.trim();
-    let canonical = if trimmed.is_empty() { "local" } else { trimmed };
+    if trimmed.is_empty() {
+        "local"
+    } else {
+        trimmed
+    }
+}
+
+fn scope_folder_name(account_scope: &str) -> String {
+    let canonical = canonical_account_scope(account_scope);
     let mut hasher = Sha256::new();
     hasher.update(canonical.as_bytes());
     let digest = hasher.finalize();
@@ -598,7 +608,22 @@ fn ensure_scope_dir(base_dir: &Path, account_scope: &str) -> Result<PathBuf, Str
     fs::create_dir_all(base_dir).map_err(|e| format!("无法初始化应用数据目录：{e}"))?;
     let bots_root = ensure_safe_child_dir(base_dir, BOTS_ROOT_DIR, "Bot 根目录")?;
     let scope_name = scope_folder_name(account_scope);
-    ensure_safe_child_dir(&bots_root, &scope_name, "Bot 账号隔离目录")
+    let scope_dir = ensure_safe_child_dir(&bots_root, &scope_name, "Bot 账号隔离目录")?;
+    let canonical = canonical_account_scope(account_scope);
+    let encoded = serde_json::to_string(&serde_json::json!({ "accountScope": canonical }))
+        .map_err(|e| format!("序列化 Bot 账号范围元数据失败：{e}"))?;
+    let meta_path = scope_dir.join(SCOPE_META_FILENAME);
+    reject_symlink_file(&meta_path, SCOPE_META_FILENAME)?;
+    let existing = read_safe_text_file(&meta_path, MAX_SCOPE_META_BYTES, SCOPE_META_FILENAME)?;
+    if existing.as_deref() != Some(encoded.as_str()) {
+        atomic_write_bytes(
+            &meta_path,
+            encoded.as_bytes(),
+            MAX_SCOPE_META_BYTES,
+            SCOPE_META_FILENAME,
+        )?;
+    }
+    Ok(scope_dir)
 }
 
 fn check_bot_home_safety(bot_dir: &Path) -> Result<(), String> {
@@ -834,9 +859,12 @@ pub(crate) fn render_bot_agents_guide(profile: &BotProfileRecord) -> String {
 - `skills/`: Per-bot reusable skills scoped to `{safe_name}`.\n\n\
 ## Worker-First Code Delegation Rules\n\
 1. This Bot runs inside its isolated Bot Home directory as coordinator and planner.\n\
-2. Delegate code changes, repository investigations, builds, and test runs to isolated Worker sessions (`bot_delegate_worker`) rather than mutating project repositories directly from the Bot Home session.\n\
+2. Delegate code changes, repository investigations, builds, and test runs to isolated Worker sessions (`bot_delegate_worker` or `rocketx_bot_delegate_worker`) rather than mutating project repositories directly from the Bot Home session.\n\
 3. After dispatching a Worker, summarize the assignment clearly and end your turn cleanly; wait for event-driven mailbox wakeup when the Worker reports completion or requests input.\n\
-4. Keep exported packages (`BotPackageV1`) free of secrets, tokens, private keys, local absolute paths, and live session IDs.\n",
+4. Keep exported packages (`BotPackageV1`) free of secrets, tokens, private keys, local absolute paths, and live session IDs.\n\n\
+## Engine-Agnostic Bot Bridge (`rocketx_bot` MCP & CLI)\n\
+- **MCP Server (`rocketx_bot`)**: When running under Claude Code, Codex CLI, ACP, or any external MCP-capable agent, use the `rocketx_bot_*` tools: `rocketx_bot_list`, `rocketx_bot_home_read`, `rocketx_bot_memory_append`, `rocketx_bot_mailbox_list`, `rocketx_bot_mailbox_send`, `rocketx_bot_delegate_worker`, `rocketx_bot_handover_workspace`, and `rocketx_bot_propose_create`.\n\
+- **CLI Fallback (`ROCKETX_BOT_CLI_COMMAND --bot-cli`)**: In PTY shells or non-MCP runtimes, invoke `$ROCKETX_BOT_CLI_COMMAND --bot-cli <subcommand>` (`list`, `home-read`, `memory-append`, `mailbox-list`, `mailbox-send`, `delegate-worker`, `handover-workspace`, `propose-create`). Inherited `ROCKETX_BOT_DATA_DIR`, `ROCKETX_BOT_ACCOUNT_SCOPE`, and `ROCKETX_BOT_ID` environment variables bind your scope and Bot identity automatically.\n",
         slug = profile.slug,
         id = profile.id,
         engine = profile.engine_kind,
@@ -2768,6 +2796,11 @@ mod tests {
         assert!(agents_v1.contains("SOUL.md"));
         assert!(agents_v1.contains("MEMORY.md"));
         assert!(agents_v1.contains("bot_delegate_worker"));
+        assert!(agents_v1.contains("rocketx_bot"));
+        assert!(agents_v1.contains("rocketx_bot_delegate_worker"));
+        assert!(agents_v1.contains("rocketx_bot_memory_append"));
+        assert!(agents_v1.contains("rocketx_bot_mailbox_send"));
+        assert!(agents_v1.contains("ROCKETX_BOT_CLI_COMMAND --bot-cli"));
 
         // Write 22 edits to verify MAX_UNDO_REVISIONS = 20 cap and undo restoration
         for rev in 2..=23 {
@@ -3200,5 +3233,48 @@ mod tests {
         let after_undo = undo_bot_home_in_root(&tmp.0, scope, &created.id).unwrap();
         assert!(after_undo.soul_content.starts_with("rev-7\n"));
         assert!(after_undo.memory_content.starts_with("mem-7\n"));
+    }
+
+    #[test]
+    fn scope_metadata_persists_canonical_account_scope_and_rejects_symlinks() {
+        let tmp = TempRoot::new("scope-meta");
+
+        let signed_in_scope = "alice@chat.example.com";
+        let bots = list_bots_in_root(&tmp.0, signed_in_scope).unwrap();
+        assert_eq!(bots.len(), 1);
+        let scope_dir = tmp
+            .0
+            .join(BOTS_ROOT_DIR)
+            .join(scope_folder_name(signed_in_scope));
+        let meta_path = scope_dir.join(SCOPE_META_FILENAME);
+        let meta_raw = fs::read_to_string(&meta_path).unwrap();
+        let meta_json: serde_json::Value = serde_json::from_str(&meta_raw).unwrap();
+        assert_eq!(meta_json["accountScope"], signed_in_scope);
+
+        // Blank scope canonicalizes to "local"
+        let _ = list_bots_in_root(&tmp.0, "   ").unwrap();
+        let local_meta_path = tmp
+            .0
+            .join(BOTS_ROOT_DIR)
+            .join(scope_folder_name("local"))
+            .join(SCOPE_META_FILENAME);
+        let local_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&local_meta_path).unwrap()).unwrap();
+        assert_eq!(local_json["accountScope"], "local");
+
+        // Symlinked .scope.json must be refused
+        let outside = tmp.0.join("outside-scope.json");
+        fs::write(&outside, r#"{"accountScope":"spoofed"}"#).unwrap();
+        let _ = fs::remove_file(&meta_path);
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &meta_path).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&outside, &meta_path).is_ok();
+        if linked {
+            assert!(
+                list_bots_in_root(&tmp.0, signed_in_scope).is_err(),
+                "symlinked .scope.json must be refused"
+            );
+        }
     }
 }

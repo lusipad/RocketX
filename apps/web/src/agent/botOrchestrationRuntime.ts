@@ -19,9 +19,16 @@
 
 import type { AttentionItem } from '../lib/agentAttention';
 import {
+  parseBridgeActionEnvelope,
+  type DispatchMailboxMessageRecord,
+  type ParsedBridgeActionEnvelope,
+  type ParsedProposeCreateBridgeAction,
+} from '../lib/botBridgeContract';
+import {
   BUILTIN_BUTLER_BOT_ID,
   buildBotSessionPreamble,
   createDefaultLocalButlerBot,
+  type BotEngineKind,
   type BotHomeSnapshot,
   type BotProfileRecord,
 } from '../lib/botProfiles';
@@ -45,6 +52,7 @@ import type {
   MailboxListFilter,
   MailboxMessageKind,
   MailboxMessageRecord,
+  MailboxReplyInput,
   MailboxSendInput,
   RegisterDispatchAuthorityInput,
 } from '../lib/dispatchMailbox';
@@ -56,6 +64,7 @@ import {
   listDispatchMailboxMessages,
   prepareNativeWorktree,
   registerDispatchMailboxAuthority,
+  replyDispatchMailboxMessage,
   sendDispatchMailboxMessage,
   type NativeManagedWorktreeInfo,
   type NativeWorkCard,
@@ -76,6 +85,8 @@ const MAILBOX_PENDING_SUPPLEMENT_LIMIT = 100;
 const MAX_PROCESSED_IDS_PER_SCOPE = 4_000;
 const MAX_FALLBACK_MAILBOX_MESSAGES = 500;
 const MAX_WORKER_ORIGIN_RECORDS = 500;
+const BRIDGE_ACK_SENDER_ID = 'rocketx:bridge_runtime';
+const BRIDGE_ACK_RECIPIENT_ID = 'rocketx:bridge_ack';
 
 export const MAX_WAKEUP_DELIVERY_ATTEMPTS = 3;
 
@@ -85,6 +96,21 @@ export type BotCollaborationKind = 'question' | 'handoff' | 'status';
 export type BotToBotMessageKind =
   | BotCollaborationKind
   | Extract<MailboxMessageKind, 'ask' | 'reply' | 'escalation' | 'gate'>;
+
+export interface StartBotSessionInput {
+  accountScope: string;
+  botId: string;
+  initialPrompt?: string;
+  agentIdOverride?: string;
+}
+
+export interface StartBotSessionResult {
+  botId: string;
+  engineKind: BotEngineKind;
+  targetKind: 'codex_thread' | 'acp_session';
+  sessionRef: string;
+  homeDir: string;
+}
 
 export interface BotOrchestrationDrivers {
   isDesktop: () => boolean;
@@ -97,6 +123,7 @@ export interface BotOrchestrationDrivers {
   }) => Promise<NativeManagedWorktreeInfo>;
   listMailboxMessages: (filter?: MailboxListFilter | null) => Promise<MailboxMessageRecord[]>;
   sendMailboxMessage: (input: MailboxSendInput) => Promise<MailboxMessageRecord>;
+  replyMailboxMessage: (input: MailboxReplyInput) => Promise<MailboxMessageRecord>;
   registerDispatchAuthority: (
     input: RegisterDispatchAuthorityInput,
   ) => Promise<DispatchAuthorityRecord>;
@@ -115,6 +142,25 @@ export interface BotOrchestrationDrivers {
     title: string;
     todoId: string;
   }) => Promise<{ threadId: string }>;
+  startAcpBotSession: (input: {
+    accountScope: string;
+    bot: BotProfileRecord;
+    agentId: string;
+    homeDir: string;
+    title: string;
+    preamble: string;
+    initialPrompt?: string;
+    existingSessionKey?: string | null;
+  }) => Promise<{ sessionKey: string; reused?: boolean }>;
+  startCodexBotThread: (input: {
+    accountScope: string;
+    bot: BotProfileRecord;
+    workspaceRoot: string;
+    title: string;
+    preamble: string;
+    initialPrompt?: string;
+    existingThreadId?: string | null;
+  }) => Promise<{ threadId: string; workspaceRoot: string; reused?: boolean }>;
   wakeCodexThread: (input: {
     threadId: string;
     prompt: string;
@@ -446,6 +492,42 @@ function sendFallbackMailboxMessage(input: MailboxSendInput): MailboxMessageReco
   return record;
 }
 
+function replyFallbackMailboxMessage(input: MailboxReplyInput): MailboxMessageRecord {
+  const now = activeDrivers.now();
+  const replyToId = input.replyToId.trim();
+  const parent = fallbackMailboxMessages.find((msg) => msg.id === replyToId) ?? null;
+  if (
+    parent
+    && (parent.kind === 'ask' || parent.kind === 'escalation' || parent.kind === 'gate')
+  ) {
+    parent.status = 'resolved';
+    parent.updatedAt = now;
+  }
+  const record: MailboxMessageRecord = {
+    id: createUuid('mbx'),
+    threadId: parent?.threadId ?? createUuid('thread'),
+    taskId: parent?.taskId ?? `reply:${replyToId}`,
+    dispatchId: parent?.dispatchId ?? `reply:${replyToId}`,
+    kind: 'reply',
+    senderId: input.senderId.trim(),
+    recipientId:
+      normalizeOptionalString(input.recipientId) ?? parent?.senderId ?? BRIDGE_ACK_RECIPIENT_ID,
+    incarnation: normalizeOptionalString(input.incarnation),
+    sessionId: normalizeOptionalString(input.sessionId),
+    paneKey: normalizeOptionalString(input.paneKey),
+    bodyJson: input.bodyJson,
+    replyToId,
+    status: 'delivered',
+    createdAt: now,
+    updatedAt: now,
+  };
+  fallbackMailboxMessages.push(record);
+  while (fallbackMailboxMessages.length > MAX_FALLBACK_MAILBOX_MESSAGES) {
+    fallbackMailboxMessages.shift();
+  }
+  return record;
+}
+
 const defaultDrivers: BotOrchestrationDrivers = {
   isDesktop: () => isTauri || isTauriRuntime(),
   now: () => Date.now(),
@@ -466,6 +548,12 @@ const defaultDrivers: BotOrchestrationDrivers = {
       return sendFallbackMailboxMessage(input);
     }
     return sendDispatchMailboxMessage(input);
+  },
+  replyMailboxMessage: async (input) => {
+    if (!activeDrivers.isDesktop()) {
+      return replyFallbackMailboxMessage(input);
+    }
+    return replyDispatchMailboxMessage(input);
   },
   registerDispatchAuthority: async (input) => {
     if (!activeDrivers.isDesktop()) {
@@ -537,6 +625,129 @@ const defaultDrivers: BotOrchestrationDrivers = {
     const ws = useCodexWorkspace.getState();
     const threadId = await ws.startTask(prompt, title, { workspaceRoot, background: true });
     return { threadId };
+  },
+  startAcpBotSession: async ({
+    bot,
+    agentId,
+    homeDir,
+    title,
+    preamble,
+    initialPrompt,
+    existingSessionKey,
+  }) => {
+    const acp = useAcpAgents.getState();
+    const normalizedExisting = normalizeOptionalString(existingSessionKey);
+    const existing = normalizedExisting ? acp.sessions[normalizedExisting] : undefined;
+    const trimmedPrompt = normalizeOptionalString(initialPrompt);
+    const combinedPrompt = trimmedPrompt
+      ? trimmedPrompt.includes('<rocketx_bot_identity>')
+        ? trimmedPrompt
+        : `${preamble}\n\n${trimmedPrompt}`
+      : null;
+
+    if (
+      existing
+      && existing.agentId === agentId
+      && existing.status !== 'stopped'
+      && existing.status !== 'error'
+    ) {
+      acp.setActiveSession(existing.sessionKey);
+      if (combinedPrompt) {
+        if (existing.status === 'running' || existing.status === 'waiting_approval') {
+          acp.enqueuePrompt(existing.sessionKey, combinedPrompt);
+        } else {
+          await acp.sendPrompt(existing.sessionKey, combinedPrompt, { injectMemory: false });
+        }
+      }
+      return { sessionKey: existing.sessionKey, reused: true };
+    }
+
+    const session = await acp.startSession({
+      agentId,
+      workspaceRoot: homeDir,
+      autonomyMode: bot.permissionMode,
+      title,
+    });
+    useAcpAgents.getState().setActiveSession(session.sessionKey);
+    if (combinedPrompt) {
+      await useAcpAgents.getState().sendPrompt(session.sessionKey, combinedPrompt, {
+        injectMemory: false,
+      });
+    }
+    return { sessionKey: session.sessionKey, reused: false };
+  },
+  startCodexBotThread: async ({
+    accountScope,
+    bot,
+    workspaceRoot,
+    title,
+    initialPrompt,
+    existingThreadId,
+  }) => {
+    const ws = useCodexWorkspace.getState();
+    const normalizedExisting = normalizeOptionalString(existingThreadId);
+    const existingKnown = normalizedExisting
+      ? Boolean(
+          ws.threadStates[normalizedExisting]
+          || ws.threads.some((thread) => thread.id === normalizedExisting),
+        )
+      : false;
+
+    let threadId: string;
+    let resolvedWorkspaceRoot =
+      (normalizedExisting && ws.threadStates[normalizedExisting]?.workspaceRoot)
+      || (normalizedExisting && ws.threads.find((t) => t.id === normalizedExisting)?.cwd)
+      || normalizeOptionalString(workspaceRoot)
+      || ws.butlerWorkspaceRoot
+      || ws.workspaceRoot
+      || ws.defaultWorkspaceRoot;
+    let reused = false;
+
+    if (normalizedExisting && existingKnown) {
+      await ws.resumeThread(normalizedExisting, {
+        workspaceRoot: resolvedWorkspaceRoot,
+        background: false,
+      });
+      threadId = normalizedExisting;
+      reused = true;
+    } else {
+      if (resolvedWorkspaceRoot && resolvedWorkspaceRoot !== ws.workspaceRoot) {
+        await ws.setWorkspaceRoot(resolvedWorkspaceRoot);
+      }
+      if (!useCodexWorkspace.getState().selectedModel) {
+        await useCodexWorkspace.getState().connect({ refreshThreads: false });
+      }
+      threadId = await useCodexWorkspace.getState().startThread(title);
+      resolvedWorkspaceRoot =
+        useCodexWorkspace.getState().threadStates[threadId]?.workspaceRoot
+        || resolvedWorkspaceRoot;
+    }
+
+    const latestBot = useBotProfiles.getState().bots.find((item) => item.id === bot.id);
+    if (latestBot && latestBot.activeChatThreadId !== threadId) {
+      await useBotProfiles.getState().updateBot(accountScope, {
+        botId: bot.id,
+        activeChatThreadId: threadId,
+      });
+    }
+
+    const trimmedPrompt = normalizeOptionalString(initialPrompt);
+    if (trimmedPrompt) {
+      const latestWs = useCodexWorkspace.getState();
+      const sendWorkspaceRoot =
+        latestWs.threadStates[threadId]?.workspaceRoot || resolvedWorkspaceRoot;
+      await latestWs.send(trimmedPrompt, [], undefined, {
+        threadId,
+        workspaceRoot: sendWorkspaceRoot,
+        scope: latestWs.scope,
+      });
+    }
+
+    return {
+      threadId,
+      workspaceRoot: resolvedWorkspaceRoot,
+      reused,
+    };
   },
   wakeCodexThread: async ({ threadId, prompt, workspaceRoot }) => {
     const ws = useCodexWorkspace.getState();
@@ -1885,15 +2096,127 @@ function isPollStillCurrentForScope(epoch: number, scope: string): boolean {
   return epoch === runtimeEpoch && useBotProfiles.getState().accountScope === scope;
 }
 
+function isBridgeAckMessage(message: MailboxMessageRecord): boolean {
+  return (
+    message.kind === 'reply'
+    && (message.recipientId === BRIDGE_ACK_RECIPIENT_ID || message.senderId === BRIDGE_ACK_SENDER_ID)
+  );
+}
+
+function objectHasBridgeActionKey(raw: string | null | undefined): boolean {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed || !trimmed.includes('bridgeAction')) return false;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const obj = parsed as Record<string, unknown>;
+    if ('bridgeAction' in obj) return true;
+    for (const key of ['metadata', 'meta']) {
+      const nested = obj[key];
+      if (nested && typeof nested === 'object' && !Array.isArray(nested) && 'bridgeAction' in nested) {
+        return true;
+      }
+    }
+    if (typeof obj.metadataJson === 'string' && objectHasBridgeActionKey(obj.metadataJson)) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function hasRawBridgeActionMarker(message: DispatchMailboxMessageRecord): boolean {
+  return (
+    objectHasBridgeActionKey(message.metadataJson)
+    || objectHasBridgeActionKey(message.bodyJson)
+  );
+}
+
+function buildProposeCreateAttentionItem(
+  parsed: ParsedProposeCreateBridgeAction,
+  originBot: BotProfileRecord,
+  createdAt: number,
+  now: number,
+): AttentionItem {
+  const details: string[] = [];
+  if (parsed.engineKind) details.push(`engine=${parsed.engineKind}`);
+  if (parsed.permissionMode) details.push(`permission=${parsed.permissionMode}`);
+  if (parsed.templateId) details.push(`template=${parsed.templateId}`);
+  const detailSuffix = details.length > 0 ? ` [${details.join(', ')}]` : '';
+
+  return {
+    id: `bot-propose-create:${parsed.slug}:${parsed.messageId}`,
+    sourceKind: 'butler_approval',
+    bucket: 'needs_you',
+    severity: 'high',
+    title: `Bot Creation Proposal · ${parsed.name} (${parsed.slug})`,
+    summary: `Proposed by ${originBot.name} (${originBot.id}) via ${parsed.bridgeSource}: "${parsed.name}" (${parsed.slug}) — ${parsed.purpose}${detailSuffix}. Owner confirmation in Bot Studio is required before creating this Bot.`,
+    workspaceRoot: null,
+    provider: `bot:${originBot.slug}`,
+    targetView: 'conversation',
+    targetId: originBot.id,
+    requestId: parsed.messageId,
+    stateStartedAt: createdAt || now,
+    updatedAt: now,
+  };
+}
+
+function buildBridgeFailureAttentionItem(
+  parsed: ParsedBridgeActionEnvelope,
+  originBot: BotProfileRecord | null,
+  attempts: number,
+  errMsg: string,
+  createdAt: number,
+  now: number,
+): AttentionItem {
+  return {
+    id: `bot-bridge-error:${parsed.kind}:${parsed.messageId}`,
+    sourceKind: 'butler_approval',
+    bucket: 'needs_you',
+    severity: 'high',
+    title: `${originBot?.name ?? parsed.originBotId} · Bridge Action Failed (${parsed.kind})`,
+    summary: `Bridge action "${parsed.kind}" (${parsed.bridgeSource}) failed after ${attempts} attempts: ${errMsg}`,
+    workspaceRoot: 'workspaceRoot' in parsed ? parsed.workspaceRoot : null,
+    provider: `bot:${originBot?.slug ?? parsed.originBotId}`,
+    targetView: originBot?.engineKind === 'acp' ? 'acp-hub' : 'conversation',
+    targetId: originBot?.id ?? parsed.originBotId,
+    requestId: parsed.messageId,
+    stateStartedAt: createdAt || now,
+    updatedAt: now,
+  };
+}
+
+async function ackBridgeMailboxMessage(
+  messageId: string,
+  body: Record<string, unknown>,
+): Promise<MailboxMessageRecord | null> {
+  return activeDrivers
+    .replyMailboxMessage({
+      replyToId: messageId,
+      senderId: BRIDGE_ACK_SENDER_ID,
+      recipientId: BRIDGE_ACK_RECIPIENT_ID,
+      bodyJson: JSON.stringify({
+        bridgeAck: true,
+        ...body,
+      }),
+    })
+    .catch(() => null);
+}
+
 /**
- * Polls DispatchMailbox for actionable Bot wakeup messages and delivers fenced
- * wakeup prompts to matching Bot sessions (`codex_thread`, `acp_session`, or
- * `bot_inbox_only` attention signals).
+ * Polls DispatchMailbox for actionable Bot wakeup messages and out-of-process
+ * `rocketx_bot` MCP/CLI bridge actions (`delegate_worker`, `handover_workspace`,
+ * `propose_create`), delivering fenced wakeup prompts to matching Bot sessions
+ * (`codex_thread`, `acp_session`, or `bot_inbox_only` attention signals).
  *
  * - Guards against concurrent overlapping polls per `accountScope` using a per-call
  *   lock token so pre-reset polls cannot clear a newer poll's lock
  * - Hydrates cold/switched `useBotProfiles` stores first and never marks messages
  *   processed while `bots` is empty or after an account scope switch
+ * - Inspects active messages with `parseBridgeActionEnvelope` BEFORE standard wakeup
+ *   routing, acknowledging executed bridge actions via `replyMailboxMessage`
  * - Tracks processed message IDs via `BotWakeupRouterState` ONLY AFTER delivery
  *   succeeds or a message is deterministically skipped
  * - Bounds repeated delivery failures (`MAX_WAKEUP_DELIVERY_ATTEMPTS = 3`) so a
@@ -1936,6 +2259,13 @@ export async function pollAndDispatchBotWakeups(
     let routerState = getOrCreateRouterState(scope);
     const failureAttempts = getOrCreateFailureMap(scope);
 
+    const markProcessed = (id: string) => {
+      routerState = boundRouterProcessedIds(
+        markWakeupMessageProcessed(routerState, id, activeDrivers.now()),
+      );
+      routerStateByScope.set(scope, routerState);
+    };
+
     for (const message of messages) {
       if (!isPollStillCurrentForScope(epoch, scope)) {
         break;
@@ -1952,6 +2282,277 @@ export async function pollAndDispatchBotWakeups(
         continue;
       }
 
+      if (
+        message.status === 'resolved'
+        || message.status === 'rejected_stale'
+        || isBridgeAckMessage(message)
+      ) {
+        markProcessed(message.id);
+        skippedCount += 1;
+        continue;
+      }
+
+      const bridgeAction = parseBridgeActionEnvelope(message);
+      if (bridgeAction) {
+        if (
+          bridgeAction.accountScope
+          && normalizeScope(bridgeAction.accountScope) !== scope
+        ) {
+          // Cross-account-scope fence: leave pending and unacked for the owning account scope.
+          skippedCount += 1;
+          continue;
+        }
+
+        const originBot = resolveBotProfileByRef(bots, bridgeAction.originBotId);
+        if (!originBot) {
+          if (
+            bridgeAction.accountScope
+            && normalizeScope(bridgeAction.accountScope) === scope
+          ) {
+            const skipAck = await ackBridgeMailboxMessage(message.id, {
+              acknowledgedAction: bridgeAction.kind,
+              status: 'skipped_missing_origin',
+              summary: 'Skipped bridge action: originating Bot not found in account scope',
+            });
+            if (epoch !== runtimeEpoch) {
+              break;
+            }
+            markProcessed(message.id);
+            if (skipAck?.id) {
+              markProcessed(skipAck.id);
+            }
+            skippedCount += 1;
+            if (useBotProfiles.getState().accountScope !== scope) {
+              break;
+            }
+            continue;
+          }
+          markProcessed(message.id);
+          skippedCount += 1;
+          continue;
+        }
+        if (originBot.paused) {
+          // Keep pending without dropping so the action runs once the Bot resumes.
+          skippedCount += 1;
+          continue;
+        }
+        if (
+          bridgeAction.kind === 'delegate_worker'
+          && bridgeAction.hopCount > routerState.maxHops
+        ) {
+          const rejectAck = await ackBridgeMailboxMessage(message.id, {
+            acknowledgedAction: 'delegate_worker',
+            status: 'rejected_hop_limit',
+            summary: 'Rejected delegate_worker bridge action: hop limit exceeded',
+          });
+          if (epoch !== runtimeEpoch) {
+            break;
+          }
+          markProcessed(message.id);
+          if (rejectAck?.id) {
+            markProcessed(rejectAck.id);
+          }
+          skippedCount += 1;
+          if (useBotProfiles.getState().accountScope !== scope) {
+            break;
+          }
+          continue;
+        }
+        if (bridgeAction.kind === 'handover_workspace') {
+          if ((bridgeAction.hopCount ?? 0) + 1 > routerState.maxHops) {
+            const rejectAck = await ackBridgeMailboxMessage(message.id, {
+              acknowledgedAction: 'handover_workspace',
+              status: 'rejected_hop_limit',
+              summary: 'Rejected handover_workspace bridge action: hop limit exceeded',
+            });
+            if (epoch !== runtimeEpoch) {
+              break;
+            }
+            markProcessed(message.id);
+            if (rejectAck?.id) {
+              markProcessed(rejectAck.id);
+            }
+            skippedCount += 1;
+            if (useBotProfiles.getState().accountScope !== scope) {
+              break;
+            }
+            continue;
+          }
+          const targetBot = resolveBotProfileByRef(bots, bridgeAction.targetBot);
+          if (targetBot?.paused) {
+            // Keep pending without dropping until the target Bot is unpaused.
+            skippedCount += 1;
+            continue;
+          }
+        }
+
+        if (!isPollStillCurrentForScope(epoch, scope)) {
+          break;
+        }
+
+        try {
+          let ackBody: Record<string, unknown>;
+          if (bridgeAction.kind === 'delegate_worker') {
+            const dispatched = await startLightweightBotWorker({
+              originBotId: bridgeAction.originBotId,
+              title: bridgeAction.title,
+              prompt: bridgeAction.prompt,
+              workspaceRoot: bridgeAction.workspaceRoot,
+              agentId: bridgeAction.agentId,
+              runtime: bridgeAction.runtime,
+              autonomyMode: bridgeAction.autonomyMode,
+              isolateWorktree: bridgeAction.isolateWorktree,
+              todoId: bridgeAction.todoId,
+              acceptance: bridgeAction.acceptance,
+              hopCount: bridgeAction.hopCount,
+              requestId: `bridge-delegate:${bridgeAction.messageId}`,
+              accountScope: scope,
+            });
+            ackBody = {
+              acknowledgedAction: 'delegate_worker',
+              status: 'executed',
+              summary: `Dispatched worker for "${bridgeAction.title}"`,
+              workerDispatchId: dispatched.dispatchId,
+              todoId: dispatched.todoId,
+              runtime: dispatched.runtime,
+              autonomyMode: dispatched.autonomyMode,
+              sessionKey: dispatched.sessionKey,
+              nativeSessionId: dispatched.nativeSessionId,
+            };
+          } else if (bridgeAction.kind === 'handover_workspace') {
+            const handoverSummary =
+              bridgeAction.summary?.trim()
+              || `Workspace handover for ${bridgeAction.workspaceRoot}`;
+            const handedOver = await handoverWorkspaceToBot({
+              originBotId: bridgeAction.originBotId,
+              targetBot: bridgeAction.targetBot,
+              workspaceRoot: bridgeAction.workspaceRoot,
+              workerSessionKey: bridgeAction.workerSessionKey,
+              nativeSessionId: bridgeAction.nativeSessionId,
+              todoId: bridgeAction.todoId,
+              summary: handoverSummary,
+              hopCount: bridgeAction.hopCount,
+              maxHops: routerState.maxHops,
+              accountScope: scope,
+            });
+            ackBody = {
+              acknowledgedAction: 'handover_workspace',
+              status: 'executed',
+              summary: `Handed over workspace ${bridgeAction.workspaceRoot} to ${handedOver.targetBot.slug}`,
+              handedToBot: handedOver.targetBot.id,
+              handoverMessageId: handedOver.message.id,
+              hopCount: handedOver.hopCount,
+            };
+          } else {
+            // propose_create: NEVER auto-create a Bot — surface owner-confirmation attention only.
+            activeDrivers.surfaceAttention(
+              buildProposeCreateAttentionItem(
+                bridgeAction,
+                originBot,
+                message.createdAt,
+                activeDrivers.now(),
+              ),
+            );
+            ackBody = {
+              acknowledgedAction: 'propose_create',
+              status: 'awaiting_owner_confirmation',
+              created: false,
+              summary: `Surfaced Bot creation proposal "${bridgeAction.name}" (${bridgeAction.slug}) for owner confirmation`,
+              proposedName: bridgeAction.name,
+              proposedSlug: bridgeAction.slug,
+            };
+          }
+
+          if (epoch !== runtimeEpoch) {
+            break;
+          }
+          const ackRecord = await ackBridgeMailboxMessage(message.id, ackBody);
+          if (epoch !== runtimeEpoch) {
+            break;
+          }
+          markProcessed(message.id);
+          if (ackRecord?.id) {
+            markProcessed(ackRecord.id);
+          }
+          failureAttempts.delete(message.id);
+          wokenCount += 1;
+          if (useBotProfiles.getState().accountScope !== scope) {
+            break;
+          }
+        } catch (error) {
+          if (epoch !== runtimeEpoch) {
+            break;
+          }
+          const errMsg = formatError(error);
+          errors.push(
+            `Failed to execute bridge action "${bridgeAction.kind}" for message "${message.id}": ${errMsg}`,
+          );
+          const attempts = (failureAttempts.get(message.id) ?? 0) + 1;
+          if (attempts >= MAX_WAKEUP_DELIVERY_ATTEMPTS) {
+            failureAttempts.delete(message.id);
+            let poisonAck: MailboxMessageRecord | null = null;
+            if (useBotProfiles.getState().accountScope === scope) {
+              try {
+                activeDrivers.surfaceAttention(
+                  buildBridgeFailureAttentionItem(
+                    bridgeAction,
+                    originBot,
+                    attempts,
+                    errMsg,
+                    message.createdAt,
+                    activeDrivers.now(),
+                  ),
+                );
+              } catch {
+                // Never let attention fallback throw during poison-message containment
+              }
+              poisonAck = await ackBridgeMailboxMessage(message.id, {
+                acknowledgedAction: bridgeAction.kind,
+                status: 'failed_max_attempts',
+                attempts,
+                error: errMsg,
+              });
+              if (epoch !== runtimeEpoch) {
+                break;
+              }
+            }
+            markProcessed(message.id);
+            if (poisonAck?.id) {
+              markProcessed(poisonAck.id);
+            }
+          } else {
+            failureAttempts.set(message.id, attempts);
+          }
+          if (useBotProfiles.getState().accountScope !== scope) {
+            break;
+          }
+        }
+        continue;
+      }
+
+      if (hasRawBridgeActionMarker(message)) {
+        // Fail closed on malformed/rejected bridge envelopes and resolve them in SQLite
+        // with a sanitized reason (never echoing raw body or secrets) so they never linger
+        // as pending across restarts or leak into a Bot wakeup prompt.
+        const rejectAck = await ackBridgeMailboxMessage(message.id, {
+          acknowledgedAction: 'invalid_bridge_envelope',
+          status: 'rejected_invalid_envelope',
+          summary: 'Rejected invalid or unsafe bridge action envelope',
+        });
+        if (epoch !== runtimeEpoch) {
+          break;
+        }
+        markProcessed(message.id);
+        if (rejectAck?.id) {
+          markProcessed(rejectAck.id);
+        }
+        skippedCount += 1;
+        if (useBotProfiles.getState().accountScope !== scope) {
+          break;
+        }
+        continue;
+      }
+
       const directive = resolveMailboxWakeupDirective({
         message,
         bots,
@@ -1961,10 +2562,7 @@ export async function pollAndDispatchBotWakeups(
 
       if (!directive) {
         if (!isSkippedOnlyBecauseBotPaused(message, bots, routerState.maxHops)) {
-          routerState = boundRouterProcessedIds(
-            markWakeupMessageProcessed(routerState, message.id, activeDrivers.now()),
-          );
-          routerStateByScope.set(scope, routerState);
+          markProcessed(message.id);
         }
         skippedCount += 1;
         continue;
@@ -1979,10 +2577,7 @@ export async function pollAndDispatchBotWakeups(
         if (epoch !== runtimeEpoch) {
           break;
         }
-        routerState = boundRouterProcessedIds(
-          markWakeupMessageProcessed(routerState, directive.messageId, activeDrivers.now()),
-        );
-        routerStateByScope.set(scope, routerState);
+        markProcessed(directive.messageId);
         failureAttempts.delete(directive.messageId);
         wokenCount += 1;
         if (useBotProfiles.getState().accountScope !== scope) {
@@ -2012,10 +2607,7 @@ export async function pollAndDispatchBotWakeups(
               // Never let attention fallback throw during poison-message containment
             }
           }
-          routerState = boundRouterProcessedIds(
-            markWakeupMessageProcessed(routerState, directive.messageId, activeDrivers.now()),
-          );
-          routerStateByScope.set(scope, routerState);
+          markProcessed(directive.messageId);
         } else {
           failureAttempts.set(directive.messageId, attempts);
         }
@@ -2148,5 +2740,137 @@ export async function buildActiveBotTurnContext(
     preamble,
     linkedWorkers,
     linkedWorkersSummary,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 7. True Engine-Agnostic Bot Session Launcher
+// ---------------------------------------------------------------------------
+
+function resolveAcpBotAgentId(
+  bot: BotProfileRecord,
+  agentIdOverride?: string,
+): string {
+  const acpAgents = useAcpAgents.getState().agents;
+  const overrideId = normalizeOptionalString(agentIdOverride);
+  const configuredId = normalizeOptionalString(bot.engineAgentId);
+  const enabledAgent = acpAgents.find((agent) => agent.enabled) ?? null;
+
+  const chosenId = overrideId ?? configuredId ?? enabledAgent?.id ?? null;
+  if (!chosenId) {
+    throw new Error('No enabled ACP agent is available to launch this Bot session.');
+  }
+
+  if (acpAgents.length > 0) {
+    const matched = acpAgents.find((agent) => agent.id === chosenId);
+    if (matched && !matched.enabled) {
+      throw new Error(`ACP agent "${matched.name}" (${matched.id}) is currently disabled.`);
+    }
+  }
+
+  return chosenId;
+}
+
+/**
+ * Engine-agnostic Bot session launcher:
+ * - Hydrates Bots if empty and refuses missing or paused Bots
+ * - Builds the active Bot turn context (`SOUL.md`, `MEMORY.md`, linked Workers,
+ *   and engine-agnostic `rocketx_bot` MCP/CLI protocol preamble)
+ * - For `engineKind === 'acp'`, starts or reuses an ACP session in `bot.homeDir`,
+ *   binds `activeAcpSessionKey`, and sends `[preamble + prompt]` when `initialPrompt` is provided
+ * - For `engineKind === 'pi_butler'` or `'codex'`, selects the Bot, starts or focuses
+ *   a `codexWorkspace` thread in `bot.homeDir` (or default Butler home), binds
+ *   `activeChatThreadId`, and sends `initialPrompt` if provided
+ */
+export async function startBotSession(
+  input: StartBotSessionInput,
+): Promise<StartBotSessionResult> {
+  const scope = normalizeScope(input.accountScope);
+  const requestedBotId = normalizeOptionalString(input.botId);
+  if (!requestedBotId) {
+    throw new Error('startBotSession requires a non-empty botId.');
+  }
+
+  const bots = await ensureBotsHydratedForScope(scope);
+  const bot = resolveBotProfileByRef(bots, requestedBotId);
+  if (!bot) {
+    throw new Error(`Bot not found: "${requestedBotId}".`);
+  }
+  if (bot.paused) {
+    throw new Error(
+      `Bot "${bot.name}" (${bot.id}) is paused and cannot launch a session.`,
+    );
+  }
+
+  const turnContext = await buildActiveBotTurnContext(scope, bot.id);
+  const initialPrompt = normalizeOptionalString(input.initialPrompt) ?? undefined;
+
+  if (bot.engineKind === 'acp') {
+    if (useAcpAgents.getState().agents.length === 0 && activeDrivers.isDesktop()) {
+      await useAcpAgents.getState().hydrate().catch(() => undefined);
+    }
+    const agentId = resolveAcpBotAgentId(bot, input.agentIdOverride);
+    useBotProfiles.getState().selectBot(bot.id);
+    const started = await activeDrivers.startAcpBotSession({
+      accountScope: scope,
+      bot,
+      agentId,
+      homeDir: bot.homeDir,
+      title: `${bot.name} · Bot Session`,
+      preamble: turnContext.preamble,
+      initialPrompt,
+      existingSessionKey: bot.activeAcpSessionKey,
+    });
+    const latestBot = useBotProfiles.getState().bots.find((item) => item.id === bot.id) ?? bot;
+    if (latestBot.activeAcpSessionKey !== started.sessionKey) {
+      await useBotProfiles.getState().updateBot(scope, {
+        botId: bot.id,
+        activeAcpSessionKey: started.sessionKey,
+      });
+    }
+    return {
+      botId: bot.id,
+      engineKind: bot.engineKind,
+      targetKind: 'acp_session',
+      sessionRef: started.sessionKey,
+      homeDir: bot.homeDir,
+    };
+  }
+
+  useBotProfiles.getState().selectBot(bot.id);
+  const wsState = useCodexWorkspace.getState();
+  const realHomeDir =
+    bot.homeDir && !bot.homeDir.startsWith('local://') ? bot.homeDir : '';
+  const targetWorkspaceRoot =
+    realHomeDir
+    || wsState.butlerWorkspaceRoot
+    || wsState.workspaceRoot
+    || wsState.defaultWorkspaceRoot
+    || bot.homeDir;
+
+  const started = await activeDrivers.startCodexBotThread({
+    accountScope: scope,
+    bot,
+    workspaceRoot: targetWorkspaceRoot,
+    title: bot.name,
+    preamble: turnContext.preamble,
+    initialPrompt,
+    existingThreadId: bot.activeChatThreadId,
+  });
+
+  const latestBot = useBotProfiles.getState().bots.find((item) => item.id === bot.id) ?? bot;
+  if (latestBot.activeChatThreadId !== started.threadId) {
+    await useBotProfiles.getState().updateBot(scope, {
+      botId: bot.id,
+      activeChatThreadId: started.threadId,
+    });
+  }
+
+  return {
+    botId: bot.id,
+    engineKind: bot.engineKind,
+    targetKind: 'codex_thread',
+    sessionRef: started.threadId,
+    homeDir: bot.homeDir,
   };
 }

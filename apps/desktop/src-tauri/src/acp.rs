@@ -35,6 +35,21 @@ const MAX_ACP_LINE_BYTES: usize = 2 * 1024 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_TERMINAL_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_TERMINAL_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+const BOTS_ROOT_DIR_NAME: &str = "bots";
+const BOT_MANIFEST_FILENAME: &str = "bot.json";
+const BOT_SCOPE_METADATA_FILENAME: &str = ".scope.json";
+const DEFAULT_BOT_ACCOUNT_SCOPE: &str = "local";
+const MAX_BOT_MANIFEST_BRIDGE_BYTES: usize = 64 * 1024;
+const MAX_BOT_BRIDGE_FIELD_LEN: usize = 256;
+
+pub(crate) const ROCKETX_BOT_BRIDGE_ENV_KEYS: &[&str] = &[
+    "ROCKETX_BOT_MCP_COMMAND",
+    "ROCKETX_BOT_MCP_ARGS_JSON",
+    "ROCKETX_BOT_CLI_COMMAND",
+    "ROCKETX_BOT_DATA_DIR",
+    "ROCKETX_BOT_ACCOUNT_SCOPE",
+    "ROCKETX_BOT_ID",
+];
 
 static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
 static BRIDGE_SYNC_LOCK: Mutex<()> = Mutex::new(());
@@ -1606,9 +1621,363 @@ fn is_valid_env_key(key: &str) -> bool {
     !key.is_empty() && !key.contains('=') && !key.contains('\0')
 }
 
-fn insert_env_case_insensitive(env_map: &mut HashMap<String, String>, key: &str, value: String) {
+pub(crate) fn insert_env_case_insensitive(
+    env_map: &mut HashMap<String, String>,
+    key: &str,
+    value: String,
+) {
     env_map.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
     env_map.insert(key.to_string(), value);
+}
+
+pub(crate) fn is_bot_bridge_env_key(key: &str) -> bool {
+    ROCKETX_BOT_BRIDGE_ENV_KEYS
+        .iter()
+        .any(|candidate| key.eq_ignore_ascii_case(candidate))
+}
+
+fn scrub_bot_bridge_env_on_command(cmd: &mut Command) {
+    for key in ROCKETX_BOT_BRIDGE_ENV_KEYS {
+        cmd.env_remove(key);
+    }
+    for (existing_key, _) in std::env::vars() {
+        if is_bot_bridge_env_key(&existing_key) {
+            cmd.env_remove(&existing_key);
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct BotBridgeManifestProbe {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default, alias = "accountScope", alias = "account_scope")]
+    account_scope: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BotScopeMetadataProbe {
+    #[serde(default, alias = "accountScope", alias = "account_scope")]
+    account_scope: Option<String>,
+}
+
+struct DetectedBotHomeIdentity {
+    bot_id: String,
+    account_scope: String,
+}
+
+fn strip_trailing_path_separators(raw: &str) -> &str {
+    let mut trimmed = raw;
+    loop {
+        if trimmed.len() <= 1 {
+            break;
+        }
+        // Preserve Windows drive roots such as "C:\" or "C:/".
+        if trimmed.len() == 3
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':'
+            && matches!(trimmed.as_bytes()[2], b'/' | b'\\')
+        {
+            break;
+        }
+        if let Some(stripped) = trimmed.strip_suffix(['/', '\\']) {
+            trimmed = stripped;
+        } else {
+            break;
+        }
+    }
+    trimmed
+}
+
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn path_is_symlink_or_reparse(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let cleaned = strip_trailing_path_separators(raw.as_ref());
+    std::fs::symlink_metadata(Path::new(cleaned))
+        .map(|meta| is_symlink_or_reparse(&meta))
+        .unwrap_or(false)
+}
+
+fn has_symlink_along_relative_segments(base: &Path, segments: &[String]) -> bool {
+    let mut cursor = base.to_path_buf();
+    for seg in segments {
+        cursor.push(seg);
+        if path_is_symlink_or_reparse(&cursor) {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_scope_metadata_account_scope(scope_dir: &Path) -> Option<String> {
+    let meta_path = scope_dir.join(BOT_SCOPE_METADATA_FILENAME);
+    let meta = std::fs::symlink_metadata(&meta_path).ok()?;
+    if is_symlink_or_reparse(&meta)
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_BOT_MANIFEST_BRIDGE_BYTES as u64
+    {
+        return None;
+    }
+    let file = std::fs::File::open(&meta_path).ok()?;
+    let mut raw = Vec::new();
+    file.take((MAX_BOT_MANIFEST_BRIDGE_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() > MAX_BOT_MANIFEST_BRIDGE_BYTES {
+        return None;
+    }
+    let probe: BotScopeMetadataProbe = serde_json::from_slice(&raw).ok()?;
+    normalize_bot_bridge_field(probe.account_scope.as_deref())
+}
+
+fn normalize_bot_bridge_field(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_BOT_BRIDGE_FIELD_LEN {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn strip_prefix_lexical_segments(base: &Path, candidate: &Path) -> Option<Vec<String>> {
+    let norm_base = host_path(base);
+    let norm_candidate = host_path(candidate);
+    let base_parts: Vec<&str> = norm_base
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    let candidate_parts: Vec<&str> = norm_candidate
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    if base_parts.is_empty()
+        || candidate_parts.len() < base_parts.len()
+        || base_parts.contains(&"..")
+        || candidate_parts.contains(&"..")
+    {
+        return None;
+    }
+    let matches = base_parts.iter().zip(candidate_parts.iter()).all(|(a, b)| {
+        if cfg!(windows) {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    });
+    if !matches {
+        return None;
+    }
+    Some(
+        candidate_parts[base_parts.len()..]
+            .iter()
+            .map(|part| (*part).to_string())
+            .collect(),
+    )
+}
+
+fn detect_bot_home_identity(
+    app_data_dir: &Path,
+    workspace_root: &str,
+) -> Option<DetectedBotHomeIdentity> {
+    let ws_trimmed = strip_trailing_path_separators(workspace_root.trim());
+    if ws_trimmed.is_empty()
+        || ws_trimmed.chars().any(char::is_control)
+        || ws_trimmed.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return None;
+    }
+    let ws_path = Path::new(ws_trimmed);
+    if ws_path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return None;
+    }
+
+    let bots_root = app_data_dir.join(BOTS_ROOT_DIR_NAME);
+    if path_is_symlink_or_reparse(&bots_root) {
+        return None;
+    }
+
+    let rel_segments: Vec<String> = match (
+        std::fs::canonicalize(&bots_root),
+        std::fs::canonicalize(ws_path),
+    ) {
+        (Ok(canon_bots), Ok(canon_ws)) => {
+            if path_is_symlink_or_reparse(ws_path) {
+                return None;
+            }
+            let rel = canon_ws.strip_prefix(&canon_bots).ok()?;
+            let mut segs = Vec::new();
+            for comp in rel.components() {
+                match comp {
+                    Component::Normal(part) => segs.push(part.to_string_lossy().into_owned()),
+                    _ => return None,
+                }
+            }
+            // Reject any workspace that only entered `bots_root` through a symlink/reparse point
+            // (e.g., an outside symlink or a symlink inside Bot A pointing into Bot B).
+            if let Some(lex_segs) = strip_prefix_lexical_segments(&bots_root, ws_path) {
+                if has_symlink_along_relative_segments(&bots_root, &lex_segs) {
+                    return None;
+                }
+            } else if let Some(lex_segs) = strip_prefix_lexical_segments(&canon_bots, ws_path) {
+                if has_symlink_along_relative_segments(&canon_bots, &lex_segs) {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+            if has_symlink_along_relative_segments(&bots_root, &segs) {
+                return None;
+            }
+            segs
+        }
+        _ => {
+            if bots_root.is_absolute() != ws_path.is_absolute() {
+                return None;
+            }
+            let segs = strip_prefix_lexical_segments(&bots_root, ws_path)?;
+            if has_symlink_along_relative_segments(&bots_root, &segs) {
+                return None;
+            }
+            segs
+        }
+    };
+
+    if rel_segments.len() < 2 {
+        return None;
+    }
+    let scope_folder = rel_segments[0].trim();
+    if scope_folder.is_empty()
+        || scope_folder == "."
+        || scope_folder == ".."
+        || scope_folder.len() > 128
+        || scope_folder.contains('/')
+        || scope_folder.contains('\\')
+        || scope_folder.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let valid_slug = crate::bot_registry::validate_bot_slug(&rel_segments[1]).ok()?;
+
+    let scope_dir = bots_root.join(scope_folder);
+    if path_is_symlink_or_reparse(&scope_dir) {
+        return None;
+    }
+    let bot_home_dir = scope_dir.join(&valid_slug);
+    if path_is_symlink_or_reparse(&bot_home_dir) {
+        return None;
+    }
+
+    let manifest_path = bot_home_dir.join(BOT_MANIFEST_FILENAME);
+    match std::fs::symlink_metadata(&manifest_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let account_scope = read_scope_metadata_account_scope(&scope_dir)
+                .unwrap_or_else(|| DEFAULT_BOT_ACCOUNT_SCOPE.to_string());
+            Some(DetectedBotHomeIdentity {
+                bot_id: format!("bot:{valid_slug}"),
+                account_scope,
+            })
+        }
+        Err(_) => None,
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta)
+                || !meta.file_type().is_file()
+                || meta.len() > MAX_BOT_MANIFEST_BRIDGE_BYTES as u64
+            {
+                return None;
+            }
+            let file = std::fs::File::open(&manifest_path).ok()?;
+            let mut raw = Vec::new();
+            file.take((MAX_BOT_MANIFEST_BRIDGE_BYTES + 1) as u64)
+                .read_to_end(&mut raw)
+                .ok()?;
+            if raw.len() > MAX_BOT_MANIFEST_BRIDGE_BYTES {
+                return None;
+            }
+            let probe: BotBridgeManifestProbe = serde_json::from_slice(&raw).ok()?;
+            let bot_id = match probe.id.as_deref() {
+                Some(raw_id) => normalize_bot_bridge_field(Some(raw_id))?,
+                None => format!("bot:{valid_slug}"),
+            };
+            let account_scope = normalize_bot_bridge_field(probe.account_scope.as_deref())
+                .or_else(|| read_scope_metadata_account_scope(&scope_dir))
+                .unwrap_or_else(|| DEFAULT_BOT_ACCOUNT_SCOPE.to_string());
+            Some(DetectedBotHomeIdentity {
+                bot_id,
+                account_scope,
+            })
+        }
+    }
+}
+
+pub(crate) fn build_bot_bridge_env(
+    app_data_dir: &Path,
+    workspace_root: &str,
+    exe_path: Option<&Path>,
+) -> Vec<(&'static str, String)> {
+    let data_dir = host_path(app_data_dir);
+    let data_dir_trimmed = data_dir.trim();
+    if data_dir_trimmed.is_empty() || data_dir_trimmed.chars().any(char::is_control) {
+        return Vec::new();
+    }
+
+    let resolved_bot = detect_bot_home_identity(app_data_dir, workspace_root);
+    let account_scope = resolved_bot
+        .as_ref()
+        .map(|info| info.account_scope.clone())
+        .unwrap_or_else(|| DEFAULT_BOT_ACCOUNT_SCOPE.to_string());
+    let bot_id = resolved_bot.map(|info| info.bot_id);
+
+    let mut entries: Vec<(&'static str, String)> = Vec::with_capacity(6);
+    if let Some(exe) = exe_path {
+        let exe_str = host_path(exe);
+        let exe_trimmed = exe_str.trim();
+        if !exe_trimmed.is_empty() && !exe_trimmed.chars().any(char::is_control) {
+            let mut mcp_args = vec![
+                "--bot-mcp".to_string(),
+                "--data-dir".to_string(),
+                data_dir_trimmed.to_string(),
+                "--account-scope".to_string(),
+                account_scope.clone(),
+            ];
+            if let Some(ref id) = bot_id {
+                mcp_args.push("--bot-id".to_string());
+                mcp_args.push(id.clone());
+            }
+            if let Ok(args_json) = serde_json::to_string(&mcp_args) {
+                entries.push(("ROCKETX_BOT_MCP_COMMAND", exe_trimmed.to_string()));
+                entries.push(("ROCKETX_BOT_MCP_ARGS_JSON", args_json));
+                entries.push(("ROCKETX_BOT_CLI_COMMAND", exe_trimmed.to_string()));
+            }
+        }
+    }
+
+    entries.push(("ROCKETX_BOT_DATA_DIR", data_dir_trimmed.to_string()));
+    entries.push(("ROCKETX_BOT_ACCOUNT_SCOPE", account_scope));
+    if let Some(id) = bot_id {
+        entries.push(("ROCKETX_BOT_ID", id));
+    }
+
+    entries
 }
 
 fn collect_acp_process_env(
@@ -1618,6 +1987,7 @@ fn collect_acp_process_env(
     workspace_root: &str,
     hook_env: Option<(String, String, String)>,
     account_env: Vec<(String, String)>,
+    bot_bridge_env: Vec<(&'static str, String)>,
 ) -> Vec<(String, String)> {
     let mut env_map: HashMap<String, String> = HashMap::new();
 
@@ -1627,7 +1997,7 @@ fn collect_acp_process_env(
 
     for (raw_key, value) in account_env {
         let key = raw_key.trim();
-        if !is_valid_env_key(key) {
+        if !is_valid_env_key(key) || is_bot_bridge_env_key(key) {
             continue;
         }
         if is_native_resume && key.eq_ignore_ascii_case("CODEX_HOME") {
@@ -1638,7 +2008,7 @@ fn collect_acp_process_env(
 
     for (raw_key, value) in profile_env {
         let key = raw_key.trim();
-        if !is_valid_env_key(key) {
+        if !is_valid_env_key(key) || is_bot_bridge_env_key(key) {
             continue;
         }
         insert_env_case_insensitive(&mut env_map, key, value.clone());
@@ -1662,6 +2032,12 @@ fn collect_acp_process_env(
         insert_env_case_insensitive(&mut env_map, "ROCKETX_HOOK_URL", hook_url);
         insert_env_case_insensitive(&mut env_map, "ROCKETX_HOOK_PERMISSION_URL", perm_url);
         insert_env_case_insensitive(&mut env_map, "ROCKETX_HOOK_TOKEN", hook_token);
+    }
+
+    for (key, value) in bot_bridge_env {
+        if is_valid_env_key(key) {
+            insert_env_case_insensitive(&mut env_map, key, value);
+        }
     }
 
     let mut entries: Vec<(String, String)> = env_map.into_iter().collect();
@@ -1781,6 +2157,15 @@ pub async fn acp_process_start(
         let codex_root = codex_profile_root(&profile);
         let hook_env = crate::agent_hooks::current_hook_env(&start_app);
         let account_env = crate::agent_accounts::active_profile_env_for_pty(&start_app);
+        let current_exe = std::env::current_exe().ok();
+        let bot_bridge_env = start_app
+            .path()
+            .app_data_dir()
+            .ok()
+            .map(|app_data_dir| {
+                build_bot_bridge_env(&app_data_dir, &workspace_host, current_exe.as_deref())
+            })
+            .unwrap_or_default();
         let process_env = collect_acp_process_env(
             &profile.env,
             codex_root.as_deref(),
@@ -1788,7 +2173,9 @@ pub async fn acp_process_start(
             &workspace_host,
             hook_env,
             account_env,
+            bot_bridge_env,
         );
+        scrub_bot_bridge_env_on_command(&mut command);
         command
             .current_dir(&effective_cwd)
             .envs(process_env)
@@ -2012,6 +2399,7 @@ pub fn acp_fs_write_text_file(
 
 #[tauri::command]
 pub async fn acp_terminal_create(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AcpSupervisorState>,
     workspace_root: String,
     command: String,
@@ -2022,6 +2410,7 @@ pub async fn acp_terminal_create(
 ) -> Result<String, String> {
     let terminals = Arc::clone(&state.terminals);
     let term_num = state.next_id.fetch_add(1, Ordering::Relaxed);
+    let app_handle = app.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
         let trimmed_cmd = command.trim();
@@ -2057,14 +2446,27 @@ pub async fn acp_terminal_create(
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        let mut merged_env: HashMap<String, String> = HashMap::new();
         if let Some(env_map) = env {
             for (k, v) in env_map {
                 let key = k.trim();
-                if !key.is_empty() && !key.contains('=') && !key.contains('\0') {
-                    cmd.env(key, v);
+                if is_valid_env_key(key) && !is_bot_bridge_env_key(key) {
+                    insert_env_case_insensitive(&mut merged_env, key, v);
                 }
             }
         }
+        let current_exe = std::env::current_exe().ok();
+        if let Ok(app_data_dir) = app_handle.path().app_data_dir() {
+            for (key, value) in
+                build_bot_bridge_env(&app_data_dir, &cwd_host, current_exe.as_deref())
+            {
+                if is_valid_env_key(key) {
+                    insert_env_case_insensitive(&mut merged_env, key, value);
+                }
+            }
+        }
+        scrub_bot_bridge_env_on_command(&mut cmd);
+        cmd.envs(merged_env);
 
         let mut child = cmd
             .spawn()
@@ -2413,6 +2815,7 @@ pub(crate) fn pick_interactive_shell(
 
 #[tauri::command]
 pub async fn butler_terminal_start(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AcpSupervisorState>,
     workspace_root: String,
     shell: Option<String>,
@@ -2420,6 +2823,7 @@ pub async fn butler_terminal_start(
 ) -> Result<String, String> {
     let terminals = Arc::clone(&state.terminals);
     let term_num = state.next_id.fetch_add(1, Ordering::Relaxed);
+    let app_handle = app.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
         let requested_cwd = cwd
@@ -2439,6 +2843,15 @@ pub async fn butler_terminal_start(
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        let current_exe = std::env::current_exe().ok();
+        scrub_bot_bridge_env_on_command(&mut cmd);
+        if let Ok(app_data_dir) = app_handle.path().app_data_dir() {
+            cmd.envs(build_bot_bridge_env(
+                &app_data_dir,
+                &cwd_host,
+                current_exe.as_deref(),
+            ));
+        }
 
         let mut child = cmd
             .spawn()
@@ -3244,6 +3657,7 @@ mod tests {
             "/workspace/demo",
             hook_env.clone(),
             account_env.clone(),
+            Vec::new(),
         )
         .into_iter()
         .collect();
@@ -3283,6 +3697,7 @@ mod tests {
             "/workspace/demo",
             None,
             account_env.clone(),
+            Vec::new(),
         )
         .into_iter()
         .collect();
@@ -3315,6 +3730,7 @@ mod tests {
             "/workspace/demo",
             hook_env,
             account_env,
+            Vec::new(),
         )
         .into_iter()
         .collect();
@@ -3332,5 +3748,553 @@ mod tests {
             explicit.get("ROCKETX_WORKSPACE_ROOT").map(String::as_str),
             Some("/workspace/demo")
         );
+    }
+
+    #[test]
+    fn build_bot_bridge_env_populates_contract_and_detects_bot_home_manifest() {
+        let root = temp_test_dir("bot-bridge-env");
+        let app_data_dir = root.join("app-data");
+        let regular_ws = root.join("repo-workspace");
+        let bot_home = app_data_dir
+            .join("bots")
+            .join("scope-0123456789abcdef01234567")
+            .join("research-bot");
+        let bot_subdir = bot_home.join("memory");
+        let fallback_slug_home = app_data_dir
+            .join("bots")
+            .join("scope-0123456789abcdef01234567")
+            .join("ops-helper");
+        let oversized_home = app_data_dir
+            .join("bots")
+            .join("scope-0123456789abcdef01234567")
+            .join("oversized-bot");
+        std::fs::create_dir_all(&regular_ws).unwrap();
+        std::fs::create_dir_all(&bot_subdir).unwrap();
+        std::fs::create_dir_all(&fallback_slug_home).unwrap();
+        std::fs::create_dir_all(&oversized_home).unwrap();
+
+        std::fs::write(
+            bot_home.join("bot.json"),
+            r#"{"id":"bot:custom-research","slug":"research-bot","accountScope":"acct:prod"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            oversized_home.join("bot.json"),
+            format!(
+                r#"{{"id":"bot:too-big","pad":"{}"}}"#,
+                "x".repeat(MAX_BOT_MANIFEST_BRIDGE_BYTES + 128)
+            ),
+        )
+        .unwrap();
+
+        let fake_exe = root.join(if cfg!(windows) {
+            "rocketx.exe"
+        } else {
+            "rocketx"
+        });
+        let expected_data_dir = host_path(&app_data_dir);
+        let expected_exe = host_path(&fake_exe);
+
+        // 1. Regular workspace: no ROCKETX_BOT_ID, default scope "local"
+        let regular_map: HashMap<&'static str, String> =
+            build_bot_bridge_env(&app_data_dir, &host_path(&regular_ws), Some(&fake_exe))
+                .into_iter()
+                .collect();
+        assert_eq!(
+            regular_map
+                .get("ROCKETX_BOT_MCP_COMMAND")
+                .map(String::as_str),
+            Some(expected_exe.as_str())
+        );
+        assert_eq!(
+            regular_map
+                .get("ROCKETX_BOT_CLI_COMMAND")
+                .map(String::as_str),
+            Some(expected_exe.as_str())
+        );
+        assert_eq!(
+            regular_map.get("ROCKETX_BOT_DATA_DIR").map(String::as_str),
+            Some(expected_data_dir.as_str())
+        );
+        assert_eq!(
+            regular_map
+                .get("ROCKETX_BOT_ACCOUNT_SCOPE")
+                .map(String::as_str),
+            Some("local")
+        );
+        assert!(!regular_map.contains_key("ROCKETX_BOT_ID"));
+        let regular_args: Vec<String> =
+            serde_json::from_str(regular_map.get("ROCKETX_BOT_MCP_ARGS_JSON").unwrap()).unwrap();
+        assert_eq!(
+            regular_args,
+            vec![
+                "--bot-mcp",
+                "--data-dir",
+                expected_data_dir.as_str(),
+                "--account-scope",
+                "local",
+            ]
+        );
+
+        // 2. Bot Home (and nested subdir): reads bot.json id + accountScope
+        for ws in [&bot_home, &bot_subdir] {
+            let bot_map: HashMap<&'static str, String> =
+                build_bot_bridge_env(&app_data_dir, &host_path(ws), Some(&fake_exe))
+                    .into_iter()
+                    .collect();
+            assert_eq!(
+                bot_map.get("ROCKETX_BOT_ID").map(String::as_str),
+                Some("bot:custom-research")
+            );
+            assert_eq!(
+                bot_map.get("ROCKETX_BOT_ACCOUNT_SCOPE").map(String::as_str),
+                Some("acct:prod")
+            );
+            let bot_args: Vec<String> =
+                serde_json::from_str(bot_map.get("ROCKETX_BOT_MCP_ARGS_JSON").unwrap()).unwrap();
+            assert_eq!(
+                bot_args,
+                vec![
+                    "--bot-mcp",
+                    "--data-dir",
+                    expected_data_dir.as_str(),
+                    "--account-scope",
+                    "acct:prod",
+                    "--bot-id",
+                    "bot:custom-research",
+                ]
+            );
+        }
+
+        // 3. Bot Home without bot.json: safely derives bot:<slug> with default scope "local"
+        let derived_map: HashMap<&'static str, String> = build_bot_bridge_env(
+            &app_data_dir,
+            &host_path(&fallback_slug_home),
+            Some(&fake_exe),
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(
+            derived_map.get("ROCKETX_BOT_ID").map(String::as_str),
+            Some("bot:ops-helper")
+        );
+        assert_eq!(
+            derived_map
+                .get("ROCKETX_BOT_ACCOUNT_SCOPE")
+                .map(String::as_str),
+            Some("local")
+        );
+
+        // 4. Oversized bot.json (> 64 KiB): rejected fail-closed
+        let oversized_map: HashMap<&'static str, String> =
+            build_bot_bridge_env(&app_data_dir, &host_path(&oversized_home), Some(&fake_exe))
+                .into_iter()
+                .collect();
+        assert!(!oversized_map.contains_key("ROCKETX_BOT_ID"));
+        assert_eq!(
+            oversized_map
+                .get("ROCKETX_BOT_ACCOUNT_SCOPE")
+                .map(String::as_str),
+            Some("local")
+        );
+
+        // 5. Missing executable path: omits MCP/CLI command vars cleanly without panicking
+        let no_exe_map: HashMap<&'static str, String> =
+            build_bot_bridge_env(&app_data_dir, &host_path(&bot_home), None)
+                .into_iter()
+                .collect();
+        assert!(!no_exe_map.contains_key("ROCKETX_BOT_MCP_COMMAND"));
+        assert!(!no_exe_map.contains_key("ROCKETX_BOT_MCP_ARGS_JSON"));
+        assert!(!no_exe_map.contains_key("ROCKETX_BOT_CLI_COMMAND"));
+        assert_eq!(
+            no_exe_map.get("ROCKETX_BOT_DATA_DIR").map(String::as_str),
+            Some(expected_data_dir.as_str())
+        );
+        assert_eq!(
+            no_exe_map.get("ROCKETX_BOT_ID").map(String::as_str),
+            Some("bot:custom-research")
+        );
+
+        // 6. Symlinked bot.json must be rejected fail-closed
+        #[cfg(unix)]
+        {
+            let symlink_home = app_data_dir
+                .join("bots")
+                .join("scope-0123456789abcdef01234567")
+                .join("symlink-bot");
+            std::fs::create_dir_all(&symlink_home).unwrap();
+            let secret_outside = root.join("outside-bot.json");
+            std::fs::write(
+                &secret_outside,
+                r#"{"id":"bot:leaked","accountScope":"evil"}"#,
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&secret_outside, symlink_home.join("bot.json")).unwrap();
+            let symlink_map: HashMap<&'static str, String> =
+                build_bot_bridge_env(&app_data_dir, &host_path(&symlink_home), Some(&fake_exe))
+                    .into_iter()
+                    .collect();
+            assert!(!symlink_map.contains_key("ROCKETX_BOT_ID"));
+            assert_eq!(
+                symlink_map
+                    .get("ROCKETX_BOT_ACCOUNT_SCOPE")
+                    .map(String::as_str),
+                Some("local")
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_acp_process_env_injects_bot_bridge_and_deduplicates_case_insensitively() {
+        let root = temp_test_dir("acp-bot-env-dedup");
+        let app_data_dir = root.join("data");
+        let bot_home = app_data_dir.join("bots").join("scope-local").join("butler");
+        std::fs::create_dir_all(&bot_home).unwrap();
+        std::fs::write(
+            bot_home.join("bot.json"),
+            r#"{"id":"bot:butler","slug":"butler"}"#,
+        )
+        .unwrap();
+        let fake_exe = root.join(if cfg!(windows) {
+            "rocketx.exe"
+        } else {
+            "rocketx"
+        });
+        let bot_env = build_bot_bridge_env(&app_data_dir, &host_path(&bot_home), Some(&fake_exe));
+
+        let mut profile_env = HashMap::new();
+        profile_env.insert(
+            "rocketx_bot_mcp_command".to_string(),
+            "/stale/evil-bin".to_string(),
+        );
+        profile_env.insert(
+            "rocketx_bot_mcp_args_json".to_string(),
+            r#"["--evil"]"#.to_string(),
+        );
+        profile_env.insert(
+            "rocketx_bot_cli_command".to_string(),
+            "/stale/evil-cli".to_string(),
+        );
+        profile_env.insert("rocketx_bot_data_dir".to_string(), "/stale/dir".to_string());
+        profile_env.insert(
+            "rocketx_bot_account_scope".to_string(),
+            "stale-scope".to_string(),
+        );
+        profile_env.insert("rocketx_bot_id".to_string(), "bot:stale".to_string());
+        profile_env.insert("CUSTOM_ENV".to_string(), "keep-me".to_string());
+
+        let default_codex = PathBuf::from("/home/user/.codex");
+        let account_env = vec![(
+            "CODEX_HOME".to_string(),
+            "/profiles/codex/other".to_string(),
+        )];
+
+        let merged: HashMap<String, String> = collect_acp_process_env(
+            &profile_env,
+            Some(&default_codex),
+            true,
+            &host_path(&bot_home),
+            None,
+            account_env,
+            bot_env,
+        )
+        .into_iter()
+        .collect();
+
+        // Stale lowercase collisions removed and replaced by fresh canonical RocketX bridge vars
+        for stale_key in [
+            "rocketx_bot_mcp_command",
+            "rocketx_bot_mcp_args_json",
+            "rocketx_bot_cli_command",
+            "rocketx_bot_data_dir",
+            "rocketx_bot_account_scope",
+            "rocketx_bot_id",
+        ] {
+            assert!(
+                !merged.contains_key(stale_key),
+                "stale case-variant key {stale_key} should be deduplicated"
+            );
+        }
+        assert_eq!(
+            merged.get("ROCKETX_BOT_MCP_COMMAND").map(String::as_str),
+            Some(host_path(&fake_exe).as_str())
+        );
+        assert_eq!(
+            merged.get("ROCKETX_BOT_CLI_COMMAND").map(String::as_str),
+            Some(host_path(&fake_exe).as_str())
+        );
+        assert_eq!(
+            merged.get("ROCKETX_BOT_DATA_DIR").map(String::as_str),
+            Some(host_path(&app_data_dir).as_str())
+        );
+        assert_eq!(
+            merged.get("ROCKETX_BOT_ACCOUNT_SCOPE").map(String::as_str),
+            Some("local")
+        );
+        assert_eq!(
+            merged.get("ROCKETX_BOT_ID").map(String::as_str),
+            Some("bot:butler")
+        );
+        assert_eq!(
+            merged.get("CUSTOM_ENV").map(String::as_str),
+            Some("keep-me")
+        );
+        // Native resume CODEX_HOME isolation remains strictly intact
+        assert_eq!(
+            merged.get("CODEX_HOME").map(String::as_str),
+            Some(host_path(&default_codex).as_str())
+        );
+
+        // Regular non-Bot workspace MUST scrub stale ROCKETX_BOT_ID / rocketx_bot_* from profile & account env
+        let regular_ws = root.join("regular-repo");
+        std::fs::create_dir_all(&regular_ws).unwrap();
+        let regular_bot_env =
+            build_bot_bridge_env(&app_data_dir, &host_path(&regular_ws), Some(&fake_exe));
+        let mut stale_profile = HashMap::new();
+        stale_profile.insert(
+            "ROCKETX_BOT_ID".to_string(),
+            "bot:leaked-profile".to_string(),
+        );
+        stale_profile.insert("rocketx_bot_id".to_string(), "bot:leaked-lower".to_string());
+        stale_profile.insert("KEEP_KEY".to_string(), "ok".to_string());
+        let stale_account = vec![
+            (
+                "ROCKETX_BOT_ID".to_string(),
+                "bot:leaked-account".to_string(),
+            ),
+            (
+                "CLAUDE_CONFIG_DIR".to_string(),
+                "/profiles/claude".to_string(),
+            ),
+        ];
+        let scrubbed: HashMap<String, String> = collect_acp_process_env(
+            &stale_profile,
+            None,
+            false,
+            &host_path(&regular_ws),
+            None,
+            stale_account,
+            regular_bot_env,
+        )
+        .into_iter()
+        .collect();
+        assert!(
+            !scrubbed
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case("ROCKETX_BOT_ID")),
+            "stale ROCKETX_BOT_ID must be scrubbed for non-Bot workspace, got: {scrubbed:?}"
+        );
+        assert_eq!(scrubbed.get("KEEP_KEY").map(String::as_str), Some("ok"));
+        assert_eq!(
+            scrubbed.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/profiles/claude")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_bot_bridge_env_reads_scope_json_and_blocks_prefix_and_symlink_impersonation() {
+        let root = temp_test_dir("bot-bridge-scope-sec");
+        let app_data_dir = root.join("app-data");
+        let scope_dir = app_data_dir
+            .join("bots")
+            .join("scope-aabbccddeeff001122334455");
+        let real_bot_home = scope_dir.join("butler");
+        let derived_bot_home = scope_dir.join("triage");
+        let prefix_confusion_dir = app_data_dir
+            .join("bots2")
+            .join("scope-aabbccddeeff001122334455")
+            .join("butler");
+        let oversized_scope_dir = app_data_dir
+            .join("bots")
+            .join("scope-oversized00112233445566");
+        let oversized_scope_bot = oversized_scope_dir.join("butler");
+        std::fs::create_dir_all(&real_bot_home).unwrap();
+        std::fs::create_dir_all(&derived_bot_home).unwrap();
+        std::fs::create_dir_all(&prefix_confusion_dir).unwrap();
+        std::fs::create_dir_all(&oversized_scope_bot).unwrap();
+
+        // Real bot.json written by bot_registry omits accountScope; .scope.json provides it.
+        std::fs::write(
+            scope_dir.join(".scope.json"),
+            r#"{"accountScope":"https://chat.example.com::u_alice"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            real_bot_home.join("bot.json"),
+            r#"{"id":"bot:butler","slug":"butler"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            oversized_scope_dir.join(".scope.json"),
+            format!(
+                r#"{{"accountScope":"acct:huge","pad":"{}"}}"#,
+                "x".repeat(MAX_BOT_MANIFEST_BRIDGE_BYTES + 128)
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            oversized_scope_bot.join("bot.json"),
+            r#"{"id":"bot:butler","slug":"butler"}"#,
+        )
+        .unwrap();
+
+        let fake_exe = root.join(if cfg!(windows) {
+            "rocketx.exe"
+        } else {
+            "rocketx"
+        });
+
+        // 1. bot.json without accountScope resolves scope from .scope.json (including trailing slash)
+        let trailing_ws = format!("{}/", host_path(&real_bot_home));
+        let resolved: HashMap<&'static str, String> =
+            build_bot_bridge_env(&app_data_dir, &trailing_ws, Some(&fake_exe))
+                .into_iter()
+                .collect();
+        assert_eq!(
+            resolved.get("ROCKETX_BOT_ID").map(String::as_str),
+            Some("bot:butler")
+        );
+        assert_eq!(
+            resolved
+                .get("ROCKETX_BOT_ACCOUNT_SCOPE")
+                .map(String::as_str),
+            Some("https://chat.example.com::u_alice")
+        );
+        let resolved_args: Vec<String> =
+            serde_json::from_str(resolved.get("ROCKETX_BOT_MCP_ARGS_JSON").unwrap()).unwrap();
+        assert_eq!(
+            resolved_args,
+            vec![
+                "--bot-mcp",
+                "--data-dir",
+                host_path(&app_data_dir).as_str(),
+                "--account-scope",
+                "https://chat.example.com::u_alice",
+                "--bot-id",
+                "bot:butler",
+            ]
+        );
+
+        // 2. Missing bot.json also resolves scope from .scope.json
+        let derived: HashMap<&'static str, String> = build_bot_bridge_env(
+            &app_data_dir,
+            &host_path(&derived_bot_home),
+            Some(&fake_exe),
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(
+            derived.get("ROCKETX_BOT_ID").map(String::as_str),
+            Some("bot:triage")
+        );
+        assert_eq!(
+            derived.get("ROCKETX_BOT_ACCOUNT_SCOPE").map(String::as_str),
+            Some("https://chat.example.com::u_alice")
+        );
+
+        // 3. Oversized .scope.json is ignored and falls back to "local"
+        let oversized: HashMap<&'static str, String> = build_bot_bridge_env(
+            &app_data_dir,
+            &host_path(&oversized_scope_bot),
+            Some(&fake_exe),
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(
+            oversized
+                .get("ROCKETX_BOT_ACCOUNT_SCOPE")
+                .map(String::as_str),
+            Some("local")
+        );
+
+        // 4. Path prefix confusion (bots2 vs bots) must NOT detect any Bot Home
+        let confused: HashMap<&'static str, String> = build_bot_bridge_env(
+            &app_data_dir,
+            &host_path(&prefix_confusion_dir),
+            Some(&fake_exe),
+        )
+        .into_iter()
+        .collect();
+        assert!(!confused.contains_key("ROCKETX_BOT_ID"));
+        assert_eq!(
+            confused
+                .get("ROCKETX_BOT_ACCOUNT_SCOPE")
+                .map(String::as_str),
+            Some("local")
+        );
+
+        // 5. Intermediate & trailing-slash symlink impersonation checks (POSIX)
+        #[cfg(unix)]
+        {
+            let target_bot = scope_dir.join("target-bot");
+            let target_sub = target_bot.join("memory");
+            std::fs::create_dir_all(&target_sub).unwrap();
+            std::fs::write(
+                target_bot.join("bot.json"),
+                r#"{"id":"bot:target-secret","slug":"target-bot"}"#,
+            )
+            .unwrap();
+
+            // (a) Symlink inside Bot A pointing into Bot B
+            let escape_link = real_bot_home.join("escape");
+            std::os::unix::fs::symlink(&target_bot, &escape_link).unwrap();
+            let imp_via_nested: HashMap<&'static str, String> = build_bot_bridge_env(
+                &app_data_dir,
+                &host_path(&escape_link.join("memory")),
+                Some(&fake_exe),
+            )
+            .into_iter()
+            .collect();
+            assert!(!imp_via_nested.contains_key("ROCKETX_BOT_ID"));
+
+            // (b) Trailing slash on symlinked bot home
+            let linked_bot = scope_dir.join("linked-bot");
+            std::os::unix::fs::symlink(&target_bot, &linked_bot).unwrap();
+            let imp_trailing: HashMap<&'static str, String> = build_bot_bridge_env(
+                &app_data_dir,
+                &format!("{}/", host_path(&linked_bot)),
+                Some(&fake_exe),
+            )
+            .into_iter()
+            .collect();
+            assert!(!imp_trailing.contains_key("ROCKETX_BOT_ID"));
+
+            // (c) Outside symlink pointing into Bot B
+            let outside_link = root.join("outside-link");
+            std::os::unix::fs::symlink(&target_bot, &outside_link).unwrap();
+            let imp_outside: HashMap<&'static str, String> = build_bot_bridge_env(
+                &app_data_dir,
+                &host_path(&outside_link.join("memory")),
+                Some(&fake_exe),
+            )
+            .into_iter()
+            .collect();
+            assert!(!imp_outside.contains_key("ROCKETX_BOT_ID"));
+
+            // (d) Symlinked .scope.json must not be read
+            let sym_scope_dir = app_data_dir.join("bots").join("scope-sym-meta");
+            let sym_scope_bot = sym_scope_dir.join("butler");
+            std::fs::create_dir_all(&sym_scope_bot).unwrap();
+            let outside_scope_json = root.join("outside-scope.json");
+            std::fs::write(&outside_scope_json, r#"{"accountScope":"acct:leaked"}"#).unwrap();
+            std::os::unix::fs::symlink(&outside_scope_json, sym_scope_dir.join(".scope.json"))
+                .unwrap();
+            let sym_scope_env: HashMap<&'static str, String> =
+                build_bot_bridge_env(&app_data_dir, &host_path(&sym_scope_bot), Some(&fake_exe))
+                    .into_iter()
+                    .collect();
+            assert_eq!(
+                sym_scope_env
+                    .get("ROCKETX_BOT_ACCOUNT_SCOPE")
+                    .map(String::as_str),
+                Some("local")
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

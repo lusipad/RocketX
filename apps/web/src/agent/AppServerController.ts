@@ -56,6 +56,7 @@ export interface CodexCatalog {
 export interface AppServerControllerOptions {
   transportFactory?: (sessionId: string, workspaceRoot: string) => CodexTransport;
   toolProvider?: HostDynamicToolProvider;
+  botBridgeContextProvider?: () => { accountScope: string; botId?: string | null } | null;
   onNotification?: (method: string, params: unknown) => void;
   onServerRequest?: (request: ServerRequestContext) => Promise<unknown>;
   onInterrupted?: (error: Error) => void;
@@ -272,12 +273,25 @@ export class AppServerController {
     await this.requireClient().request('thread/archive', { threadId });
   }
 
+  private resolveThreadConfig() {
+    let botBridge: { accountScope: string; botId?: string | null } | null = null;
+    try {
+      botBridge = this.options.botBridgeContextProvider?.() ?? null;
+    } catch {
+      botBridge = null;
+    }
+    return businessMcpThreadConfig(
+      { features: { memories: true } },
+      botBridge?.accountScope?.trim() ? { botBridge } : undefined,
+    );
+  }
+
   async startThread(selection: CodexRuntimeSelection, name?: string, targetWorkspaceRoot?: string): Promise<Thread> {
     const client = this.requireClient();
     const workspaceRoot = targetWorkspaceRoot?.trim() || this.requireWorkspaceRoot();
     this.assertSelection(selection);
     const permissions = permissionSettings(selection.permissionPreset);
-    const config = await businessMcpThreadConfig({ features: { memories: true } });
+    const config = await this.resolveThreadConfig();
     const response = await client.request('thread/start', {
       model: selection.model,
       cwd: workspaceRoot,
@@ -305,7 +319,7 @@ export class AppServerController {
     const workspaceRoot = targetWorkspaceRoot?.trim() || this.requireWorkspaceRoot();
     this.assertSelection(selection);
     const permissions = permissionSettings(selection.permissionPreset);
-    const config = await businessMcpThreadConfig({ features: { memories: true } });
+    const config = await this.resolveThreadConfig();
     const response = await client.request('thread/resume', {
       threadId,
       model: selection.model,
@@ -332,7 +346,7 @@ export class AppServerController {
     const workspaceRoot = this.requireWorkspaceRoot();
     this.assertSelection(selection);
     const permissions = permissionSettings(selection.permissionPreset);
-    const config = await businessMcpThreadConfig({ features: { memories: true } });
+    const config = await this.resolveThreadConfig();
     const response = await client.request('thread/fork', {
       threadId,
       model: selection.model,

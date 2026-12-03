@@ -6,6 +6,7 @@ mod agent_accounts;
 mod agent_bot;
 mod agent_hook_installer;
 mod agent_hooks;
+mod bot_mcp;
 mod bot_registry;
 mod browser_tool;
 mod business_mcp;
@@ -1666,6 +1667,20 @@ fn main() {
         }
         return;
     }
+    if bot_mcp::is_bot_mcp_cli_mode(&launch_args) {
+        if let Err(error) = bot_mcp::run_stdio(&launch_args) {
+            eprintln!("rocketx-bot-mcp: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if bot_mcp::is_bot_cli_mode(&launch_args) {
+        if let Err(error) = bot_mcp::run_cli(&launch_args) {
+            eprintln!("rocketx-bot-cli: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if launch_args.iter().any(|argument| argument == "--mcp") {
         if let Err(error) = mcp::run_stdio() {
             eprintln!("rcx-mcp: {error}");
@@ -1901,6 +1916,7 @@ fn main() {
             bot_registry::butler_bot_home_undo,
             bot_registry::butler_bot_package_export,
             bot_registry::butler_bot_package_import,
+            bot_mcp::butler_bot_bridge_config,
             mcp::mcp_config_enable,
             mcp::mcp_config_status,
             mcp::mcp_config_disable,

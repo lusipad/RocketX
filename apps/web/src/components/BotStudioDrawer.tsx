@@ -9,6 +9,8 @@ import {
   Loader2,
   Package,
   PauseCircle,
+  Play,
+  Plug,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -22,7 +24,15 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { startBotSession } from '../agent/botOrchestrationRuntime';
 import { useT, type MessageKey } from '../i18n';
+import {
+  BOT_MCP_SERVER_NAME,
+  BOT_MCP_TOOL_NAMES,
+  buildFallbackBotBridgeConfig,
+  formatExternalMcpClientConfigJson,
+  type BotBridgeLaunchConfig,
+} from '../lib/botBridgeContract';
 import {
   BUILTIN_BOT_TEMPLATES,
   detectBotSecretPattern,
@@ -34,6 +44,8 @@ import {
   type BotProfileRecord,
   type BuiltinBotTemplateId,
 } from '../lib/botProfiles';
+import { isTauri, isTauriRuntime } from '../lib/http';
+import { getButlerBotBridgeConfig } from '../platform/desktopCommands';
 import { useBotProfiles } from '../stores/botProfiles';
 import { toast } from '../stores/toast';
 
@@ -247,11 +259,38 @@ export function BotStudioDrawer({
   const [creatingTemplateId, setCreatingTemplateId] = useState<string | null>(null);
   const [templateError, setTemplateError] = useState<string | null>(null);
 
-  // Profile tab draft state (preserved across save errors, keyed by scope + botId)
-  const [profileDraft, setProfileDraft] = useState<ProfileDraft | null>(null);
+  // Profile tab draft state (preserved across save errors & session launches, keyed by scope + botId)
+  const [profileDraft, setProfileDraftState] = useState<ProfileDraft | null>(null);
   const [profileError, setProfileError] = useState<string | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const profileSyncRef = useRef<{ scopeKey: string; updatedAt: number } | null>(null);
+  const profileDirtyRef = useRef(false);
+
+  const setProfileDraft = useCallback(
+    (
+      next:
+        | ProfileDraft
+        | null
+        | ((prev: ProfileDraft | null) => ProfileDraft | null),
+    ) => {
+      if (typeof next === 'function') {
+        profileDirtyRef.current = true;
+      }
+      setProfileDraftState(next);
+    },
+    [],
+  );
+
+  // Engine Bridge (MCP / CLI) state (keyed by scope + botId; never wipes profile drafts)
+  const [bridgeConfig, setBridgeConfig] = useState<BotBridgeLaunchConfig | null>(null);
+  const [bridgeLoading, setBridgeLoading] = useState(false);
+  const [copiedMcpConfig, setCopiedMcpConfig] = useState(false);
+  const [launchingSession, setLaunchingSession] = useState(false);
+  const [bridgeLaunchNotice, setBridgeLaunchNotice] = useState<string | null>(null);
+  const [bridgeLaunchError, setBridgeLaunchError] = useState<string | null>(null);
+  const bridgeLoadSeqRef = useRef(0);
+  const bridgeTargetKeyRef = useRef<string | null>(null);
+  const copiedMcpTimerRef = useRef<number | null>(null);
 
   // Home tab draft state (preserved across save errors & background loads, keyed by scope + botId)
   const [soulDraft, setSoulDraft] = useState('');
@@ -351,6 +390,15 @@ export function BotStudioDrawer({
       wasOpenRef.current = false;
       appliedInitialForOpenRef.current = false;
       profileSyncRef.current = null;
+      profileDirtyRef.current = false;
+      bridgeLoadSeqRef.current += 1;
+      bridgeTargetKeyRef.current = null;
+      setBridgeConfig(null);
+      setBridgeLoading(false);
+      setCopiedMcpConfig(false);
+      setLaunchingSession(false);
+      setBridgeLaunchNotice(null);
+      setBridgeLaunchError(null);
       homeLoadSeqRef.current += 1;
       homeDraftKeyRef.current = null;
       homeLoadAttemptedKeyRef.current = null;
@@ -378,11 +426,20 @@ export function BotStudioDrawer({
       setExportError(null);
       setCopiedExport(false);
       setImportError(null);
+      setCopiedMcpConfig(false);
+      setBridgeLaunchNotice(null);
+      setBridgeLaunchError(null);
     }
 
     if (scopeChanged) {
       profileSyncRef.current = null;
+      profileDirtyRef.current = false;
       setProfileDraft(null);
+      bridgeLoadSeqRef.current += 1;
+      bridgeTargetKeyRef.current = null;
+      setBridgeConfig(null);
+      setBridgeLoading(false);
+      setLaunchingSession(false);
       homeLoadSeqRef.current += 1;
       homeDraftKeyRef.current = null;
       homeLoadAttemptedKeyRef.current = null;
@@ -415,13 +472,14 @@ export function BotStudioDrawer({
         ?? scopedBots[0].id;
       setSelectedBotId(fallback);
     }
-  }, [open, normalizedScope, initialBotId, scopedBots, activeBotId, selectedBotId, setHomeDirtySync]);
+  }, [open, normalizedScope, initialBotId, scopedBots, activeBotId, selectedBotId, setHomeDirtySync, setProfileDraft]);
 
   // Sync profile form draft when switching bots/scope or after persisted update
   useEffect(() => {
     if (!open) return;
     if (!selectedBot) {
       profileSyncRef.current = null;
+      profileDirtyRef.current = false;
       setProfileDraft(null);
       setProfileError(null);
       setConfirmingDelete(false);
@@ -432,9 +490,25 @@ export function BotStudioDrawer({
     }
     const scopeKey = botScopeKey(normalizedScope, selectedBot.id);
     const lastSync = profileSyncRef.current;
-    if (lastSync && lastSync.scopeKey === scopeKey && lastSync.updatedAt === selectedBot.updatedAt) {
+    if (lastSync && lastSync.scopeKey === scopeKey) {
+      if (lastSync.updatedAt === selectedBot.updatedAt) {
+        return;
+      }
+      // Preserve unsaved form edits when background metadata updates (e.g., Launch Bot Session
+      // binding activeChatThreadId / activeAcpSessionKey).
+      profileSyncRef.current = { scopeKey, updatedAt: selectedBot.updatedAt };
+      if (!profileDirtyRef.current) {
+        setProfileDraft(
+          createProfileDraft(
+            selectedBot,
+            resolveDisplayName(selectedBot),
+            resolveDisplayPurpose(selectedBot),
+          ),
+        );
+      }
       return;
     }
+    profileDirtyRef.current = false;
     profileSyncRef.current = { scopeKey, updatedAt: selectedBot.updatedAt };
     setProfileDraft(
       createProfileDraft(
@@ -448,7 +522,69 @@ export function BotStudioDrawer({
     setExportedJson('');
     setExportError(null);
     setCopiedExport(false);
-  }, [open, normalizedScope, selectedBot, resolveDisplayName, resolveDisplayPurpose]);
+  }, [open, normalizedScope, selectedBot, resolveDisplayName, resolveDisplayPurpose, setProfileDraft]);
+
+  const selectedBotIdForBridge = selectedBot?.id ?? '';
+
+  // Load Bot Bridge (MCP / CLI) launch config for the selected Bot
+  useEffect(() => {
+    if (!open || !selectedBotIdForBridge) {
+      bridgeTargetKeyRef.current = null;
+      setBridgeConfig(null);
+      setBridgeLoading(false);
+      setBridgeLaunchNotice(null);
+      setBridgeLaunchError(null);
+      setCopiedMcpConfig(false);
+      return;
+    }
+
+    const targetKey = botScopeKey(normalizedScope, selectedBotIdForBridge);
+    const switchedTarget = bridgeTargetKeyRef.current !== targetKey;
+    if (switchedTarget) {
+      bridgeTargetKeyRef.current = targetKey;
+      if (copiedMcpTimerRef.current !== null) {
+        window.clearTimeout(copiedMcpTimerRef.current);
+        copiedMcpTimerRef.current = null;
+      }
+      setBridgeLaunchNotice(null);
+      setBridgeLaunchError(null);
+      setCopiedMcpConfig(false);
+      setLaunchingSession(false);
+    }
+
+    const fallback = buildFallbackBotBridgeConfig(normalizedScope, selectedBotIdForBridge);
+    if (!isTauri && !isTauriRuntime()) {
+      setBridgeConfig(fallback);
+      setBridgeLoading(false);
+      return;
+    }
+
+    const seq = ++bridgeLoadSeqRef.current;
+    setBridgeLoading(true);
+    void getButlerBotBridgeConfig(accountScope, selectedBotIdForBridge)
+      .then((loaded) => {
+        if (bridgeLoadSeqRef.current !== seq) return;
+        setBridgeConfig(loaded);
+      })
+      .catch(() => {
+        if (bridgeLoadSeqRef.current !== seq) return;
+        setBridgeConfig(fallback);
+      })
+      .finally(() => {
+        if (bridgeLoadSeqRef.current === seq) {
+          setBridgeLoading(false);
+        }
+      });
+  }, [open, accountScope, normalizedScope, selectedBotIdForBridge]);
+
+  useEffect(
+    () => () => {
+      if (copiedMcpTimerRef.current !== null) {
+        window.clearTimeout(copiedMcpTimerRef.current);
+      }
+    },
+    [],
+  );
 
   const fetchSelectedBotHome = useCallback(
     async (
@@ -577,6 +713,7 @@ export function BotStudioDrawer({
         linkedWorkspaces: parseTagList(profileDraft.linkedWorkspacesText),
       });
       if (profileSyncRef.current?.scopeKey === targetKey) {
+        profileDirtyRef.current = false;
         profileSyncRef.current = {
           scopeKey: targetKey,
           updatedAt: updated.updatedAt,
@@ -594,6 +731,62 @@ export function BotStudioDrawer({
       // Preserve form draft intact on error
       if (profileSyncRef.current?.scopeKey === targetKey) {
         setProfileError(t('agent.bots.profileSaveFailed', { error: errorMessageOf(error) }));
+      }
+    }
+  };
+
+  const handleCopyBridgeMcpJson = async () => {
+    if (!selectedBot) return;
+    const effectiveConfig =
+      bridgeConfig ?? buildFallbackBotBridgeConfig(normalizedScope, selectedBot.id);
+    const jsonSnippet = formatExternalMcpClientConfigJson(effectiveConfig);
+    setBridgeLaunchError(null);
+    try {
+      await navigator.clipboard.writeText(jsonSnippet);
+      setCopiedMcpConfig(true);
+      toast.success(t('agent.bots.bridge.copiedMcpJsonToast'));
+      if (copiedMcpTimerRef.current !== null) {
+        window.clearTimeout(copiedMcpTimerRef.current);
+      }
+      copiedMcpTimerRef.current = window.setTimeout(() => {
+        setCopiedMcpConfig(false);
+        copiedMcpTimerRef.current = null;
+      }, 2000);
+    } catch {
+      const msg = t('agent.bots.bridge.copyMcpJsonFailed');
+      setBridgeLaunchError(msg);
+      toast.error(msg);
+    }
+  };
+
+  const handleLaunchBotSession = async () => {
+    if (!selectedBot || selectedBot.paused) return;
+    const targetKey = botScopeKey(normalizedScope, selectedBot.id);
+    setLaunchingSession(true);
+    setBridgeLaunchNotice(null);
+    setBridgeLaunchError(null);
+    try {
+      const launched = await startBotSession({
+        accountScope,
+        botId: selectedBot.id,
+      });
+      if (bridgeTargetKeyRef.current !== targetKey) return;
+      const notice =
+        launched.targetKind === 'acp_session'
+          ? t('agent.bots.bridge.launchedAcpStatus', { session: launched.sessionRef })
+          : t('agent.bots.bridge.launchedThreadStatus', { session: launched.sessionRef });
+      setBridgeLaunchNotice(notice);
+      toast.success(notice);
+    } catch (error) {
+      // Preserve profile form drafts intact on launch error
+      if (bridgeTargetKeyRef.current === targetKey) {
+        setBridgeLaunchError(
+          t('agent.bots.bridge.launchFailed', { error: errorMessageOf(error) }),
+        );
+      }
+    } finally {
+      if (bridgeTargetKeyRef.current === targetKey) {
+        setLaunchingSession(false);
       }
     }
   };
@@ -1336,6 +1529,97 @@ export function BotStudioDrawer({
                             />
                           </button>
                         </div>
+                      </section>
+
+                      {/* Engine Bridge (MCP / CLI) */}
+                      <section className="space-y-3 rounded-2xl border border-line bg-surface-4 p-4 shadow-raise">
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Plug size={13} className="shrink-0 text-primary" aria-hidden="true" />
+                              <h4 className="text-xs font-semibold text-ink">
+                                {t('agent.bots.bridge.title')}
+                              </h4>
+                              <span className="rounded-full border border-primary/25 bg-primary-light px-2 py-0.5 font-mono text-2xs font-medium text-primary">
+                                {bridgeConfig?.serverName || BOT_MCP_SERVER_NAME}
+                              </span>
+                              <span className="rounded-full border border-line bg-surface-2 px-2 py-0.5 text-2xs font-medium text-ink-2">
+                                {t('agent.bots.bridge.toolsCountBadge', {
+                                  count: bridgeConfig?.toolNames.length ?? BOT_MCP_TOOL_NAMES.length,
+                                })}
+                              </span>
+                            </div>
+                            <p className="mt-1 text-xs leading-relaxed text-ink-3">
+                              {bridgeLoading
+                                ? t('agent.bots.bridge.loadingConfig')
+                                : t('agent.bots.bridge.desc')}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={bridgeLoading}
+                            onClick={() => void handleCopyBridgeMcpJson()}
+                            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-surface-2 px-3 text-xs font-medium text-ink-2 transition hover:border-line-hover hover:text-ink active:scale-[0.98] disabled:opacity-50"
+                          >
+                            {copiedMcpConfig ? (
+                              <Check size={12} className="text-success" aria-hidden="true" />
+                            ) : (
+                              <Copy size={12} aria-hidden="true" />
+                            )}
+                            <span>
+                              {copiedMcpConfig
+                                ? t('common.copied')
+                                : t('agent.bots.bridge.copyMcpJsonBtn')}
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={selectedBot.paused || launchingSession || saving}
+                            onClick={() => void handleLaunchBotSession()}
+                            className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-3 text-xs font-medium text-white shadow-raise transition hover:bg-primary-hover active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            {launchingSession ? (
+                              <Loader2 size={12} className="animate-spin" aria-hidden="true" />
+                            ) : (
+                              <Play size={12} aria-hidden="true" />
+                            )}
+                            <span>
+                              {launchingSession
+                                ? t('agent.bots.bridge.launchingSessionBtn')
+                                : t('agent.bots.bridge.launchSessionBtn')}
+                            </span>
+                          </button>
+                        </div>
+
+                        {selectedBot.paused ? (
+                          <p className="text-xs text-ink-3">
+                            {t('agent.bots.bridge.launchPausedHint')}
+                          </p>
+                        ) : null}
+
+                        {bridgeLaunchNotice ? (
+                          <div
+                            role="status"
+                            className="flex items-start gap-2 rounded-xl border border-success/35 bg-success/10 px-3 py-2 text-xs text-success"
+                          >
+                            <Check size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
+                            <span className="min-w-0 break-all">{bridgeLaunchNotice}</span>
+                          </div>
+                        ) : null}
+
+                        {bridgeLaunchError ? (
+                          <div
+                            role="alert"
+                            className="flex items-start gap-2 rounded-xl border border-danger/35 bg-danger/10 px-3 py-2 text-xs text-danger"
+                          >
+                            <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
+                            <span className="min-w-0 break-words">{bridgeLaunchError}</span>
+                          </div>
+                        ) : null}
                       </section>
 
                       {/* Bindings & Scopes */}

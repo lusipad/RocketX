@@ -799,6 +799,18 @@ function makeController(): AppServerController {
   const scope = useCodexWorkspace.getState().scope;
   let managedController: AppServerController;
   managedController = controllerFactory({
+    botBridgeContextProvider: () => {
+      try {
+        const accountScope = resolveButlerAccountScope();
+        if (!accountScope) return null;
+        const botState = useBotProfiles.getState();
+        const botId =
+          botState.accountScope === accountScope ? botState.activeBotId : null;
+        return { accountScope, botId };
+      } catch {
+        return null;
+      }
+    },
     onNotification: (method, params) => {
       if (controller === managedController && useCodexWorkspace.getState().scope === scope) onNotification(method, params);
     },

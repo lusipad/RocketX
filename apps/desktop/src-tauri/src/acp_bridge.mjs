@@ -348,13 +348,246 @@ export async function requestToolHookPermission(
   };
 }
 
-function quoteCmdToken(token) {
+const BOT_MCP_MAX_COMMAND_LEN = 4096;
+const BOT_MCP_MAX_ARGS_JSON_LEN = 65536;
+const BOT_MCP_MAX_ARGS_COUNT = 128;
+const BOT_MCP_MAX_ARG_LEN = 8192;
+const ASCII_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const isMainBridgeProcess = Boolean(
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url),
+);
+
+const activeTempMcpConfigPaths = new Set();
+let tempMcpExitHooksInstalled = false;
+
+function cleanupTrackedTempMcpConfigs() {
+  for (const filePath of Array.from(activeTempMcpConfigPaths)) {
+    activeTempMcpConfigPaths.delete(filePath);
+    try {
+      fs.rmSync(filePath, { force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function ensureTempMcpExitHooks() {
+  if (tempMcpExitHooksInstalled) return;
+  tempMcpExitHooksInstalled = true;
+  process.on('exit', cleanupTrackedTempMcpConfigs);
+  if (isMainBridgeProcess) {
+    for (const signalName of ['SIGINT', 'SIGTERM']) {
+      try {
+        process.on(signalName, () => {
+          cleanupTrackedTempMcpConfigs();
+          process.exit(signalName === 'SIGINT' ? 130 : 143);
+        });
+      } catch {
+        /* ignore unsupported signal on platform */
+      }
+    }
+  }
+}
+
+function formatTomlString(value) {
+  if (!value.includes("'") && !ASCII_CONTROL_CHAR_RE.test(value)) {
+    return `'${value}'`;
+  }
+  let escaped = '';
+  for (const ch of value) {
+    const code = ch.charCodeAt(0);
+    if (ch === '\\') escaped += '\\\\';
+    else if (ch === '"') escaped += '\\"';
+    else if (ch === '\b') escaped += '\\b';
+    else if (ch === '\t') escaped += '\\t';
+    else if (ch === '\n') escaped += '\\n';
+    else if (ch === '\f') escaped += '\\f';
+    else if (ch === '\r') escaped += '\\r';
+    else if (code < 0x20 || code === 0x7f) {
+      escaped += `\\u${code.toString(16).padStart(4, '0')}`;
+    } else {
+      escaped += ch;
+    }
+  }
+  return `"${escaped}"`;
+}
+
+function formatTomlStringArray(items) {
+  return `[${items.map(formatTomlString).join(',')}]`;
+}
+
+function readEnvStringCaseInsensitive(env, key) {
+  if (!env || typeof env !== 'object') return undefined;
+  if (typeof env[key] === 'string') return env[key];
+  const lower = key.toLowerCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === lower && typeof v === 'string') {
+      return v;
+    }
+  }
+  return undefined;
+}
+
+export function buildBotMcpAdapterArgs({
+  adapter,
+  env = process.env,
+  extraArgs = [],
+  tempDir,
+} = {}) {
+  const noop = () => ({ args: [], cleanup: () => {} });
+  const normalizedAdapter = typeof adapter === 'string' ? adapter.trim().toLowerCase() : '';
+  if (normalizedAdapter !== 'claude' && normalizedAdapter !== 'codex') {
+    return noop();
+  }
+
+  const rawCommand = readEnvStringCaseInsensitive(env, 'ROCKETX_BOT_MCP_COMMAND');
+  const rawArgsJson = readEnvStringCaseInsensitive(env, 'ROCKETX_BOT_MCP_ARGS_JSON');
+  if (typeof rawCommand !== 'string' || typeof rawArgsJson !== 'string') {
+    return noop();
+  }
+
+  const command = rawCommand.trim();
+  if (
+    !command ||
+    command.length > BOT_MCP_MAX_COMMAND_LEN ||
+    ASCII_CONTROL_CHAR_RE.test(command)
+  ) {
+    return noop();
+  }
+
+  const trimmedArgsJson = rawArgsJson.trim();
+  if (
+    !trimmedArgsJson ||
+    trimmedArgsJson.length > BOT_MCP_MAX_ARGS_JSON_LEN ||
+    trimmedArgsJson.includes('\0')
+  ) {
+    return noop();
+  }
+
+  let parsedArgs;
+  try {
+    parsedArgs = JSON.parse(trimmedArgsJson);
+  } catch {
+    return noop();
+  }
+  if (!Array.isArray(parsedArgs) || parsedArgs.length > BOT_MCP_MAX_ARGS_COUNT) {
+    return noop();
+  }
+  for (const item of parsedArgs) {
+    if (
+      typeof item !== 'string' ||
+      ASCII_CONTROL_CHAR_RE.test(item) ||
+      item.length > BOT_MCP_MAX_ARG_LEN
+    ) {
+      return noop();
+    }
+  }
+
+  const normalizedExtra = Array.isArray(extraArgs) ? extraArgs.map((arg) => String(arg ?? '')) : [];
+
+  if (normalizedAdapter === 'claude') {
+    const hasMcpConfig = normalizedExtra.some(
+      (arg) => arg === '--mcp-config' || arg.startsWith('--mcp-config='),
+    );
+    if (hasMcpConfig) {
+      return noop();
+    }
+    const candidateTempDir = tempDir === undefined ? os.tmpdir() : tempDir;
+    if (
+      typeof candidateTempDir !== 'string' ||
+      !candidateTempDir.trim() ||
+      ASCII_CONTROL_CHAR_RE.test(candidateTempDir)
+    ) {
+      return noop();
+    }
+    const baseDir = candidateTempDir.trim();
+    const tmpPath = path.join(baseDir, `rocketx-bot-mcp-${crypto.randomUUID()}.json`);
+    const payload = JSON.stringify({
+      mcpServers: {
+        rocketx_bot: {
+          command,
+          args: parsedArgs,
+        },
+      },
+    });
+    try {
+      const writeOptions =
+        process.platform !== 'win32'
+          ? { encoding: 'utf8', flag: 'wx', mode: 0o600 }
+          : { encoding: 'utf8', flag: 'wx' };
+      fs.writeFileSync(tmpPath, payload, writeOptions);
+      if (process.platform !== 'win32') {
+        try {
+          fs.chmodSync(tmpPath, 0o600);
+        } catch {
+          /* ignore */
+        }
+      }
+      ensureTempMcpExitHooks();
+      activeTempMcpConfigPaths.add(tmpPath);
+    } catch {
+      return noop();
+    }
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      activeTempMcpConfigPaths.delete(tmpPath);
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        /* ignore */
+      }
+    };
+    return {
+      args: ['--mcp-config', tmpPath],
+      cleanup,
+    };
+  }
+
+  if (normalizedAdapter === 'codex') {
+    const hasBotMcpOverride = normalizedExtra.some(
+      (arg) =>
+        arg.includes('mcp_servers.rocketx_bot') ||
+        arg.includes('mcp_servers."rocketx_bot"') ||
+        arg.includes("mcp_servers.'rocketx_bot'"),
+    );
+    if (hasBotMcpOverride) {
+      return noop();
+    }
+    return {
+      args: [
+        '-c',
+        `mcp_servers.rocketx_bot.command=${formatTomlString(command)}`,
+        '-c',
+        `mcp_servers.rocketx_bot.args=${formatTomlStringArray(parsedArgs)}`,
+      ],
+      cleanup: () => {},
+    };
+  }
+
+  return noop();
+}
+
+function isSafeWindowsCmdToken(token) {
   const s = String(token ?? '');
+  return !ASCII_CONTROL_CHAR_RE.test(s) && !/["%!]/.test(s);
+}
+
+function isWindowsBatchShim(binPath) {
+  return process.platform === 'win32' && /\.(cmd|bat)$/i.test(String(binPath ?? ''));
+}
+
+export function quoteCmdToken(token) {
+  const s = String(token ?? '');
+  if (!isSafeWindowsCmdToken(s)) {
+    throw new Error('拒绝向 Windows 批处理命令传递包含不安全引号、变量展开符或控制字符的参数');
+  }
   if (s.length === 0) return '""';
-  if (!/[\s"&|<>^()%!]/.test(s)) {
+  if (!/[\s&|<>^(),;=]/.test(s)) {
     return s;
   }
-  return `"${s.replace(/"/g, '\\"')}"`;
+  return `"${s.replace(/(\\+)$/, '$1$1')}"`;
 }
 
 function quoteCmdCommandLine(parts) {
@@ -369,7 +602,7 @@ function spawnCli(binPath, args, options = {}) {
     windowsHide: true,
   };
 
-  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(binPath)) {
+  if (isWindowsBatchShim(binPath)) {
     const comspec = process.env.ComSpec || 'cmd.exe';
     const cmdLine = quoteCmdCommandLine([binPath, ...args]);
     return spawn(comspec, ['/d', '/s', '/c', `"${cmdLine}"`], {
@@ -635,6 +868,14 @@ export class AcpBridgeServer {
           killChildTree(session.activeChild);
           session.activeChild = null;
         }
+        if (session.activeTurnCleanup) {
+          try {
+            session.activeTurnCleanup();
+          } catch {
+            /* ignore */
+          }
+          session.activeTurnCleanup = null;
+        }
       }
       process.exit(0);
     });
@@ -727,6 +968,7 @@ export class AcpBridgeServer {
           alwaysAllowed: false,
           backendSessionId: null,
           activeChild: null,
+          activeTurnCleanup: null,
           cancelled: false,
         });
         return {
@@ -763,6 +1005,7 @@ export class AcpBridgeServer {
             alwaysAllowed: false,
             backendSessionId: requestedId.startsWith('acp-bridge-') ? null : requestedId,
             activeChild: null,
+            activeTurnCleanup: null,
             cancelled: false,
           };
           this.sessions.set(requestedId, session);
@@ -881,13 +1124,23 @@ export class AcpBridgeServer {
         extraArgs.push(arg);
       }
     }
+    const botMcp = buildBotMcpAdapterArgs({
+      adapter: 'codex',
+      env: process.env,
+      extraArgs: this.config.extraArgs,
+    });
+    const botMcpArgs =
+      isWindowsBatchShim(this.config.binPath) &&
+      botMcp.args.some((arg) => !isSafeWindowsCmdToken(arg))
+        ? []
+        : botMcp.args;
     const args = [...rootArgs, 'exec'];
     if (session.backendSessionId) {
       args.push('resume', '--json', '--skip-git-repo-check');
       if (effectiveMode === 'plan') {
-        args.push('-c', 'sandbox_mode="read-only"');
+        args.push('-c', "sandbox_mode='read-only'");
       }
-      args.push(...extraArgs, session.backendSessionId, '-');
+      args.push(...botMcpArgs, ...extraArgs, session.backendSessionId, '-');
     } else {
       args.push(
         '--json',
@@ -896,22 +1149,54 @@ export class AcpBridgeServer {
         session.cwd,
         '-s',
         effectiveMode === 'plan' ? 'read-only' : 'workspace-write',
+        ...botMcpArgs,
         ...extraArgs,
         '-',
       );
     }
 
     return new Promise((resolve, reject) => {
+      let cleaned = false;
+      const cleanupOnce = () => {
+        if (cleaned) return;
+        cleaned = true;
+        if (session.activeTurnCleanup === cleanupOnce) {
+          session.activeTurnCleanup = null;
+        }
+        try {
+          botMcp.cleanup();
+        } catch {
+          /* ignore */
+        }
+      };
+      session.activeTurnCleanup = cleanupOnce;
+
       let emittedText = false;
       const expectedSessionId = session.backendSessionId;
       let identityMismatch = false;
       const stderrLines = [];
-      const child = spawnCli(this.config.binPath, args, { cwd: session.cwd });
+      let child;
+      try {
+        child = spawnCli(this.config.binPath, args, { cwd: session.cwd });
+      } catch (error) {
+        cleanupOnce();
+        reject(new Error(`启动 Codex 失败：${error.message}`));
+        return;
+      }
       session.activeChild = child;
 
-      if (child.stdin) {
-        child.stdin.write(promptText, 'utf8');
-        child.stdin.end();
+      try {
+        if (child.stdin) {
+          child.stdin.on('error', () => {});
+          child.stdin.write(promptText, 'utf8');
+          child.stdin.end();
+        }
+      } catch (error) {
+        killChildTree(child);
+        session.activeChild = null;
+        cleanupOnce();
+        reject(new Error(`向 Codex 写入输入失败：${error.message}`));
+        return;
       }
 
       const outRl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -929,6 +1214,7 @@ export class AcpBridgeServer {
           if (expectedSessionId && evt.thread_id !== expectedSessionId) {
             identityMismatch = true;
             killChildTree(child);
+            cleanupOnce();
             reject(new Error('Codex 返回了不同会话 ID，已停止，禁止静默创建新会话'));
             return;
           }
@@ -1057,11 +1343,13 @@ export class AcpBridgeServer {
 
       child.on('error', (error) => {
         session.activeChild = null;
+        cleanupOnce();
         reject(new Error(`启动 Codex 失败：${error.message}`));
       });
 
       child.on('close', (code) => {
         session.activeChild = null;
+        cleanupOnce();
         if (identityMismatch) return;
         if (session.cancelled) {
           resolve({ stopReason: 'cancelled' });
@@ -1079,6 +1367,19 @@ export class AcpBridgeServer {
 
   runClaudeTurn(session, promptText, effectiveMode) {
     const permissionMode = effectiveMode === 'plan' ? 'plan' : 'acceptEdits';
+    const botMcp = buildBotMcpAdapterArgs({
+      adapter: 'claude',
+      env: process.env,
+      extraArgs: this.config.extraArgs,
+    });
+    let botMcpArgs = botMcp.args;
+    if (
+      isWindowsBatchShim(this.config.binPath) &&
+      botMcpArgs.some((arg) => !isSafeWindowsCmdToken(arg))
+    ) {
+      botMcp.cleanup();
+      botMcpArgs = [];
+    }
     const args = [
       '-p',
       '--output-format',
@@ -1091,18 +1392,49 @@ export class AcpBridgeServer {
     if (session.backendSessionId) {
       args.push('--resume', session.backendSessionId);
     }
-    args.push(...this.config.extraArgs);
+    args.push(...botMcpArgs, ...this.config.extraArgs);
 
     return new Promise((resolve, reject) => {
+      let cleaned = false;
+      const cleanupOnce = () => {
+        if (cleaned) return;
+        cleaned = true;
+        if (session.activeTurnCleanup === cleanupOnce) {
+          session.activeTurnCleanup = null;
+        }
+        try {
+          botMcp.cleanup();
+        } catch {
+          /* ignore */
+        }
+      };
+      session.activeTurnCleanup = cleanupOnce;
+
       let emittedText = false;
       let streamedDelta = false;
       const stderrLines = [];
-      const child = spawnCli(this.config.binPath, args, { cwd: session.cwd });
+      let child;
+      try {
+        child = spawnCli(this.config.binPath, args, { cwd: session.cwd });
+      } catch (error) {
+        cleanupOnce();
+        reject(new Error(`启动 Claude Code 失败：${error.message}`));
+        return;
+      }
       session.activeChild = child;
 
-      if (child.stdin) {
-        child.stdin.write(promptText, 'utf8');
-        child.stdin.end();
+      try {
+        if (child.stdin) {
+          child.stdin.on('error', () => {});
+          child.stdin.write(promptText, 'utf8');
+          child.stdin.end();
+        }
+      } catch (error) {
+        killChildTree(child);
+        session.activeChild = null;
+        cleanupOnce();
+        reject(new Error(`向 Claude Code 写入输入失败：${error.message}`));
+        return;
       }
 
       const outRl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -1211,11 +1543,13 @@ export class AcpBridgeServer {
 
       child.on('error', (error) => {
         session.activeChild = null;
+        cleanupOnce();
         reject(new Error(`启动 Claude Code 失败：${error.message}`));
       });
 
       child.on('close', (code) => {
         session.activeChild = null;
+        cleanupOnce();
         if (session.cancelled) {
           resolve({ stopReason: 'cancelled' });
           return;
@@ -1332,6 +1666,7 @@ export class AcpBridgeServer {
       session.activeChild = child;
 
       if (child.stdin) {
+        child.stdin.on('error', () => {});
         child.stdin.write(promptText, 'utf8');
         child.stdin.end();
       }
@@ -1448,7 +1783,7 @@ function mapClaudeToolKind(name) {
   return 'other';
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainBridgeProcess) {
   const config = parseBridgeArgs(process.argv.slice(2));
   const server = new AcpBridgeServer(config);
   if (config.probe) {

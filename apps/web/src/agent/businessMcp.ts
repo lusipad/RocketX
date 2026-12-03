@@ -1,19 +1,36 @@
 import { t } from '../i18n';
 import type { JsonValue } from './protocol/generated/serde_json/JsonValue';
+import { BOT_MCP_SERVER_NAME, type BotBridgeLaunchConfig } from '../lib/botBridgeContract';
 import { isTauri } from '../lib/http';
 import { registerBusinessMcpLifecyclePort } from '../lib/runtimeLifecycle';
-import { butlerMcpLaunchConfigs, type ButlerMcpLaunchConfig } from '../platform/desktopCommands';
+import {
+  butlerMcpLaunchConfigs,
+  getButlerBotBridgeConfig,
+  type ButlerMcpLaunchConfig,
+} from '../platform/desktopCommands';
 
 const LAUNCH_CONFIG_DEADLINE_MS = 1_000;
 const SERVER_NAME = 'rocketx_business';
+const BOT_BRIDGE_CACHE_MAX_ENTRIES = 64;
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
 
 export interface BusinessMcpLaunchConfig {
   command: string;
   args: string[];
 }
 
-type ThreadConfig = Record<string, JsonValue | undefined>;
+export type ThreadConfig = Record<string, JsonValue | undefined>;
 type LaunchConfigProvider = () => Promise<BusinessMcpLaunchConfig | null>;
+export type BotBridgeMcpConfigProvider = (
+  accountScope: string,
+  botId?: string | null,
+) => Promise<BotBridgeLaunchConfig | null>;
+export interface BusinessMcpThreadConfigOptions {
+  botBridge?: {
+    accountScope: string;
+    botId?: string | null;
+  } | null;
+}
 type CommandInvoker = (
   command: string,
   args?: Record<string, unknown>,
@@ -21,6 +38,25 @@ type CommandInvoker = (
 
 function isRecord(value: unknown): value is Record<string, JsonValue> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isValidBotBridgeMcpConfig(value: unknown): value is BotBridgeLaunchConfig {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const candidate = value as Partial<BotBridgeLaunchConfig>;
+  if (
+    typeof candidate.command !== 'string'
+    || !candidate.command.trim()
+    || CONTROL_CHARS_RE.test(candidate.command)
+  ) {
+    return false;
+  }
+  if (
+    !Array.isArray(candidate.mcpArgs)
+    || candidate.mcpArgs.some((argument) => typeof argument !== 'string' || CONTROL_CHARS_RE.test(argument))
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function withDeadline<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
@@ -68,8 +104,29 @@ async function nativeCommandInvoker(
   return true;
 }
 
+async function nativeBotBridgeLaunchConfig(
+  accountScope: string,
+  botId?: string | null,
+): Promise<BotBridgeLaunchConfig | null> {
+  if (!isTauri) return null;
+  const normalizedScope = accountScope.trim();
+  if (!normalizedScope) return null;
+  const normalizedBotId = botId?.trim() || null;
+  const value = await withDeadline(
+    getButlerBotBridgeConfig(normalizedScope, normalizedBotId),
+    LAUNCH_CONFIG_DEADLINE_MS,
+  );
+  if (!isValidBotBridgeMcpConfig(value)) {
+    throw new Error(t('agent.businessMcp.invalidConfig'));
+  }
+  return value;
+}
+
 let launchConfigProvider: LaunchConfigProvider = nativeLaunchConfig;
 let launchConfigPromise: Promise<BusinessMcpLaunchConfig | null> | null = null;
+let botBridgeConfigProvider: BotBridgeMcpConfigProvider = nativeBotBridgeLaunchConfig;
+const botBridgeConfigCache = new Map<string, Promise<BotBridgeLaunchConfig | null>>();
+let botBridgeConfigGeneration = 0;
 let customMcpProvider: () => Promise<ButlerMcpLaunchConfig[]> = async () => (
   isTauri ? butlerMcpLaunchConfigs().catch(() => []) : []
 );
@@ -106,6 +163,46 @@ async function loadLaunchConfig(): Promise<BusinessMcpLaunchConfig | null> {
   return launchConfigPromise;
 }
 
+export async function loadBotBridgeMcpConfig(
+  accountScope: string,
+  botId?: string | null,
+): Promise<BotBridgeLaunchConfig | null> {
+  const normalizedScope = accountScope.trim();
+  if (!normalizedScope) return null;
+  const normalizedBotId = botId?.trim() || null;
+  const cacheKey = `${normalizedScope}\0${normalizedBotId ?? ''}`;
+  const existing = botBridgeConfigCache.get(cacheKey);
+  if (existing) return existing;
+
+  const generation = botBridgeConfigGeneration;
+  if (botBridgeConfigCache.size >= BOT_BRIDGE_CACHE_MAX_ENTRIES) {
+    botBridgeConfigCache.clear();
+  }
+
+  const pending = withDeadline(
+    Promise.resolve().then(() => botBridgeConfigProvider(normalizedScope, normalizedBotId)),
+    LAUNCH_CONFIG_DEADLINE_MS,
+  )
+    .then((value) => {
+      if (!isValidBotBridgeMcpConfig(value)) {
+        if (botBridgeConfigGeneration === generation) {
+          botBridgeConfigCache.delete(cacheKey);
+        }
+        return null;
+      }
+      return value;
+    })
+    .catch(() => {
+      if (botBridgeConfigGeneration === generation) {
+        botBridgeConfigCache.delete(cacheKey);
+      }
+      return null;
+    });
+
+  botBridgeConfigCache.set(cacheKey, pending);
+  return pending;
+}
+
 export function mergeBusinessMcpConfig(
   current: ThreadConfig | null | undefined,
   launch: BusinessMcpLaunchConfig,
@@ -126,6 +223,29 @@ export function mergeBusinessMcpConfig(
   };
 }
 
+export function mergeBotBridgeMcpConfig(
+  current: ThreadConfig | null | undefined,
+  config: BotBridgeLaunchConfig | null | undefined,
+): ThreadConfig {
+  if (!isValidBotBridgeMcpConfig(config)) {
+    return current ?? {};
+  }
+  const currentServers = current?.mcp_servers;
+  if (currentServers !== undefined && !isRecord(currentServers)) {
+    return current ?? {};
+  }
+  return {
+    ...(current ?? {}),
+    mcp_servers: {
+      ...(currentServers ?? {}),
+      [BOT_MCP_SERVER_NAME]: {
+        command: config.command.trim(),
+        args: [...config.mcpArgs],
+      },
+    },
+  };
+}
+
 export function mergeCustomMcpConfigs(
   current: ThreadConfig | null | undefined,
   customServers: readonly ButlerMcpLaunchConfig[],
@@ -138,7 +258,7 @@ export function mergeCustomMcpConfigs(
   const merged: Record<string, JsonValue> = { ...(currentServers ?? {}) };
   for (const server of customServers) {
     const key = server.id || server.name;
-    if (!key || key === SERVER_NAME || !server.command.trim()) continue;
+    if (!key || key === SERVER_NAME || key === BOT_MCP_SERVER_NAME || !server.command.trim()) continue;
     merged[key] = {
       command: server.command,
       args: server.args,
@@ -153,6 +273,7 @@ export function mergeCustomMcpConfigs(
 
 export async function businessMcpThreadConfig(
   current?: ThreadConfig | null,
+  options?: BusinessMcpThreadConfigOptions,
 ): Promise<ThreadConfig | undefined> {
   let next: ThreadConfig | undefined = current ?? undefined;
   if (credentialsReady()) {
@@ -164,6 +285,16 @@ export async function businessMcpThreadConfig(
   const custom = await withDeadline(customMcpProvider(), LAUNCH_CONFIG_DEADLINE_MS).catch(() => []);
   if (custom.length > 0) {
     next = mergeCustomMcpConfigs(next, custom);
+  }
+  const botBridgeOpt = options?.botBridge;
+  if (botBridgeOpt?.accountScope?.trim()) {
+    const botBridge = await loadBotBridgeMcpConfig(
+      botBridgeOpt.accountScope,
+      botBridgeOpt.botId,
+    );
+    if (botBridge) {
+      next = mergeBotBridgeMcpConfig(next, botBridge);
+    }
   }
   return next;
 }
@@ -252,6 +383,20 @@ export function setBusinessMcpLaunchConfigProvider(
   return () => {
     launchConfigProvider = previous;
     launchConfigPromise = null;
+  };
+}
+
+export function setBotBridgeMcpConfigProvider(
+  provider: BotBridgeMcpConfigProvider,
+): () => void {
+  const previous = botBridgeConfigProvider;
+  botBridgeConfigProvider = provider;
+  botBridgeConfigGeneration += 1;
+  botBridgeConfigCache.clear();
+  return () => {
+    botBridgeConfigProvider = previous;
+    botBridgeConfigGeneration += 1;
+    botBridgeConfigCache.clear();
   };
 }
 

@@ -252,6 +252,7 @@ const DSM_FORBIDDEN_RULES = [
       'lib/agentAttention.ts',
       'lib/agentHookInstall.ts',
       'lib/agentQuota.ts',
+      'lib/botBridgeContract.ts',
       'lib/botProfiles.ts',
       'lib/botWakeupRouter.ts',
       'lib/butlerMemoryMarkdown.ts',

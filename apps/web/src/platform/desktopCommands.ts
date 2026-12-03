@@ -12,6 +12,7 @@ import type {
   AgentProfileUpsertInput,
   ProviderQuotaSnapshot,
 } from '../lib/agentQuota';
+import type { BotBridgeLaunchConfig } from '../lib/botBridgeContract';
 import type {
   BotCreateInput,
   BotEngineKind,
@@ -2331,6 +2332,7 @@ export async function undoButlerMemoryMarkdown(
 }
 
 export type {
+  BotBridgeLaunchConfig,
   BotCreateInput,
   BotEngineKind,
   BotHomeSnapshot,
@@ -2457,6 +2459,16 @@ export async function importButlerBotPackage(
       nameOverride: input.nameOverride ?? null,
       slugOverride: input.slugOverride ?? null,
     },
+  });
+}
+
+export async function getButlerBotBridgeConfig(
+  accountScope: string,
+  botId?: string | null,
+): Promise<BotBridgeLaunchConfig> {
+  return invoke<BotBridgeLaunchConfig>('butler_bot_bridge_config', {
+    accountScope,
+    botId: botId ?? null,
   });
 }
 

@@ -759,16 +759,122 @@ pub(crate) fn prepend_dir_to_path(wrapper_bin: &str, existing_path: Option<&str>
     prepend_path_dir_with_sep(wrapper_bin, existing_path, sep, cfg!(windows))
 }
 
+fn is_valid_pty_env_key(key: &str) -> bool {
+    !key.is_empty() && !key.contains('=') && !key.contains('\0')
+}
+
+fn scrub_bot_bridge_env_on_pty_command(cmd: &mut CommandBuilder) {
+    for key in crate::acp::ROCKETX_BOT_BRIDGE_ENV_KEYS {
+        cmd.env_remove(key);
+    }
+    for (existing_key, _) in std::env::vars() {
+        if crate::acp::is_bot_bridge_env_key(&existing_key) {
+            cmd.env_remove(&existing_key);
+        }
+    }
+}
+
+fn remove_case_variant_inherited_env(cmd: &mut CommandBuilder, canonical_key: &str) {
+    for (existing_key, _) in std::env::vars() {
+        if existing_key != canonical_key && existing_key.eq_ignore_ascii_case(canonical_key) {
+            cmd.env_remove(&existing_key);
+        }
+    }
+}
+
+fn build_pty_bot_bridge_env_map(
+    app_data_dir: &Path,
+    workspace_root: &str,
+    exe_path: Option<&Path>,
+) -> HashMap<String, String> {
+    let mut env_map = HashMap::new();
+    for (key, value) in crate::acp::build_bot_bridge_env(app_data_dir, workspace_root, exe_path) {
+        if is_valid_pty_env_key(key) {
+            crate::acp::insert_env_case_insensitive(&mut env_map, key, value);
+        }
+    }
+    env_map
+}
+
+fn collect_pty_process_env(
+    terminal_id: &str,
+    workspace_root: &str,
+    hook_env: Option<(String, String, String)>,
+    profile_env: Vec<(String, String)>,
+    bot_bridge_env: Vec<(&'static str, String)>,
+) -> Vec<(String, String)> {
+    let mut env_map: HashMap<String, String> = HashMap::new();
+
+    for (raw_key, value) in profile_env {
+        let key = raw_key.trim();
+        if !is_valid_pty_env_key(key) || crate::acp::is_bot_bridge_env_key(key) {
+            continue;
+        }
+        crate::acp::insert_env_case_insensitive(&mut env_map, key, value);
+    }
+
+    if !terminal_id.trim().is_empty() {
+        crate::acp::insert_env_case_insensitive(
+            &mut env_map,
+            "ROCKETX_TERMINAL_ID",
+            terminal_id.to_string(),
+        );
+    }
+    if !workspace_root.trim().is_empty() {
+        crate::acp::insert_env_case_insensitive(
+            &mut env_map,
+            "ROCKETX_WORKSPACE_ROOT",
+            workspace_root.to_string(),
+        );
+    }
+
+    if let Some((hook_url, perm_url, hook_token)) = hook_env {
+        crate::acp::insert_env_case_insensitive(&mut env_map, "ROCKETX_HOOK_URL", hook_url);
+        crate::acp::insert_env_case_insensitive(
+            &mut env_map,
+            "ROCKETX_HOOK_PERMISSION_URL",
+            perm_url,
+        );
+        crate::acp::insert_env_case_insensitive(&mut env_map, "ROCKETX_HOOK_TOKEN", hook_token);
+    }
+
+    for (key, value) in bot_bridge_env {
+        if is_valid_pty_env_key(key) {
+            crate::acp::insert_env_case_insensitive(&mut env_map, key, value);
+        }
+    }
+
+    let mut entries: Vec<(String, String)> = env_map.into_iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
 fn apply_profile_env_to_pty_command(
     cmd: &mut CommandBuilder,
     profile_env: Vec<(String, String)>,
     current_path: Option<&str>,
 ) {
+    scrub_bot_bridge_env_on_pty_command(cmd);
+
+    let mut deduped: HashMap<String, String> = HashMap::new();
+    for (raw_key, env_val) in profile_env {
+        let key = raw_key.trim();
+        if !is_valid_pty_env_key(key) {
+            continue;
+        }
+        crate::acp::insert_env_case_insensitive(&mut deduped, key, env_val);
+    }
+    let mut ordered: Vec<(String, String)> = deduped.into_iter().collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+
     let mut wrapper_bin_to_prepend: Option<String> = None;
-    for (env_key, env_val) in profile_env {
-        if env_key == "ROCKETX_CLAUDE_WRAPPER_BIN" && Path::new(&env_val).is_dir() {
+    for (env_key, env_val) in ordered {
+        if env_key.eq_ignore_ascii_case("ROCKETX_CLAUDE_WRAPPER_BIN")
+            && Path::new(&env_val).is_dir()
+        {
             wrapper_bin_to_prepend = Some(env_val.clone());
         }
+        remove_case_variant_inherited_env(cmd, &env_key);
         cmd.env(env_key, env_val);
     }
     if let Some(wrapper_bin) = wrapper_bin_to_prepend {
@@ -954,6 +1060,10 @@ pub async fn butler_pty_start(
             }
         }
 
+        let cwd_host = crate::native::process::host_path(&canonical_cwd);
+        let app_data_dir = app_handle.path().app_data_dir().ok();
+        let current_exe = std::env::current_exe().ok();
+
         // Delegate to live detached sidecar daemon when reachable and command/shell are allowlisted.
         let command_ok_for_daemon = recorded_command
             .as_deref()
@@ -963,14 +1073,19 @@ pub async fn butler_pty_start(
             .is_none_or(|shell| is_allowed_pty_command(shell) && is_bare_daemon_executable(shell));
         if command_ok_for_daemon && shell_ok_for_daemon {
             if let Some(client) = crate::pty_daemon::try_connect_live_detached_client(&app_handle) {
+                let sidecar_env = app_data_dir
+                    .as_deref()
+                    .map(|dir| build_pty_bot_bridge_env_map(dir, &cwd_host, current_exe.as_deref()))
+                    .filter(|map| !map.is_empty());
                 let daemon_input = crate::pty_daemon::DaemonStartSessionInput {
                     workspace_root: crate::native::process::host_path(&canonical_workspace_root),
-                    cwd: Some(crate::native::process::host_path(&canonical_cwd)),
+                    cwd: Some(cwd_host.clone()),
                     shell: requested_shell.clone(),
                     command: recorded_command.clone(),
                     args: input.args.clone(),
                     cols: Some(cols),
                     rows: Some(rows),
+                    env: sidecar_env,
                 };
                 match start_daemon_session_inner(&daemon_sessions, &client, &daemon_input) {
                     Ok(started) => {
@@ -1014,24 +1129,21 @@ pub async fn butler_pty_start(
 
         let terminal_id = format!("butler-pty-{term_num}");
         let mut cmd = build_pty_command(&program, &args, &canonical_cwd);
-        cmd.env("ROCKETX_TERMINAL_ID", &terminal_id);
-        cmd.env(
-            "ROCKETX_WORKSPACE_ROOT",
-            crate::native::process::host_path(&canonical_cwd),
+        let hook_env = crate::agent_hooks::current_hook_env(&app_handle);
+        let profile_env = crate::agent_accounts::active_profile_env_for_pty(&app_handle);
+        let bot_bridge_env = app_data_dir
+            .as_deref()
+            .map(|dir| crate::acp::build_bot_bridge_env(dir, &cwd_host, current_exe.as_deref()))
+            .unwrap_or_default();
+        let merged_env = collect_pty_process_env(
+            &terminal_id,
+            &cwd_host,
+            hook_env,
+            profile_env,
+            bot_bridge_env,
         );
-        if let Some((hook_url, perm_url, hook_token)) =
-            crate::agent_hooks::current_hook_env(&app_handle)
-        {
-            cmd.env("ROCKETX_HOOK_URL", hook_url);
-            cmd.env("ROCKETX_HOOK_PERMISSION_URL", perm_url);
-            cmd.env("ROCKETX_HOOK_TOKEN", hook_token);
-        }
         let current_path = std::env::var("PATH").ok();
-        apply_profile_env_to_pty_command(
-            &mut cmd,
-            crate::agent_accounts::active_profile_env_for_pty(&app_handle),
-            current_path.as_deref(),
-        );
+        apply_profile_env_to_pty_command(&mut cmd, merged_env, current_path.as_deref());
         let mut child = pair
             .slave
             .spawn_command(cmd)
@@ -1856,6 +1968,7 @@ mod tests {
                     args: None,
                     cols: Some(100),
                     rows: Some(24),
+                    env: None,
                 },
             )
             .expect("start_daemon_session");
@@ -1945,6 +2058,265 @@ mod tests {
         assert!(after_kill.is_empty());
 
         server.force_shutdown();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pty_env_injects_bot_bridge_detects_bot_home_and_deduplicates_case_insensitively() {
+        let base = std::env::temp_dir().join(format!(
+            "rcx-pty-bot-bridge-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let app_data_dir = base.join("app-data");
+        let regular_ws = base.join("repo");
+        let bot_home = app_data_dir
+            .join("bots")
+            .join("scope-0123456789abcdef01234567")
+            .join("ops-bot");
+        let derived_bot_home = app_data_dir
+            .join("bots")
+            .join("scope-0123456789abcdef01234567")
+            .join("triage-bot");
+        std::fs::create_dir_all(&regular_ws).expect("create regular_ws");
+        std::fs::create_dir_all(&bot_home).expect("create bot_home");
+        std::fs::create_dir_all(&derived_bot_home).expect("create derived_bot_home");
+        std::fs::write(
+            bot_home.join("bot.json"),
+            r#"{"id":"bot:ops-primary","slug":"ops-bot","accountScope":"acct:ops"}"#,
+        )
+        .expect("write bot.json");
+
+        let fake_exe = base.join(if cfg!(windows) {
+            "rocketx.exe"
+        } else {
+            "rocketx"
+        });
+        let expected_exe = crate::native::process::host_path(&fake_exe);
+        let expected_data_dir = crate::native::process::host_path(&app_data_dir);
+
+        // 1. Regular workspace: 5 ROCKETX_BOT_* vars, no ROCKETX_BOT_ID
+        let regular_sidecar_map = build_pty_bot_bridge_env_map(
+            &app_data_dir,
+            &crate::native::process::host_path(&regular_ws),
+            Some(&fake_exe),
+        );
+        assert_eq!(
+            regular_sidecar_map
+                .get("ROCKETX_BOT_CLI_COMMAND")
+                .map(String::as_str),
+            Some(expected_exe.as_str())
+        );
+        assert_eq!(
+            regular_sidecar_map
+                .get("ROCKETX_BOT_MCP_COMMAND")
+                .map(String::as_str),
+            Some(expected_exe.as_str())
+        );
+        assert_eq!(
+            regular_sidecar_map
+                .get("ROCKETX_BOT_DATA_DIR")
+                .map(String::as_str),
+            Some(expected_data_dir.as_str())
+        );
+        assert_eq!(
+            regular_sidecar_map
+                .get("ROCKETX_BOT_ACCOUNT_SCOPE")
+                .map(String::as_str),
+            Some("local")
+        );
+        assert!(!regular_sidecar_map.contains_key("ROCKETX_BOT_ID"));
+        let regular_args: Vec<String> = serde_json::from_str(
+            regular_sidecar_map
+                .get("ROCKETX_BOT_MCP_ARGS_JSON")
+                .unwrap(),
+        )
+        .expect("valid JSON args");
+        assert_eq!(
+            regular_args,
+            vec![
+                "--bot-mcp",
+                "--data-dir",
+                expected_data_dir.as_str(),
+                "--account-scope",
+                "local",
+            ]
+        );
+
+        // 2. Bot Home with bot.json + stale lowercase profile env collisions deduplicated
+        let bot_ws_str = crate::native::process::host_path(&bot_home);
+        let bot_bridge =
+            crate::acp::build_bot_bridge_env(&app_data_dir, &bot_ws_str, Some(&fake_exe));
+        let merged = collect_pty_process_env(
+            "butler-pty-99",
+            &bot_ws_str,
+            Some((
+                "http://127.0.0.1:41234/hook".to_string(),
+                "http://127.0.0.1:41234/hook/perm".to_string(),
+                "tok".to_string(),
+            )),
+            vec![
+                (
+                    "rocketx_bot_mcp_command".to_string(),
+                    "/stale/bin".to_string(),
+                ),
+                ("rocketx_bot_id".to_string(), "bot:stale".to_string()),
+                (
+                    "CLAUDE_CONFIG_DIR".to_string(),
+                    "/custom/claude".to_string(),
+                ),
+            ],
+            bot_bridge,
+        );
+        let merged_map: HashMap<String, String> = merged.iter().cloned().collect();
+        assert!(!merged_map.contains_key("rocketx_bot_mcp_command"));
+        assert!(!merged_map.contains_key("rocketx_bot_id"));
+        assert_eq!(
+            merged_map
+                .get("ROCKETX_BOT_MCP_COMMAND")
+                .map(String::as_str),
+            Some(expected_exe.as_str())
+        );
+        assert_eq!(
+            merged_map
+                .get("ROCKETX_BOT_CLI_COMMAND")
+                .map(String::as_str),
+            Some(expected_exe.as_str())
+        );
+        assert_eq!(
+            merged_map
+                .get("ROCKETX_BOT_ACCOUNT_SCOPE")
+                .map(String::as_str),
+            Some("acct:ops")
+        );
+        assert_eq!(
+            merged_map.get("ROCKETX_BOT_ID").map(String::as_str),
+            Some("bot:ops-primary")
+        );
+        assert_eq!(
+            merged_map.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/custom/claude")
+        );
+        let bot_args: Vec<String> =
+            serde_json::from_str(merged_map.get("ROCKETX_BOT_MCP_ARGS_JSON").unwrap())
+                .expect("valid bot JSON args");
+        assert_eq!(
+            bot_args,
+            vec![
+                "--bot-mcp",
+                "--data-dir",
+                expected_data_dir.as_str(),
+                "--account-scope",
+                "acct:ops",
+                "--bot-id",
+                "bot:ops-primary",
+            ]
+        );
+
+        // 3. Bot Home without bot.json safely derives bot:<slug> and reads .scope.json
+        std::fs::write(
+            app_data_dir
+                .join("bots")
+                .join("scope-0123456789abcdef01234567")
+                .join(".scope.json"),
+            r#"{"accountScope":"acct:from-scope-file"}"#,
+        )
+        .expect("write .scope.json");
+        let derived_map = build_pty_bot_bridge_env_map(
+            &app_data_dir,
+            &crate::native::process::host_path(&derived_bot_home),
+            Some(&fake_exe),
+        );
+        assert_eq!(
+            derived_map.get("ROCKETX_BOT_ID").map(String::as_str),
+            Some("bot:triage-bot")
+        );
+        assert_eq!(
+            derived_map
+                .get("ROCKETX_BOT_ACCOUNT_SCOPE")
+                .map(String::as_str),
+            Some("acct:from-scope-file")
+        );
+
+        // 3b. Regular non-Bot workspace scrubs stale ROCKETX_BOT_ID from profile_env
+        let regular_ws_str = crate::native::process::host_path(&regular_ws);
+        let regular_bridge =
+            crate::acp::build_bot_bridge_env(&app_data_dir, &regular_ws_str, Some(&fake_exe));
+        let scrubbed_regular = collect_pty_process_env(
+            "butler-pty-100",
+            &regular_ws_str,
+            None,
+            vec![
+                ("ROCKETX_BOT_ID".to_string(), "bot:stale-upper".to_string()),
+                ("rocketx_bot_id".to_string(), "bot:stale-lower".to_string()),
+                (
+                    "CLAUDE_CONFIG_DIR".to_string(),
+                    "/custom/claude".to_string(),
+                ),
+            ],
+            regular_bridge,
+        );
+        assert!(
+            !scrubbed_regular
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("ROCKETX_BOT_ID")),
+            "non-Bot PTY workspace must scrub stale ROCKETX_BOT_ID: {scrubbed_regular:?}"
+        );
+        let mut scrubbed_cmd = CommandBuilder::new("cmd.exe");
+        scrubbed_cmd.env("ROCKETX_BOT_ID", "bot:preexisting");
+        apply_profile_env_to_pty_command(&mut scrubbed_cmd, scrubbed_regular, None);
+        assert!(
+            scrubbed_cmd.get_env("ROCKETX_BOT_ID").is_none(),
+            "CommandBuilder must have stale ROCKETX_BOT_ID removed for non-Bot workspace"
+        );
+
+        // 4. Live portable-pty verification that spawned shell receives ROCKETX_BOT_* env
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: 24,
+                cols: 200,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("openpty");
+        let mut live_cmd = if cfg!(windows) {
+            let mut b = CommandBuilder::new("cmd.exe");
+            b.args([
+                "/C",
+                "echo",
+                "PTY_BOT=%ROCKETX_BOT_ID%__%ROCKETX_BOT_ACCOUNT_SCOPE%",
+            ]);
+            b
+        } else {
+            let mut b = CommandBuilder::new("sh");
+            b.args([
+                "-c",
+                "printf 'PTY_BOT=%s__%s\\n' \"$ROCKETX_BOT_ID\" \"$ROCKETX_BOT_ACCOUNT_SCOPE\"",
+            ]);
+            b
+        };
+        live_cmd.cwd(&bot_home);
+        apply_profile_env_to_pty_command(&mut live_cmd, merged, None);
+        let mut child = pair.slave.spawn_command(live_cmd).expect("spawn live pty");
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().expect("reader");
+        let reader_handle = thread::spawn(move || {
+            let mut captured = Vec::new();
+            let _ = reader.read_to_end(&mut captured);
+            captured
+        });
+        let status = child.wait().expect("wait");
+        assert_eq!(status.exit_code(), 0);
+        drop(pair.master);
+        let captured = reader_handle.join().expect("join reader");
+        let output = String::from_utf8_lossy(&captured)
+            .replace('\r', "")
+            .replace('\n', "");
+        assert!(
+            output.contains("PTY_BOT=bot:ops-primary__acct:ops"),
+            "live PTY must receive ROCKETX_BOT_* env vars, got: {output:?}"
+        );
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

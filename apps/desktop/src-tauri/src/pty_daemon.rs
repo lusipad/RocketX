@@ -44,6 +44,9 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 const MAX_SESSIONS: usize = 64;
 const MAX_ARGS_COUNT: usize = 64;
 const MAX_ARG_LEN: usize = 4096;
+const MAX_DAEMON_ENV_ENTRIES: usize = 32;
+const MAX_DAEMON_ENV_KEY_LEN: usize = 128;
+const MAX_DAEMON_ENV_VALUE_LEN: usize = 8192;
 
 const SERVER_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
@@ -129,6 +132,8 @@ pub struct DaemonStartSessionInput {
     pub cols: Option<u16>,
     #[serde(default)]
     pub rows: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<HashMap<String, String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -216,6 +221,8 @@ struct DaemonRequestEnvelope {
     terminal_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     data: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    env: Option<HashMap<String, String>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -758,12 +765,85 @@ fn resolve_daemon_pty_command(
     Ok((default_exe, default_args, recorded))
 }
 
+fn is_allowed_daemon_env_key(key: &str) -> bool {
+    crate::acp::is_bot_bridge_env_key(key)
+}
+
+fn scrub_bot_bridge_env_on_command_builder(builder: &mut CommandBuilder) {
+    for key in crate::acp::ROCKETX_BOT_BRIDGE_ENV_KEYS {
+        builder.env_remove(key);
+    }
+    for (existing_key, _) in std::env::vars() {
+        if crate::acp::is_bot_bridge_env_key(&existing_key) {
+            builder.env_remove(&existing_key);
+        }
+    }
+}
+
+fn validate_daemon_session_env(
+    raw: Option<&HashMap<String, String>>,
+) -> Result<Vec<(String, String)>, String> {
+    let Some(map) = raw else {
+        return Ok(Vec::new());
+    };
+    if map.len() > MAX_DAEMON_ENV_ENTRIES {
+        return Err(format!(
+            "环境变量数量超过上限（最多 {MAX_DAEMON_ENV_ENTRIES} 项）"
+        ));
+    }
+    let mut deduped: HashMap<String, String> = HashMap::new();
+    for (raw_key, value) in map {
+        let key = raw_key.trim();
+        if key.is_empty()
+            || key.len() > MAX_DAEMON_ENV_KEY_LEN
+            || key.contains('=')
+            || contains_control_chars(key)
+        {
+            return Err("PTY 守护进程拒绝非法环境变量名".to_string());
+        }
+        if !is_allowed_daemon_env_key(key) {
+            return Err(format!("PTY 守护进程不允许注入未授权环境变量：{key}"));
+        }
+        if value.len() > MAX_DAEMON_ENV_VALUE_LEN || contains_control_chars(value) {
+            return Err(format!("PTY 守护进程拒绝非法环境变量值：{key}"));
+        }
+        crate::acp::insert_env_case_insensitive(&mut deduped, key, value.clone());
+    }
+    let mut entries: Vec<(String, String)> = deduped.into_iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(entries)
+}
+
+fn collect_daemon_bot_bridge_env(
+    app_data_dir: &Path,
+    cwd_canonical: &Path,
+    exe_path: Option<&Path>,
+) -> Vec<(String, String)> {
+    let mut env_map: HashMap<String, String> = HashMap::new();
+    let cwd_host = host_path(cwd_canonical);
+    for (key, value) in crate::acp::build_bot_bridge_env(app_data_dir, &cwd_host, exe_path) {
+        crate::acp::insert_env_case_insensitive(&mut env_map, key, value);
+    }
+    let mut entries: Vec<(String, String)> = env_map.into_iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
+fn remove_case_variant_inherited_env(builder: &mut CommandBuilder, canonical_key: &str) {
+    for (existing_key, _) in std::env::vars() {
+        if existing_key != canonical_key && existing_key.eq_ignore_ascii_case(canonical_key) {
+            builder.env_remove(&existing_key);
+        }
+    }
+}
+
 fn build_pty_command(
     program: &Path,
     args: &[String],
     cwd: &Path,
     workspace_root: &Path,
     terminal_id: &str,
+    extra_env: &[(String, String)],
 ) -> CommandBuilder {
     #[cfg(windows)]
     let (launch_exe, launch_args) = {
@@ -791,6 +871,11 @@ fn build_pty_command(
     builder.env("ROCKETX_PTY_DAEMON", "1");
     builder.env("ROCKETX_TERMINAL_ID", terminal_id);
     builder.env("ROCKETX_WORKSPACE_ROOT", host_path(workspace_root));
+    scrub_bot_bridge_env_on_command_builder(&mut builder);
+    for (key, value) in extra_env {
+        remove_case_variant_inherited_env(&mut builder, key);
+        builder.env(key, value);
+    }
     builder
 }
 
@@ -1037,6 +1122,9 @@ impl DaemonServerState {
             Ok(resolved) => resolved,
             Err(error) => return DaemonResponseEnvelope::err("command_rejected", error),
         };
+        if let Err(error) = validate_daemon_session_env(req.env.as_ref()) {
+            return DaemonResponseEnvelope::err("invalid_env", error);
+        }
 
         {
             let guard = self
@@ -1074,12 +1162,19 @@ impl DaemonServerState {
 
         let term_num = self.next_id.fetch_add(1, Ordering::Relaxed);
         let terminal_id = format!("daemon-pty-{term_num}");
+        let current_exe = std::env::current_exe().ok();
+        let bot_bridge_env = collect_daemon_bot_bridge_env(
+            &self.app_data_dir,
+            &cwd_canonical,
+            current_exe.as_deref(),
+        );
         let cmd = build_pty_command(
             &program,
             &args,
             &cwd_canonical,
             &workspace_canonical,
             &terminal_id,
+            &bot_bridge_env,
         );
 
         let mut child = match pair.slave.spawn_command(cmd) {
@@ -1789,6 +1884,7 @@ impl PtyDaemonClient {
             rows: None,
             terminal_id: None,
             data: None,
+            env: None,
         }
     }
 
@@ -1841,6 +1937,7 @@ impl PtyDaemonClient {
         req.args = input.args.clone();
         req.cols = input.cols;
         req.rows = input.rows;
+        req.env = input.env.clone();
         let resp = self.send(&req)?;
         if !resp.ok {
             return Err(resp
@@ -2456,6 +2553,7 @@ mod tests {
             args,
             cols: Some(100),
             rows: Some(24),
+            env: None,
         }
     }
 
@@ -2836,6 +2934,7 @@ mod tests {
             args: None,
             cols: None,
             rows: None,
+            env: None,
         });
         assert!(bad_cmd.is_err());
 
@@ -2848,6 +2947,7 @@ mod tests {
             args: None,
             cols: None,
             rows: None,
+            env: None,
         });
         assert!(escape_cwd.is_err());
 
@@ -2860,8 +2960,24 @@ mod tests {
             args: None,
             cols: None,
             rows: None,
+            env: None,
         });
         assert!(outside_cwd.is_err());
+
+        // Disallowed env var injection rejected fail-closed
+        let mut evil_env = HashMap::new();
+        evil_env.insert("LD_PRELOAD".to_string(), "/tmp/evil.so".to_string());
+        let bad_env = client.start_session(&DaemonStartSessionInput {
+            workspace_root: host_path(&ws_dir),
+            cwd: None,
+            shell: None,
+            command: None,
+            args: None,
+            cols: None,
+            rows: None,
+            env: Some(evil_env),
+        });
+        assert!(bad_env.is_err());
 
         // Path traversal in workspace filter rejected
         assert!(client.list_sessions(Some("../escape")).is_err());
@@ -3044,5 +3160,95 @@ mod tests {
         detached.force_shutdown();
         let _ = fs::remove_dir_all(app_dir);
         let _ = fs::remove_dir_all(ws_dir);
+    }
+
+    #[test]
+    fn detached_daemon_injects_authoritative_bot_bridge_env_and_detects_bot_home() {
+        let app_dir = make_temp_dir("bot-bridge-app");
+        let scope_dir = app_dir.join("bots").join("scope-0123456789abcdef01234567");
+        let bot_home = scope_dir.join("daemon-bot");
+        fs::create_dir_all(&bot_home).expect("create bot_home");
+        fs::write(
+            scope_dir.join(".scope.json"),
+            r#"{"accountScope":"acct:daemon"}"#,
+        )
+        .expect("write .scope.json");
+        fs::write(
+            bot_home.join("bot.json"),
+            r#"{"id":"bot:daemon-bot","slug":"daemon-bot"}"#,
+        )
+        .expect("write bot.json");
+
+        // Verify build_pty_command scrubs stale ROCKETX_BOT_ID when extra_env omits it (non-Bot workspace)
+        let non_bot_cmd = build_pty_command(
+            Path::new(if cfg!(windows) { "cmd.exe" } else { "sh" }),
+            &[],
+            &app_dir,
+            &app_dir,
+            "daemon-pty-scrub",
+            &[("ROCKETX_BOT_ACCOUNT_SCOPE".to_string(), "local".to_string())],
+        );
+        assert!(
+            non_bot_cmd.get_env("ROCKETX_BOT_ID").is_none(),
+            "non-Bot daemon PTY CommandBuilder must not carry ROCKETX_BOT_ID"
+        );
+
+        let mut server =
+            PtyDaemonServerHandle::start(app_dir.clone(), PtyDaemonMode::DetachedSidecar)
+                .expect("start detached daemon");
+        let client = server.client();
+
+        // Client attempts to pass a spoofed ROCKETX_BOT_MCP_COMMAND; daemon must ignore spoof
+        // and inject its own authoritative executable & Bot Home metadata.
+        let mut spoofed_env = HashMap::new();
+        spoofed_env.insert(
+            "rocketx_bot_mcp_command".to_string(),
+            "/evil/spoofed-rocketx".to_string(),
+        );
+        let mut start_input = interactive_shell_input(&bot_home);
+        start_input.env = Some(spoofed_env);
+
+        let started = client
+            .start_session(&start_input)
+            .expect("start session in bot home");
+        let term_id = started.terminal_id;
+
+        #[cfg(windows)]
+        let probe_cmd = "echo BOT_ID=%ROCKETX_BOT_ID% SCOPE=%ROCKETX_BOT_ACCOUNT_SCOPE% CMD=%ROCKETX_BOT_MCP_COMMAND%\r\n";
+        #[cfg(not(windows))]
+        let probe_cmd = "printf 'BOT_ID=%s SCOPE=%s CMD=%s\\n' \"$ROCKETX_BOT_ID\" \"$ROCKETX_BOT_ACCOUNT_SCOPE\" \"$ROCKETX_BOT_MCP_COMMAND\"\n";
+
+        client
+            .write_input(&term_id, probe_cmd)
+            .expect("write env probe");
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut captured = String::new();
+        while Instant::now() < deadline {
+            let snap = client.snapshot(&term_id).expect("snapshot");
+            captured = snap.buffered_output;
+            if captured.contains("BOT_ID=bot:daemon-bot") && captured.contains("SCOPE=acct:daemon")
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        assert!(
+            captured.contains("BOT_ID=bot:daemon-bot"),
+            "daemon PTY should receive ROCKETX_BOT_ID, got: {captured:?}"
+        );
+        assert!(
+            captured.contains("SCOPE=acct:daemon"),
+            "daemon PTY should receive ROCKETX_BOT_ACCOUNT_SCOPE, got: {captured:?}"
+        );
+        assert!(
+            !captured.contains("/evil/spoofed-rocketx"),
+            "daemon PTY must never accept spoofed ROCKETX_BOT_MCP_COMMAND, got: {captured:?}"
+        );
+
+        assert!(client.kill_session(&term_id).expect("kill"));
+        server.force_shutdown();
+        let _ = fs::remove_dir_all(app_dir);
     }
 }

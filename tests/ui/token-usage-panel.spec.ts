@@ -18,12 +18,17 @@ test('管家侧栏一键直达 Token 消耗统计面板，支持时间/引擎交
 
     const now = Date.now();
     const DAY = 86_400_000;
+    const HOUR = 3_600_000;
+    const startOfToday = new Date(now);
+    startOfToday.setHours(0, 0, 0, 0);
+    const startOfTodayMs = startOfToday.getTime();
+    const pastDayNoon = (daysAgo: number) => startOfTodayMs - daysAgo * DAY + 12 * HOUR;
     setTokenUsageFetcherForTests(async () => ({
       generatedAt: now,
       scannedFiles: 18,
       slices: [
         {
-          timestampMs: now - 3_600_000,
+          timestampMs: Math.max(startOfTodayMs, now - HOUR),
           engine: 'pi',
           scene: 'ai_discussion',
           provider: 'deepseek',
@@ -39,7 +44,7 @@ test('管家侧栏一键直达 Token 消耗统计面板，支持时间/引擎交
           totalTokens: 127_200,
         },
         {
-          timestampMs: now - DAY,
+          timestampMs: pastDayNoon(1),
           engine: 'pi',
           scene: 'butler_chat',
           provider: 'deepseek',
@@ -55,7 +60,7 @@ test('管家侧栏一键直达 Token 消耗统计面板，支持时间/引擎交
           totalTokens: 220_000,
         },
         {
-          timestampMs: now - 2 * DAY,
+          timestampMs: pastDayNoon(2),
           engine: 'pi',
           scene: 'message_followup',
           provider: 'deepseek',
@@ -71,7 +76,7 @@ test('管家侧栏一键直达 Token 消耗统计面板，支持时间/引擎交
           totalTokens: 19_600,
         },
         {
-          timestampMs: now - 3 * DAY,
+          timestampMs: pastDayNoon(3),
           engine: 'codex',
           scene: 'codex_cli',
           provider: 'openai',
@@ -87,7 +92,7 @@ test('管家侧栏一键直达 Token 消耗统计面板，支持时间/引擎交
           totalTokens: 259_500,
         },
         {
-          timestampMs: now - 5 * DAY,
+          timestampMs: pastDayNoon(5),
           engine: 'claude',
           scene: 'claude_code',
           provider: 'anthropic',
