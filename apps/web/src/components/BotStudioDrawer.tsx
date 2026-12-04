@@ -48,6 +48,7 @@ import { isTauri, isTauriRuntime } from '../lib/http';
 import { getButlerBotBridgeConfig } from '../platform/desktopCommands';
 import { useBotProfiles } from '../stores/botProfiles';
 import { toast } from '../stores/toast';
+import BotTrustVetoPanel from './BotTrustVetoPanel';
 
 export interface BotStudioAcpAgentOption {
   id: string;
@@ -64,7 +65,7 @@ export interface BotStudioDrawerProps {
   onClose: () => void;
 }
 
-type StudioTab = 'profile' | 'home' | 'package';
+type StudioTab = 'profile' | 'home' | 'package' | 'trust';
 
 interface ProfileDraft {
   name: string;
@@ -256,6 +257,7 @@ export function BotStudioDrawer({
 
   const [selectedBotId, setSelectedBotId] = useState<string>('');
   const [activeTab, setActiveTab] = useState<StudioTab>('profile');
+  const [trustTabVisited, setTrustTabVisited] = useState(false);
   const [creatingTemplateId, setCreatingTemplateId] = useState<string | null>(null);
   const [templateError, setTemplateError] = useState<string | null>(null);
 
@@ -405,6 +407,7 @@ export function BotStudioDrawer({
       setHomeDirtySync(false);
       setHomeLoading(false);
       setHomeError(null);
+      setTrustTabVisited(false);
       return;
     }
 
@@ -448,6 +451,7 @@ export function BotStudioDrawer({
       setHomeDirtySync(false);
       setHomeLoading(false);
       setHomeError(null);
+      setTrustTabVisited(false);
     }
 
     if (justOpened || initialPropChanged || scopeChanged) {
@@ -622,9 +626,9 @@ export function BotStudioDrawer({
 
   const selectedBotIdForHome = selectedBot?.id ?? '';
 
-  // Load Home files when opening Home tab or switching selected bot/scope on Home tab
+  // Load Home files when opening Home or Trust tab (MEMORY.md feeds recurrent correction scan)
   useEffect(() => {
-    if (!open || activeTab !== 'home' || !selectedBotIdForHome) return;
+    if (!open || (activeTab !== 'home' && activeTab !== 'trust') || !selectedBotIdForHome) return;
     const targetKey = botScopeKey(normalizedScope, selectedBotIdForHome);
     const switchedTarget = homeDraftKeyRef.current !== targetKey;
     const needsInitialAttempt = homeLoadAttemptedKeyRef.current !== targetKey;
@@ -950,6 +954,41 @@ export function BotStudioDrawer({
     }
   };
 
+  const handleApplyTrustPermissionMode = async (mode: BotPermissionMode) => {
+    if (!selectedBot) return;
+    const targetKey = botScopeKey(normalizedScope, selectedBot.id);
+    const updated = await updateBot(accountScope, {
+      botId: selectedBot.id,
+      permissionMode: mode,
+    });
+    if (profileSyncRef.current?.scopeKey === targetKey) {
+      profileSyncRef.current = {
+        scopeKey: targetKey,
+        updatedAt: updated.updatedAt,
+      };
+      if (profileDirtyRef.current) {
+        // Keep unsaved profile edits intact while syncing the persisted permissionMode
+        setProfileDraftState((prev) =>
+          prev ? { ...prev, permissionMode: updated.permissionMode } : prev,
+        );
+      } else {
+        setProfileDraft(
+          createProfileDraft(
+            updated,
+            resolveDisplayName(updated),
+            resolveDisplayPurpose(updated),
+          ),
+        );
+      }
+    }
+  };
+
+  const selectedScopeKey = selectedBot ? botScopeKey(normalizedScope, selectedBot.id) : '';
+  const selectedBotMemoryContent =
+    selectedBot && homeDraftKeyRef.current === selectedScopeKey
+      ? memoryDraft
+      : (currentHomeSnapshot?.memoryContent ?? '');
+
   return (
     <div className="fixed inset-0 z-50 flex justify-end">
       <button
@@ -1140,7 +1179,7 @@ export function BotStudioDrawer({
             </div>
           </div>
 
-          {/* Right Column: Selected Bot 3-Tab Studio */}
+          {/* Right Column: Selected Bot 4-Tab Studio */}
           <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-surface-2">
             {!selectedBot || !profileDraft ? (
               <div className="flex flex-1 items-center justify-center p-8 text-center text-xs text-ink-3">
@@ -1180,7 +1219,7 @@ export function BotStudioDrawer({
                     <div
                       role="tablist"
                       aria-label={t('agent.bots.tabsAria')}
-                      className="inline-flex rounded-lg border border-line bg-surface-2 p-0.5"
+                      className="inline-flex flex-wrap rounded-lg border border-line bg-surface-2 p-0.5"
                     >
                       <button
                         type="button"
@@ -1223,6 +1262,23 @@ export function BotStudioDrawer({
                       >
                         <Package size={12} aria-hidden="true" />
                         <span>{t('agent.bots.tab.package')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={activeTab === 'trust'}
+                        onClick={() => {
+                          setTrustTabVisited(true);
+                          setActiveTab('trust');
+                        }}
+                        className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition ${
+                          activeTab === 'trust'
+                            ? 'bg-ink text-surface-1 shadow-raise'
+                            : 'text-ink-2 hover:text-ink'
+                        }`}
+                      >
+                        <ShieldCheck size={12} aria-hidden="true" />
+                        <span>{t('agent.bots.tab.trust')}</span>
                       </button>
                     </div>
                   </div>
@@ -2165,6 +2221,26 @@ export function BotStudioDrawer({
                         </button>
                       </div>
                     </section>
+                  </div>
+                ) : null}
+
+                {/* Tab 4: Trust Ladder, Background Guard & Veto Window (lazy-mounted & hidden across tab switches to preserve drafts) */}
+                {trustTabVisited || activeTab === 'trust' ? (
+                  <div
+                    className={
+                      activeTab === 'trust'
+                        ? 'min-h-0 flex-1 overflow-y-auto p-5'
+                        : 'hidden'
+                    }
+                  >
+                    <BotTrustVetoPanel
+                      active={activeTab === 'trust'}
+                      accountScope={accountScope}
+                      bot={selectedBot}
+                      memoryContent={selectedBotMemoryContent}
+                      availableAcpAgents={availableAcpAgents}
+                      onApplyPermissionMode={handleApplyTrustPermissionMode}
+                    />
                   </div>
                 ) : null}
               </>

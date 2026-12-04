@@ -1,4 +1,7 @@
 import { listen, type Event, type UnlistenFn } from '@tauri-apps/api/event';
+import type { BotVetoReadyEvent, BotWakeupPendingEvent } from '../lib/botTrustLadder';
+
+export type { BotVetoReadyEvent, BotWakeupPendingEvent };
 
 export interface ButlerPtyOutputPayload {
   terminalId: string;
@@ -84,4 +87,20 @@ export function listenDesktopAppExitRequested(
   return safeListen<unknown>('butler-app-exit-requested', () => {
     void Promise.resolve(handler()).catch(() => undefined);
   });
+}
+
+export function listenBotWakeupPending(
+  handler: (payload: BotWakeupPendingEvent) => void,
+): Promise<UnlistenFn> {
+  return safeListen<BotWakeupPendingEvent>('butler-bot-wakeup-pending', (event) =>
+    handler(event.payload),
+  );
+}
+
+export function listenBotVetoReady(
+  handler: (payload: BotVetoReadyEvent) => void,
+): Promise<UnlistenFn> {
+  return safeListen<BotVetoReadyEvent>('butler-bot-veto-ready', (event) =>
+    handler(event.payload),
+  );
 }

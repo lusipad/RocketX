@@ -23,8 +23,21 @@ import {
   type BotPermissionMode,
 } from '../lib/botProfiles';
 import {
+  detectRecurrentCorrections,
+  formatVetoCountdown,
+  isValidVetoDelaySeconds,
+  isVetoActionKind,
+  MAX_VETO_DELAY_SECONDS,
+  MIN_VETO_DELAY_SECONDS,
+} from '../lib/botTrustLadder';
+import {
+  assertSafeWorkspaceRoot,
   handoverWorkspaceToBot,
   listWorkerOriginsForBot,
+  planAndStartNarrowPrPipeline,
+  promoteRecurrentCorrectionToWorker,
+  resolveBotProfileByRef,
+  scheduleVetoedBotAction,
   sendBotToBotMessage,
   startLightweightBotWorker,
   type BotWorkerRuntime,
@@ -926,6 +939,81 @@ export const ROCKETX_DYNAMIC_TOOLS: DynamicToolSpec[] = [
         permissionMode: { type: 'string', enum: ['readonly', 'confirm', 'autonomous'] },
       },
       required: ['name', 'purpose'],
+      additionalProperties: false,
+    },
+  },
+  {
+    type: 'function',
+    name: 'bot_schedule_veto_action',
+    get description() { return t('agent.hostTools.tool.bot_schedule_veto_action'); },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: {
+          type: 'string',
+          enum: ['delegate_worker', 'git_push_pr', 'external_reply', 'handover_workspace', 'rule_promotion'],
+        },
+        title: { type: 'string' },
+        summary: { type: 'string' },
+        payloadJson: { type: 'string' },
+        evidenceJson: { type: 'string' },
+        delaySeconds: {
+          type: 'integer',
+          minimum: MIN_VETO_DELAY_SECONDS,
+          maximum: MAX_VETO_DELAY_SECONDS,
+        },
+        botId: { type: 'string' },
+      },
+      required: ['kind', 'title', 'summary', 'payloadJson'],
+      additionalProperties: false,
+    },
+  },
+  {
+    type: 'function',
+    name: 'bot_narrow_pr_plan',
+    get description() { return t('agent.hostTools.tool.bot_narrow_pr_plan'); },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        goal: { type: 'string' },
+        workspaceRoot: { type: 'string' },
+        coderAgentId: { type: 'string' },
+        maxFiles: { type: 'integer', minimum: 1, maximum: 100 },
+        maxChangedLines: { type: 'integer', minimum: 1, maximum: 10000 },
+        startStageOne: { type: 'boolean' },
+        useVetoWindow: { type: 'boolean' },
+        delaySeconds: {
+          type: 'integer',
+          minimum: MIN_VETO_DELAY_SECONDS,
+          maximum: MAX_VETO_DELAY_SECONDS,
+        },
+        botId: { type: 'string' },
+      },
+      required: ['title', 'goal', 'workspaceRoot'],
+      additionalProperties: false,
+    },
+  },
+  {
+    type: 'function',
+    name: 'bot_escalate_recurrent_rule',
+    get description() { return t('agent.hostTools.tool.bot_escalate_recurrent_rule'); },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspaceRoot: { type: 'string' },
+        minCount: { type: 'integer', minimum: 1, maximum: 20 },
+        candidateIndex: { type: 'integer', minimum: 0 },
+        dispatch: { type: 'boolean' },
+        useVetoWindow: { type: 'boolean' },
+        delaySeconds: {
+          type: 'integer',
+          minimum: MIN_VETO_DELAY_SECONDS,
+          maximum: MAX_VETO_DELAY_SECONDS,
+        },
+        botId: { type: 'string' },
+      },
+      required: ['workspaceRoot'],
       additionalProperties: false,
     },
   },
@@ -2302,7 +2390,7 @@ export async function executeRocketxDynamicTool(params: unknown): Promise<Dynami
             : undefined;
       const title = requiredString(args, 'title');
       const prompt = requiredString(args, 'prompt');
-      const workspaceRoot = requiredString(args, 'workspaceRoot');
+      const workspaceRoot = assertSafeWorkspaceRoot(args.workspaceRoot, 'bot_delegate_worker');
       const runtimeRaw = optionalString(args, 'runtime');
       let runtime: BotWorkerRuntime | undefined;
       if (runtimeRaw !== undefined) {
@@ -2435,7 +2523,7 @@ export async function executeRocketxDynamicTool(params: unknown): Promise<Dynami
         || (activeBot != null && explicitFromBotId.toLowerCase() === activeBot.slug.toLowerCase());
       const fromBotId = explicitFromBotId ?? (botState.activeBotId || BUILTIN_BUTLER_BOT_ID);
       const targetBot = requiredString(args, 'targetBot');
-      const workspaceRoot = requiredString(args, 'workspaceRoot');
+      const workspaceRoot = assertSafeWorkspaceRoot(args.workspaceRoot, 'bot_handover_workspace');
       const summary = optionalString(args, 'summary') ?? `Handover workspace ${workspaceRoot} to ${targetBot}`;
       const nextSteps = Array.isArray(args.nextSteps)
         ? args.nextSteps
@@ -2554,6 +2642,210 @@ export async function executeRocketxDynamicTool(params: unknown): Promise<Dynami
           recommendedMcp: template ? [...template.recommendedMcp] : [],
           recommendedSkills: template ? [...template.recommendedSkills] : [],
         },
+      });
+    }
+    if (tool === 'bot_schedule_veto_action') {
+      const accountScope = resolveButlerAccountScope();
+      let botState = useBotProfiles.getState();
+      if (botState.bots.length === 0 || botState.accountScope !== accountScope) {
+        await botState.hydrateBots(accountScope);
+        botState = useBotProfiles.getState();
+      }
+      const botId = optionalString(args, 'botId') ?? (botState.activeBotId || BUILTIN_BUTLER_BOT_ID);
+      const kindRaw = requiredString(args, 'kind');
+      if (!isVetoActionKind(kindRaw)) {
+        throw new Error(t('agent.hostTools.invalidValue', { key: 'kind' }));
+      }
+      const title = requiredString(args, 'title');
+      const summary = requiredString(args, 'summary');
+      const payloadJson = requiredString(args, 'payloadJson');
+      const evidenceJson = optionalString(args, 'evidenceJson') ?? null;
+      let delaySeconds: number | undefined;
+      if (args.delaySeconds !== undefined) {
+        if (!isValidVetoDelaySeconds(args.delaySeconds)) {
+          throw new Error(t('agent.hostTools.invalidValue', { key: 'delaySeconds' }));
+        }
+        delaySeconds = args.delaySeconds;
+      }
+      const created = await scheduleVetoedBotAction({
+        accountScope,
+        botId,
+        kind: kindRaw,
+        title,
+        summary,
+        payloadJson,
+        evidenceJson,
+        delaySeconds,
+      });
+      return response({
+        ok: true,
+        accountScope,
+        vetoAction: created,
+        countdown: formatVetoCountdown(created.expiresAt),
+      });
+    }
+    if (tool === 'bot_narrow_pr_plan') {
+      const accountScope = resolveButlerAccountScope();
+      let botState = useBotProfiles.getState();
+      if (botState.bots.length === 0 || botState.accountScope !== accountScope) {
+        await botState.hydrateBots(accountScope);
+        botState = useBotProfiles.getState();
+      }
+      const botId = optionalString(args, 'botId') ?? (botState.activeBotId || BUILTIN_BUTLER_BOT_ID);
+      const title = requiredString(args, 'title');
+      const goal = requiredString(args, 'goal');
+      const workspaceRoot = assertSafeWorkspaceRoot(args.workspaceRoot, 'bot_narrow_pr_plan');
+      let maxFiles: number | undefined;
+      if (args.maxFiles !== undefined) {
+        if (
+          typeof args.maxFiles !== 'number'
+          || !Number.isInteger(args.maxFiles)
+          || args.maxFiles < 1
+          || args.maxFiles > 100
+        ) {
+          throw new Error(t('agent.hostTools.invalidValue', { key: 'maxFiles' }));
+        }
+        maxFiles = args.maxFiles;
+      }
+      let maxChangedLines: number | undefined;
+      if (args.maxChangedLines !== undefined) {
+        if (
+          typeof args.maxChangedLines !== 'number'
+          || !Number.isInteger(args.maxChangedLines)
+          || args.maxChangedLines < 1
+          || args.maxChangedLines > 10000
+        ) {
+          throw new Error(t('agent.hostTools.invalidValue', { key: 'maxChangedLines' }));
+        }
+        maxChangedLines = args.maxChangedLines;
+      }
+      let delaySeconds: number | undefined;
+      if (args.delaySeconds !== undefined) {
+        if (!isValidVetoDelaySeconds(args.delaySeconds)) {
+          throw new Error(t('agent.hostTools.invalidValue', { key: 'delaySeconds' }));
+        }
+        delaySeconds = args.delaySeconds;
+      }
+      const result = await planAndStartNarrowPrPipeline({
+        accountScope,
+        botId,
+        title,
+        goal,
+        workspaceRoot,
+        coderAgentId: optionalString(args, 'coderAgentId'),
+        maxFiles,
+        maxChangedLines,
+        startStageOne: optionalBoolean(args, 'startStageOne'),
+        useVetoWindow: optionalBoolean(args, 'useVetoWindow'),
+        delaySeconds,
+      });
+      return response({
+        ok: true,
+        accountScope,
+        mode: result.mode,
+        refId: result.refId ?? null,
+        plan: result.plan,
+      });
+    }
+    if (tool === 'bot_escalate_recurrent_rule') {
+      const accountScope = resolveButlerAccountScope();
+      let botState = useBotProfiles.getState();
+      if (botState.bots.length === 0 || botState.accountScope !== accountScope) {
+        await botState.hydrateBots(accountScope);
+        botState = useBotProfiles.getState();
+      }
+      const workspaceRoot = assertSafeWorkspaceRoot(
+        args.workspaceRoot,
+        'bot_escalate_recurrent_rule',
+      );
+      const botRef = optionalString(args, 'botId') ?? (botState.activeBotId || BUILTIN_BUTLER_BOT_ID);
+      const bot = resolveBotProfileByRef(botState.bots, botRef);
+      if (!bot) {
+        throw new Error(`Bot not found: "${botRef}".`);
+      }
+      let minCount = 2;
+      if (args.minCount !== undefined) {
+        if (
+          typeof args.minCount !== 'number'
+          || !Number.isInteger(args.minCount)
+          || args.minCount < 1
+          || args.minCount > 20
+        ) {
+          throw new Error(t('agent.hostTools.invalidValue', { key: 'minCount' }));
+        }
+        minCount = args.minCount;
+      }
+      let candidateIndex: number | undefined;
+      if (args.candidateIndex !== undefined) {
+        if (
+          typeof args.candidateIndex !== 'number'
+          || !Number.isInteger(args.candidateIndex)
+          || args.candidateIndex < 0
+        ) {
+          throw new Error(t('agent.hostTools.invalidValue', { key: 'candidateIndex' }));
+        }
+        candidateIndex = args.candidateIndex;
+      }
+      let delaySeconds: number | undefined;
+      if (args.delaySeconds !== undefined) {
+        if (!isValidVetoDelaySeconds(args.delaySeconds)) {
+          throw new Error(t('agent.hostTools.invalidValue', { key: 'delaySeconds' }));
+        }
+        delaySeconds = args.delaySeconds;
+      }
+      const home = await useBotProfiles.getState().loadBotHome(accountScope, bot.id);
+      const candidates = detectRecurrentCorrections(home.memoryContent ?? '', minCount);
+      const shouldDispatch = optionalBoolean(args, 'dispatch') ?? false;
+      if (!shouldDispatch) {
+        return response({
+          ok: true,
+          accountScope,
+          botId: bot.id,
+          minCount,
+          count: candidates.length,
+          mode: 'preview',
+          candidates,
+        });
+      }
+      if (candidates.length === 0) {
+        if (candidateIndex !== undefined) {
+          throw new Error(`candidateIndex ${candidateIndex} is out of range (found 0 candidates).`);
+        }
+        return response({
+          ok: true,
+          accountScope,
+          botId: bot.id,
+          minCount,
+          count: 0,
+          mode: 'none',
+          candidates: [],
+        });
+      }
+      const selectedIdx = candidateIndex ?? 0;
+      if (selectedIdx >= candidates.length) {
+        throw new Error(
+          `candidateIndex ${selectedIdx} is out of range (found ${candidates.length} candidates).`,
+        );
+      }
+      const selectedCandidate = candidates[selectedIdx];
+      const promoted = await promoteRecurrentCorrectionToWorker({
+        accountScope,
+        botId: bot.id,
+        candidate: selectedCandidate,
+        workspaceRoot,
+        useVetoWindow: optionalBoolean(args, 'useVetoWindow'),
+        delaySeconds,
+      });
+      return response({
+        ok: true,
+        accountScope,
+        botId: bot.id,
+        minCount,
+        count: candidates.length,
+        candidateIndex: selectedIdx,
+        selectedCandidate,
+        mode: promoted.mode,
+        refId: promoted.refId,
       });
     }
     throw new Error(t('agent.hostTools.unsupportedTool', { tool: tool || 'unknown' }));

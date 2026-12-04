@@ -22,10 +22,13 @@ import { resolveAgentHookPermission } from '../platform/desktopCommands';
 import { listenAgentHookEvent } from '../platform/desktopEvents';
 import { useAcpAgents } from '../stores/acpAgents';
 import { useAgentAttention } from '../stores/agentAttention';
+import { useAuth } from '../stores/auth';
+import { resolveButlerAccountScope } from '../stores/butlerMemory';
 import { useCodexWorkspace } from '../stores/codexWorkspace';
 import { toast } from '../stores/toast';
 import { useUI } from '../stores/ui';
 import { useWorkLedger } from '../stores/workLedger';
+import BotVetoDockSection from './BotVetoDockSection';
 import DispatchMailboxDockSection from './DispatchMailboxDockSection';
 
 /**
@@ -137,6 +140,8 @@ export default function NeedsYouDrawer() {
   const t = useT();
   const [drawerTab, setDrawerTab] = useState<'inbox' | 'mailbox'>('inbox');
   const [mailboxPendingCount, setMailboxPendingCount] = useState(0);
+  const [vetoPendingCount, setVetoPendingCount] = useState(0);
+  const accountScope = useAuth(() => resolveButlerAccountScope());
   const open = useAgentAttention((s) => s.drawerOpen);
   const setDrawerOpen = useAgentAttention((s) => s.setDrawerOpen);
   const liveSignals = useAgentAttention((s) => s.liveSignals);
@@ -493,9 +498,16 @@ export default function NeedsYouDrawer() {
           </button>
         </div>
 
+        <BotVetoDockSection
+          accountScope={accountScope}
+          open={open}
+          onActiveCountChange={setVetoPendingCount}
+          className="max-h-56 shrink-0 overflow-y-auto border-b border-line-soft bg-surface-3/60 px-4 py-3"
+        />
+
         <div className={drawerTab === 'inbox' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
           <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-4">
-            {aggregatedItems.length === 0 ? (
+            {aggregatedItems.length === 0 && vetoPendingCount === 0 ? (
               <div className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-line bg-surface-3/60 px-5 py-10 text-center text-xs text-ink-3">
                 <BellOff size={20} className="text-ink-3" />
                 <p>{t('agent.attention.emptyAll')}</p>

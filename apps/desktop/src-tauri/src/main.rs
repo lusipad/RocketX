@@ -6,6 +6,7 @@ mod agent_accounts;
 mod agent_bot;
 mod agent_hook_installer;
 mod agent_hooks;
+mod bot_daemon;
 mod bot_mcp;
 mod bot_registry;
 mod browser_tool;
@@ -1917,6 +1918,13 @@ fn main() {
             bot_registry::butler_bot_package_export,
             bot_registry::butler_bot_package_import,
             bot_mcp::butler_bot_bridge_config,
+            bot_daemon::butler_bot_daemon_status,
+            bot_daemon::butler_bot_daemon_set_enabled,
+            bot_daemon::butler_bot_veto_enqueue,
+            bot_daemon::butler_bot_veto_list,
+            bot_daemon::butler_bot_veto_cancel,
+            bot_daemon::butler_bot_veto_approve_now,
+            bot_daemon::butler_bot_veto_mark_outcome,
             mcp::mcp_config_enable,
             mcp::mcp_config_status,
             mcp::mcp_config_disable,
@@ -1953,6 +1961,7 @@ fn main() {
         .manage(acp::AcpSupervisorState::default())
         .manage(pty_terminal::PtyManagerState::default())
         .manage(agent_hooks::AgentHookServerState::default())
+        .manage(bot_daemon::BotDaemonState::new())
         .manage(mcp::McpConfigLock(Mutex::new(())))
         .manage(mcp_registry::McpRegistryLock(Mutex::new(())))
         .manage(business_mcp::BusinessMcpConfigLock(Mutex::new(())))
@@ -2022,6 +2031,9 @@ fn main() {
             if let Err(error) = agent_hooks::ensure_started(app.handle()) {
                 log::warn!("failed to start loopback agent hook server: {error}");
             }
+            if let Err(error) = bot_daemon::ensure_started(app.handle()) {
+                log::warn!("failed to start bot wakeup daemon: {error}");
+            }
 
             // 系统托盘：显示 / 退出（issue #3）；无托盘环境（如极简 X11 / Xvfb）降级为直接关闭退出，不阻断启动。
             match setup_system_tray(app) {
@@ -2082,6 +2094,7 @@ fn main() {
                 acp::shutdown_all_acp_processes(app);
                 pty_terminal::shutdown_all_pty_sessions(app);
                 agent_hooks::shutdown_hook_server(app);
+                bot_daemon::shutdown_bot_daemon(app);
                 butler_db::shutdown_native_work_runtime(app);
                 app.state::<native::host::NativeHost>().shutdown(app);
             }

@@ -25,6 +25,15 @@ import type {
   BotUpdateInput,
 } from '../lib/botProfiles';
 import type {
+  BotDaemonStatus,
+  BotVetoActionRecord,
+  BotVetoEnqueueInput,
+  BotVetoReadyEvent,
+  BotWakeupPendingEvent,
+  VetoActionKind,
+  VetoActionStatus,
+} from '../lib/botTrustLadder';
+import type {
   DispatchAuthorityRecord,
   MailboxListFilter,
   MailboxMessageRecord,
@@ -2469,6 +2478,99 @@ export async function getButlerBotBridgeConfig(
   return invoke<BotBridgeLaunchConfig>('butler_bot_bridge_config', {
     accountScope,
     botId: botId ?? null,
+  });
+}
+
+export type {
+  BotDaemonStatus,
+  BotVetoActionRecord,
+  BotVetoEnqueueInput,
+  BotVetoReadyEvent,
+  BotWakeupPendingEvent,
+  VetoActionKind,
+  VetoActionStatus,
+};
+
+export async function getButlerBotDaemonStatus(accountScope: string): Promise<BotDaemonStatus> {
+  return invoke<BotDaemonStatus>('butler_bot_daemon_status', {
+    accountScope,
+  });
+}
+
+export async function setButlerBotDaemonEnabled(enabled: boolean): Promise<BotDaemonStatus> {
+  return invoke<BotDaemonStatus>('butler_bot_daemon_set_enabled', {
+    enabled,
+  });
+}
+
+export async function enqueueButlerBotVeto(
+  input: BotVetoEnqueueInput,
+): Promise<BotVetoActionRecord> {
+  const payload: Record<string, unknown> = {
+    accountScope: input.accountScope,
+    botId: input.botId,
+    kind: input.kind,
+    title: input.title,
+    summary: input.summary,
+    payloadJson: input.payloadJson,
+  };
+  if (input.evidenceJson !== undefined) {
+    payload.evidenceJson = input.evidenceJson;
+  }
+  if (input.delaySeconds !== undefined) {
+    payload.delaySeconds = input.delaySeconds;
+  }
+  return invoke<BotVetoActionRecord>('butler_bot_veto_enqueue', {
+    input: payload,
+  });
+}
+
+export async function listButlerBotVetos(
+  accountScope: string,
+  status?: VetoActionStatus | null,
+  limit?: number | null,
+): Promise<BotVetoActionRecord[]> {
+  const res = await invoke<BotVetoActionRecord[] | null>('butler_bot_veto_list', {
+    accountScope,
+    status: status ?? null,
+    limit: limit ?? null,
+  });
+  return Array.isArray(res) ? res : [];
+}
+
+export async function cancelButlerBotVeto(
+  accountScope: string,
+  id: string,
+  reason?: string | null,
+): Promise<BotVetoActionRecord> {
+  return invoke<BotVetoActionRecord>('butler_bot_veto_cancel', {
+    accountScope,
+    id,
+    reason: reason ?? null,
+  });
+}
+
+export async function approveButlerBotVetoNow(
+  accountScope: string,
+  id: string,
+): Promise<BotVetoActionRecord> {
+  return invoke<BotVetoActionRecord>('butler_bot_veto_approve_now', {
+    accountScope,
+    id,
+  });
+}
+
+export async function markButlerBotVetoOutcome(
+  accountScope: string,
+  id: string,
+  executed: boolean,
+  reason?: string | null,
+): Promise<BotVetoActionRecord> {
+  return invoke<BotVetoActionRecord>('butler_bot_veto_mark_outcome', {
+    accountScope,
+    id,
+    executed,
+    reason: reason ?? null,
   });
 }
 

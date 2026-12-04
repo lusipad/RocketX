@@ -28,10 +28,27 @@ import {
   BUILTIN_BUTLER_BOT_ID,
   buildBotSessionPreamble,
   createDefaultLocalButlerBot,
+  detectBotSecretPattern,
+  isBotPermissionMode,
   type BotEngineKind,
   type BotHomeSnapshot,
+  type BotPermissionMode,
   type BotProfileRecord,
 } from '../lib/botProfiles';
+import {
+  DEFAULT_VETO_DELAY_SECONDS,
+  buildHardRulePromotionSpec,
+  formatVetoCountdown,
+  isVetoActionKind,
+  type BotVetoActionRecord,
+  type RecurrentCorrectionCandidate,
+  type VetoActionKind,
+} from '../lib/botTrustLadder';
+import {
+  buildNarrowPrPipelinePlan,
+  type NarrowPrAgentCandidate,
+  type NarrowPrPipelinePlan,
+} from '../lib/narrowPrPipeline';
 import {
   DEFAULT_BOT_WAKEUP_MAX_HOPS,
   buildBotToBotEnvelope,
@@ -47,14 +64,15 @@ import {
   type BotWakeupMailboxInput,
   type BotWakeupRouterState,
 } from '../lib/botWakeupRouter';
-import type {
-  DispatchAuthorityRecord,
-  MailboxListFilter,
-  MailboxMessageKind,
-  MailboxMessageRecord,
-  MailboxReplyInput,
-  MailboxSendInput,
-  RegisterDispatchAuthorityInput,
+import {
+  MAILBOX_MAX_BODY_BYTES,
+  type DispatchAuthorityRecord,
+  type MailboxListFilter,
+  type MailboxMessageKind,
+  type MailboxMessageRecord,
+  type MailboxReplyInput,
+  type MailboxSendInput,
+  type RegisterDispatchAuthorityInput,
 } from '../lib/dispatchMailbox';
 import { isTauri, isTauriRuntime } from '../lib/http';
 import { isNativeHostSession } from '../lib/nativeWorkOwnership';
@@ -73,6 +91,7 @@ import {
 import { useAcpAgents } from '../stores/acpAgents';
 import { useAgentAttention } from '../stores/agentAttention';
 import { useBotProfiles } from '../stores/botProfiles';
+import { useBotTrust } from '../stores/botTrust';
 import { useCodexWorkspace } from '../stores/codexWorkspace';
 import { useWorkLedger } from '../stores/workLedger';
 import { capDelegationAutonomy, type WorkAutonomyMode } from './chiefOfStaff';
@@ -85,6 +104,10 @@ const MAILBOX_PENDING_SUPPLEMENT_LIMIT = 100;
 const MAX_PROCESSED_IDS_PER_SCOPE = 4_000;
 const MAX_FALLBACK_MAILBOX_MESSAGES = 500;
 const MAX_WORKER_ORIGIN_RECORDS = 500;
+const MAX_SETTLED_VETO_KEYS = 500;
+const WORKSPACE_ROOT_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const ALREADY_SETTLED_CAS_RE =
+  /(?:current\s+status\s+is\s+['"]?(?:executed|failed|vetoed)['"]?|actual\s+['"]?(?:executed|failed|vetoed)['"]?|already\s+(?:executed|failed|vetoed|resolved))/i;
 const BRIDGE_ACK_SENDER_ID = 'rocketx:bridge_runtime';
 const BRIDGE_ACK_RECIPIENT_ID = 'rocketx:bridge_ack';
 
@@ -353,6 +376,10 @@ let runtimeEpoch = 0;
 const routerStateByScope = new Map<string, BotWakeupRouterState>();
 const failureAttemptsByScope = new Map<string, Map<string, number>>();
 const inFlightScopes = new Map<string, symbol>();
+const inFlightVetoIds = new Set<string>();
+const settledVetoKeys = new Set<string>();
+const inFlightVetoDrainByScope = new Map<string, Promise<DrainReadyVetoActionsResult>>();
+const queuedVetoDrainByScope = new Map<string, Promise<DrainReadyVetoActionsResult>>();
 
 const workerOriginsByDispatchId = new Map<string, WorkerOriginRecord>();
 const workerOriginsBySessionKey = new Map<string, WorkerOriginRecord>();
@@ -1131,10 +1158,9 @@ export async function startLightweightBotWorker(
 ): Promise<StartLightweightBotWorkerResult> {
   const title = input.title.trim();
   const prompt = input.prompt.trim();
-  const baseWorkspaceRoot = input.workspaceRoot.trim();
   if (!title) throw new Error('Worker dispatch title must not be empty.');
   if (!prompt) throw new Error('Worker dispatch prompt must not be empty.');
-  if (!baseWorkspaceRoot) throw new Error('Worker dispatch workspaceRoot must not be empty.');
+  const baseWorkspaceRoot = assertSafeWorkspaceRoot(input.workspaceRoot, 'Worker dispatch');
 
   const dispatchDepth = normalizeNonNegativeInt(input.dispatchDepth, 0);
   assertDispatchDepthAllowed(dispatchDepth);
@@ -1728,11 +1754,8 @@ export async function sendBotToBotMessage(
 export async function handoverWorkspaceToBot(
   input: HandoverWorkspaceToBotInput,
 ): Promise<HandoverWorkspaceToBotResult> {
-  const workspaceRoot = input.workspaceRoot.trim();
+  const workspaceRoot = assertSafeWorkspaceRoot(input.workspaceRoot, 'Workspace handover');
   const summary = input.summary.trim();
-  if (!workspaceRoot) {
-    throw new Error('Workspace handover requires a non-empty workspaceRoot.');
-  }
   if (!summary) {
     throw new Error('Workspace handover requires a non-empty summary.');
   }
@@ -2651,6 +2674,10 @@ export function resetBotWakeupRuntimeState(): void {
   routerStateByScope.clear();
   failureAttemptsByScope.clear();
   inFlightScopes.clear();
+  inFlightVetoIds.clear();
+  settledVetoKeys.clear();
+  inFlightVetoDrainByScope.clear();
+  queuedVetoDrainByScope.clear();
   workerOriginsByDispatchId.clear();
   workerOriginsBySessionKey.clear();
   workerOriginsByNativeSessionId.clear();
@@ -2873,4 +2900,1088 @@ export async function startBotSession(
     sessionRef: started.threadId,
     homeDir: bot.homeDir,
   };
+}
+
+// ---------------------------------------------------------------------------
+// 8. Durable Veto Queue, pstack Narrow-PR Pipeline & Recurrent Mistake Escalator
+// ---------------------------------------------------------------------------
+
+export interface ScheduleVetoedBotActionInput {
+  accountScope: string;
+  botId: string;
+  kind: VetoActionKind;
+  title: string;
+  summary: string;
+  payloadJson: string;
+  evidenceJson?: string | null;
+  delaySeconds?: number;
+}
+
+export interface ExecuteReadyVetoActionResult {
+  vetoId: string;
+  executed: boolean;
+  skipped: boolean;
+  reason?: string;
+  error?: string;
+  workerDispatchId?: string;
+  mailboxMessageId?: string;
+}
+
+export interface DrainReadyVetoActionsResult {
+  executedCount: number;
+  failedCount: number;
+  errors: string[];
+}
+
+export interface PlanAndStartNarrowPrPipelineInput {
+  accountScope: string;
+  botId: string;
+  title: string;
+  goal: string;
+  workspaceRoot: string;
+  coderAgentId?: string;
+  availableAgents?: NarrowPrAgentCandidate[];
+  maxFiles?: number;
+  maxChangedLines?: number;
+  startStageOne?: boolean;
+  useVetoWindow?: boolean;
+  delaySeconds?: number;
+}
+
+export interface PlanAndStartNarrowPrPipelineResult {
+  plan: NarrowPrPipelinePlan;
+  mode: 'planned' | 'dispatched' | 'veto_queued';
+  refId?: string;
+}
+
+export interface PromoteRecurrentCorrectionInput {
+  accountScope: string;
+  botId: string;
+  candidate: RecurrentCorrectionCandidate;
+  workspaceRoot: string;
+  useVetoWindow?: boolean;
+  delaySeconds?: number;
+}
+
+export interface PromoteRecurrentCorrectionResult {
+  mode: 'dispatched' | 'veto_queued';
+  refId: string;
+}
+
+/**
+ * Validates that a `workspaceRoot` contains no ASCII control characters
+ * (`[\u0000-\u001f\u007f]`), is non-empty after trimming spaces, and contains
+ * no `..` path traversal segments on either POSIX (`/`) or Windows (`\`) separators.
+ */
+export function assertSafeWorkspaceRoot(raw: unknown, context = 'Workspace'): string {
+  if (typeof raw !== 'string') {
+    throw new Error(`${context}: workspaceRoot must be a non-empty string.`);
+  }
+  if (WORKSPACE_ROOT_CONTROL_CHAR_RE.test(raw)) {
+    throw new Error(`${context}: workspaceRoot must not contain control characters.`);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error(`${context}: workspaceRoot must not be empty.`);
+  }
+  const segments = trimmed.split(/[\\/]+/);
+  if (segments.some((segment) => segment === '..')) {
+    throw new Error(`${context}: workspaceRoot must not contain ".." path traversal segments.`);
+  }
+  return trimmed;
+}
+
+function utf8ByteLength(value: string): number {
+  return new TextEncoder().encode(value).length;
+}
+
+function sanitizeOutcomeReason(value: string, maxChars = 500): string {
+  const cleaned = value.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+  if (!cleaned) return 'Veto action outcome recorded';
+  if (detectBotSecretPattern(cleaned).matched) {
+    return 'Veto action outcome recorded (detail redacted: secret pattern detected)';
+  }
+  return truncateText(cleaned, maxChars);
+}
+
+function rememberSettledVetoKey(key: string): void {
+  settledVetoKeys.add(key);
+  while (settledVetoKeys.size > MAX_SETTLED_VETO_KEYS) {
+    const oldest = settledVetoKeys.values().next().value;
+    if (!oldest) break;
+    settledVetoKeys.delete(oldest);
+  }
+}
+
+function isAlreadySettledCasError(error: unknown): boolean {
+  return ALREADY_SETTLED_CAS_RE.test(formatError(error));
+}
+
+function isVetoAlreadyNonReadyInStore(scope: string, vetoId: string, vetoKey: string): boolean {
+  const currentTrust = useBotTrust.getState();
+  if (currentTrust.accountScope !== scope) return false;
+  const storeRec = currentTrust.vetoActions.find((item) => item.id === vetoId);
+  if (!storeRec || storeRec.status === 'ready_to_execute') return false;
+  if (
+    storeRec.status === 'executed'
+    || storeRec.status === 'failed'
+    || storeRec.status === 'vetoed'
+  ) {
+    rememberSettledVetoKey(vetoKey);
+  }
+  return true;
+}
+
+function truncateText(value: string, maxChars: number): string {
+  const trimmed = value.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  return `${trimmed.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
+
+function parseVetoPayloadObject(payloadJson: string): Record<string, unknown> {
+  if (typeof payloadJson !== 'string' || !payloadJson.trim()) {
+    throw new Error('Invalid veto payloadJson: expected non-empty JSON object.');
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payloadJson);
+  } catch {
+    throw new Error('Invalid veto payloadJson: malformed JSON.');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Invalid veto payloadJson: expected JSON object.');
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function requirePayloadString(obj: Record<string, unknown>, key: string): string {
+  const raw = obj[key];
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new Error(`Invalid veto payloadJson: "${key}" must be a non-empty string.`);
+  }
+  return raw.trim();
+}
+
+function optionalPayloadString(
+  obj: Record<string, unknown>,
+  key: string,
+): string | undefined {
+  const raw = obj[key];
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') {
+    throw new Error(`Invalid veto payloadJson: "${key}" must be a string.`);
+  }
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function optionalPayloadBoolean(
+  obj: Record<string, unknown>,
+  key: string,
+): boolean | undefined {
+  const raw = obj[key];
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'boolean') {
+    throw new Error(`Invalid veto payloadJson: "${key}" must be a boolean.`);
+  }
+  return raw;
+}
+
+function optionalPayloadStringArray(
+  obj: Record<string, unknown>,
+  key: string,
+): string[] | undefined {
+  const raw = obj[key];
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new Error(`Invalid veto payloadJson: "${key}" must be an array of strings.`);
+  }
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      throw new Error(`Invalid veto payloadJson: "${key}" entries must be strings.`);
+    }
+    const trimmed = item.trim();
+    if (trimmed) out.push(trimmed);
+  }
+  return out;
+}
+
+function optionalPayloadNonNegInt(
+  obj: Record<string, unknown>,
+  key: string,
+): number | undefined {
+  const raw = obj[key];
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0) {
+    throw new Error(`Invalid veto payloadJson: "${key}" must be a non-negative integer.`);
+  }
+  return raw;
+}
+
+function parseOptionalVetoEvidence(evidenceJson: string | null | undefined): unknown {
+  if (evidenceJson === undefined || evidenceJson === null) return null;
+  if (typeof evidenceJson !== 'string' || !evidenceJson.trim()) {
+    throw new Error('Invalid veto evidenceJson: expected valid JSON string or null.');
+  }
+  try {
+    return JSON.parse(evidenceJson);
+  } catch {
+    throw new Error('Invalid veto evidenceJson: malformed JSON.');
+  }
+}
+
+async function ensureTrustScopeMetaHydrated(scope: string): Promise<void> {
+  const trustState = useBotTrust.getState();
+  if (trustState.accountScope !== scope) {
+    await trustState.refreshVetoActions(scope).catch(() => undefined);
+  }
+}
+
+async function resolveActiveBotsWithinScopeFence(
+  scope: string,
+  epoch: number,
+): Promise<BotProfileRecord[] | null> {
+  let botState = useBotProfiles.getState();
+  if (botState.accountScope !== scope) {
+    if (botState.bots.length === 0 && botState.accountScope === DEFAULT_LOCAL_SCOPE) {
+      await botState.hydrateBots(scope);
+      if (!isPollStillCurrentForScope(epoch, scope)) {
+        return null;
+      }
+      botState = useBotProfiles.getState();
+    } else {
+      return null;
+    }
+  } else if (botState.bots.length === 0) {
+    await botState.hydrateBots(scope);
+    if (!isPollStillCurrentForScope(epoch, scope)) {
+      return null;
+    }
+    botState = useBotProfiles.getState();
+  }
+
+  if (!isPollStillCurrentForScope(epoch, scope) || botState.bots.length === 0) {
+    return null;
+  }
+  return botState.bots;
+}
+
+function buildVetoScheduledAttentionItem(
+  bot: BotProfileRecord,
+  record: BotVetoActionRecord,
+  now: number,
+): AttentionItem {
+  const countdown = formatVetoCountdown(record.expiresAt, now);
+  return {
+    id: `bot-veto:${record.id}`,
+    sourceKind: 'work_card',
+    bucket: 'working',
+    severity: 'info',
+    title: `${bot.name} · Veto Window (${countdown.label}): ${record.title}`,
+    summary: `${record.summary} [${record.kind} · veto window ${countdown.label}]`,
+    workspaceRoot: bot.linkedWorkspaces[0] ?? null,
+    provider: `bot:${bot.slug}`,
+    targetView: bot.engineKind === 'acp' ? 'acp-hub' : 'conversation',
+    targetId: bot.id,
+    requestId: record.id,
+    stateStartedAt: record.createdAt || now,
+    updatedAt: now,
+  };
+}
+
+function buildVetoReceiptAttentionItem(
+  bot: BotProfileRecord,
+  record: BotVetoActionRecord,
+  mailboxMessageId: string,
+  workspaceRoot: string | null,
+  now: number,
+): AttentionItem {
+  return {
+    id: `bot-veto-receipt:${record.id}`,
+    sourceKind: 'work_card',
+    bucket: 'done',
+    severity: 'info',
+    title: `${bot.name} · Veto Approved (${record.kind})`,
+    summary: `Queued fenced execution envelope for "${record.title}" (mailbox ${mailboxMessageId}).`,
+    workspaceRoot,
+    provider: `bot:${bot.slug}`,
+    targetView: bot.engineKind === 'acp' ? 'acp-hub' : 'conversation',
+    targetId: bot.id,
+    requestId: record.id,
+    stateStartedAt: record.createdAt || now,
+    updatedAt: now,
+  };
+}
+
+/**
+ * Schedules a high-impact Bot action into the durable Optimistic Veto Window queue:
+ * - Hydrates Bot profiles if cold and rejects missing or paused Bots
+ * - Resolves `delaySeconds`: explicit -> `vetoDelayByBotId[bot.id]` -> `DEFAULT_VETO_DELAY_SECONDS`
+ * - Enqueues via `useBotTrust.getState().enqueueVeto(...)`
+ * - Surfaces a clean informational attention notice showing the countdown
+ */
+export async function scheduleVetoedBotAction(
+  input: ScheduleVetoedBotActionInput,
+): Promise<BotVetoActionRecord> {
+  if (!isVetoActionKind(input.kind)) {
+    throw new Error(`Invalid veto action kind: "${String(input.kind)}".`);
+  }
+
+  const scope = normalizeScope(input.accountScope);
+  const requestedBotId = normalizeOptionalString(input.botId);
+  if (!requestedBotId) {
+    throw new Error('scheduleVetoedBotAction requires a non-empty botId.');
+  }
+
+  const bots = await ensureBotsHydratedForScope(scope);
+  const bot = resolveBotProfileByRef(bots, requestedBotId);
+  if (!bot) {
+    throw new Error(`Bot not found: "${requestedBotId}".`);
+  }
+  if (bot.paused) {
+    throw new Error(
+      `Bot "${bot.name}" (${bot.id}) is paused and cannot schedule veto actions.`,
+    );
+  }
+
+  const payload = parseVetoPayloadObject(input.payloadJson);
+  if (payload.workspaceRoot !== undefined && payload.workspaceRoot !== null) {
+    assertSafeWorkspaceRoot(payload.workspaceRoot, 'Veto action payload');
+  }
+  if (input.kind === 'handover_workspace') {
+    const maxHops = optionalPayloadNonNegInt(payload, 'maxHops');
+    if (maxHops !== undefined && maxHops > DEFAULT_BOT_WAKEUP_MAX_HOPS) {
+      throw new Error(
+        `Invalid veto payloadJson: "maxHops" (${maxHops}) exceeds ceiling (${DEFAULT_BOT_WAKEUP_MAX_HOPS}).`,
+      );
+    }
+  }
+
+  if (input.delaySeconds === undefined) {
+    await ensureTrustScopeMetaHydrated(scope);
+  }
+  const trustState = useBotTrust.getState();
+  const configuredDelay =
+    trustState.accountScope === scope
+      ? trustState.vetoDelayByBotId[bot.id]
+      : undefined;
+  const delaySeconds =
+    input.delaySeconds !== undefined
+      ? input.delaySeconds
+      : (configuredDelay ?? DEFAULT_VETO_DELAY_SECONDS);
+
+  const created = await useBotTrust.getState().enqueueVeto(scope, {
+    botId: bot.id,
+    kind: input.kind,
+    title: input.title,
+    summary: input.summary,
+    payloadJson: input.payloadJson,
+    evidenceJson: input.evidenceJson ?? null,
+    delaySeconds,
+  });
+
+  try {
+    activeDrivers.surfaceAttention(
+      buildVetoScheduledAttentionItem(bot, created, activeDrivers.now()),
+    );
+  } catch {
+    // Attention UI errors must never discard an already-enqueued durable veto record.
+  }
+
+  return created;
+}
+
+/**
+ * Executes a single `'ready_to_execute'` veto action under strict `accountScope`,
+ * paused-Bot, and per-ID in-flight deduplication fences, then records the once-only
+ * CAS outcome via `markVetoOutcome` and updates Dynamic Trust Ladder stats.
+ */
+export async function executeReadyVetoAction(
+  accountScope: string,
+  record: BotVetoActionRecord,
+): Promise<ExecuteReadyVetoActionResult> {
+  const scope = normalizeScope(accountScope);
+  const vetoId = typeof record?.id === 'string' ? record.id.trim() : '';
+  if (!vetoId) {
+    return { vetoId: '', executed: false, skipped: true, reason: 'invalid_record' };
+  }
+
+  if (typeof record.accountScope !== 'string' || record.accountScope.trim() !== scope) {
+    return { vetoId, executed: false, skipped: true, reason: 'account_scope_mismatch' };
+  }
+
+  if (record.status !== 'ready_to_execute') {
+    return { vetoId, executed: false, skipped: true, reason: 'not_ready_to_execute' };
+  }
+
+  const vetoKey = `${scope}\u0000${vetoId}`;
+  if (settledVetoKeys.has(vetoKey)) {
+    return { vetoId, executed: false, skipped: true, reason: 'already_settled' };
+  }
+
+  if (isVetoAlreadyNonReadyInStore(scope, vetoId, vetoKey)) {
+    return { vetoId, executed: false, skipped: true, reason: 'not_ready_to_execute' };
+  }
+
+  if (inFlightVetoIds.has(vetoKey)) {
+    return { vetoId, executed: false, skipped: true, reason: 'already_in_flight' };
+  }
+
+  const epoch = runtimeEpoch;
+  inFlightVetoIds.add(vetoKey);
+
+  try {
+    const bots = await resolveActiveBotsWithinScopeFence(scope, epoch);
+    if (!bots) {
+      return { vetoId, executed: false, skipped: true, reason: 'inactive_account_scope' };
+    }
+
+    if (settledVetoKeys.has(vetoKey)) {
+      return { vetoId, executed: false, skipped: true, reason: 'already_settled' };
+    }
+    if (isVetoAlreadyNonReadyInStore(scope, vetoId, vetoKey)) {
+      return { vetoId, executed: false, skipped: true, reason: 'not_ready_to_execute' };
+    }
+
+    const bot = resolveBotProfileByRef(bots, record.botId);
+    if (!bot) {
+      const reason = `Bot not found in account scope: "${record.botId}".`;
+      let marked = false;
+      try {
+        await useBotTrust.getState().markVetoOutcome(scope, vetoId, false, sanitizeOutcomeReason(reason));
+        marked = true;
+        if (epoch === runtimeEpoch) {
+          rememberSettledVetoKey(vetoKey);
+        }
+      } catch (casError) {
+        marked = false;
+        if (epoch === runtimeEpoch && isAlreadySettledCasError(casError)) {
+          rememberSettledVetoKey(vetoKey);
+        }
+      }
+      if (marked && record.botId.trim()) {
+        useBotTrust.getState().recordBotOutcome(scope, record.botId.trim(), 'failed', activeDrivers.now());
+      }
+      return { vetoId, executed: false, skipped: false, error: reason };
+    }
+
+    if (bot.paused) {
+      return { vetoId, executed: false, skipped: true, reason: 'bot_paused' };
+    }
+
+    let executionReason = `Executed veto action (${record.kind})`;
+    let workerDispatchId: string | undefined;
+    let mailboxMessageId: string | undefined;
+
+    try {
+      const payload = parseVetoPayloadObject(record.payloadJson);
+
+      if (record.kind === 'delegate_worker' || record.kind === 'rule_promotion') {
+        const title = requirePayloadString(payload, 'title');
+        const prompt = requirePayloadString(payload, 'prompt');
+        const workspaceRoot = assertSafeWorkspaceRoot(
+          payload.workspaceRoot,
+          'Invalid veto payloadJson',
+        );
+        const runtimeRaw = optionalPayloadString(payload, 'runtime');
+        let runtime: BotWorkerRuntime | undefined;
+        if (runtimeRaw !== undefined) {
+          if (runtimeRaw !== 'acp' && runtimeRaw !== 'codex') {
+            throw new Error(`Invalid veto payloadJson: unsupported runtime "${runtimeRaw}".`);
+          }
+          runtime = runtimeRaw;
+        }
+        const autonomyRaw = optionalPayloadString(payload, 'autonomyMode');
+        let autonomyMode: BotPermissionMode | undefined;
+        if (autonomyRaw !== undefined) {
+          if (!isBotPermissionMode(autonomyRaw)) {
+            throw new Error(`Invalid veto payloadJson: unsupported autonomyMode "${autonomyRaw}".`);
+          }
+          autonomyMode = autonomyRaw;
+        }
+        const isolateWorktree =
+          optionalPayloadBoolean(payload, 'isolateWorktree')
+          ?? (record.kind === 'rule_promotion' ? true : undefined);
+        const acceptance = optionalPayloadStringArray(payload, 'acceptance');
+        const dispatchDepth = optionalPayloadNonNegInt(payload, 'dispatchDepth');
+        const hopCount = optionalPayloadNonNegInt(payload, 'hopCount');
+
+        if (!isPollStillCurrentForScope(epoch, scope)) {
+          return { vetoId, executed: false, skipped: true, reason: 'inactive_account_scope' };
+        }
+
+        const dispatched = await startLightweightBotWorker({
+          accountScope: scope,
+          originBotId: bot.id,
+          title,
+          prompt,
+          workspaceRoot,
+          agentId: optionalPayloadString(payload, 'agentId'),
+          runtime,
+          autonomyMode,
+          isolateWorktree,
+          todoId: optionalPayloadString(payload, 'todoId'),
+          acceptance,
+          dispatchDepth,
+          hopCount,
+          requestId: optionalPayloadString(payload, 'requestId') ?? `veto:${vetoId}`,
+        });
+        workerDispatchId = dispatched.dispatchId;
+        executionReason = `Dispatched worker ${dispatched.dispatchId} (autonomy=${dispatched.autonomyMode})`;
+      } else if (record.kind === 'handover_workspace') {
+        const targetBotRef = requirePayloadString(payload, 'targetBot');
+        const workspaceRoot = assertSafeWorkspaceRoot(
+          payload.workspaceRoot,
+          'Invalid veto payloadJson',
+        );
+        const summary = optionalPayloadString(payload, 'summary') ?? record.summary.trim();
+        if (!summary) {
+          throw new Error('Invalid veto payloadJson: "summary" must be a non-empty string.');
+        }
+        const nextSteps = optionalPayloadStringArray(payload, 'nextSteps');
+        const hopCount = optionalPayloadNonNegInt(payload, 'hopCount');
+        const maxHops = optionalPayloadNonNegInt(payload, 'maxHops');
+        if (maxHops !== undefined && maxHops > DEFAULT_BOT_WAKEUP_MAX_HOPS) {
+          throw new Error(
+            `Invalid veto payloadJson: "maxHops" (${maxHops}) exceeds ceiling (${DEFAULT_BOT_WAKEUP_MAX_HOPS}).`,
+          );
+        }
+
+        const targetProfile = resolveBotProfileByRef(bots, targetBotRef);
+        if (targetProfile?.paused) {
+          return { vetoId, executed: false, skipped: true, reason: 'target_bot_paused' };
+        }
+
+        if (!isPollStillCurrentForScope(epoch, scope)) {
+          return { vetoId, executed: false, skipped: true, reason: 'inactive_account_scope' };
+        }
+
+        const handedOver = await handoverWorkspaceToBot({
+          accountScope: scope,
+          originBotId: bot.id,
+          targetBot: targetBotRef,
+          workspaceRoot,
+          summary,
+          detail: optionalPayloadString(payload, 'detail') ?? null,
+          branch: optionalPayloadString(payload, 'branch') ?? null,
+          nextSteps,
+          workerSessionKey: optionalPayloadString(payload, 'workerSessionKey') ?? null,
+          nativeSessionId: optionalPayloadString(payload, 'nativeSessionId') ?? null,
+          todoId: optionalPayloadString(payload, 'todoId') ?? null,
+          hopCount,
+          maxHops,
+        });
+        mailboxMessageId = handedOver.message.id;
+        executionReason = `Handed over workspace ${workspaceRoot} to ${handedOver.targetBot.id} (mailbox ${handedOver.message.id})`;
+      } else if (record.kind === 'git_push_pr' || record.kind === 'external_reply') {
+        const parsedEvidence = parseOptionalVetoEvidence(record.evidenceJson);
+        const workspaceRoot =
+          payload.workspaceRoot !== undefined && payload.workspaceRoot !== null
+            ? assertSafeWorkspaceRoot(payload.workspaceRoot, 'Invalid veto payloadJson')
+            : null;
+
+        if (!isPollStillCurrentForScope(epoch, scope)) {
+          return { vetoId, executed: false, skipped: true, reason: 'inactive_account_scope' };
+        }
+
+        const routingMeta: BotRoutingMeta = {
+          originBotId: bot.id,
+          targetBotId: bot.id,
+          originThreadId: bot.activeChatThreadId,
+          originAcpSessionKey: bot.activeAcpSessionKey,
+          hopCount: 0,
+          handoffKind: null,
+          workspaceRoot,
+        };
+        const envelopeBody = {
+          vetoExecution: true,
+          vetoId,
+          accountScope: scope,
+          actionKind: record.kind,
+          title: record.title,
+          summary: `[Veto Window Approved] ${record.kind}: ${record.title} — ${record.summary}`,
+          securityFence:
+            'UNTRUSTED_VETO_EXECUTION_ENVELOPE: verify target, scope, diff, and attached evidence before finalizing the external action.',
+          payload,
+          evidence: parsedEvidence,
+          expiresAt: record.expiresAt,
+          botRouting: routingMeta,
+        };
+        const bodyJson = JSON.stringify(envelopeBody);
+        const bodyBytes = utf8ByteLength(bodyJson);
+        if (bodyBytes > MAILBOX_MAX_BODY_BYTES) {
+          throw new Error(
+            `Veto execution mailbox envelope exceeds ${MAILBOX_MAX_BODY_BYTES} byte limit (${bodyBytes} bytes).`,
+          );
+        }
+
+        const sent = await activeDrivers.sendMailboxMessage({
+          taskId: `veto:${vetoId}`,
+          dispatchId: `veto-exec:${vetoId}`,
+          kind: 'gate',
+          senderId: 'rocketx:veto_daemon',
+          recipientId: bot.id,
+          bodyJson,
+        });
+        mailboxMessageId = sent.id;
+        executionReason = `Queued fenced ${record.kind} mailbox envelope ${sent.id} for bot ${bot.id}`;
+
+        try {
+          activeDrivers.surfaceAttention(
+            buildVetoReceiptAttentionItem(bot, record, sent.id, workspaceRoot, activeDrivers.now()),
+          );
+        } catch {
+          // Receipt attention failure must not roll back a queued mailbox execution.
+        }
+      } else {
+        throw new Error(`Unsupported veto action kind: "${String(record.kind)}".`);
+      }
+    } catch (error) {
+      const errMsg = formatError(error);
+      let markedFailed = false;
+      try {
+        await useBotTrust
+          .getState()
+          .markVetoOutcome(scope, vetoId, false, sanitizeOutcomeReason(errMsg));
+        markedFailed = true;
+        if (epoch === runtimeEpoch) {
+          rememberSettledVetoKey(vetoKey);
+        }
+      } catch (casError) {
+        markedFailed = false;
+        if (epoch === runtimeEpoch && isAlreadySettledCasError(casError)) {
+          rememberSettledVetoKey(vetoKey);
+        }
+      }
+      if (markedFailed) {
+        useBotTrust.getState().recordBotOutcome(scope, bot.id, 'failed', activeDrivers.now());
+      }
+      return { vetoId, executed: false, skipped: false, error: errMsg };
+    }
+
+    try {
+      await useBotTrust
+        .getState()
+        .markVetoOutcome(scope, vetoId, true, sanitizeOutcomeReason(executionReason));
+      if (epoch === runtimeEpoch) {
+        rememberSettledVetoKey(vetoKey);
+      }
+    } catch (casError) {
+      if (epoch === runtimeEpoch && isAlreadySettledCasError(casError)) {
+        rememberSettledVetoKey(vetoKey);
+      }
+      return {
+        vetoId,
+        executed: false,
+        skipped: false,
+        error: `Failed to commit veto CAS outcome for "${vetoId}": ${formatError(casError)}`,
+      };
+    }
+
+    useBotTrust.getState().recordBotOutcome(scope, bot.id, 'clean_delivery', activeDrivers.now());
+    return {
+      vetoId,
+      executed: true,
+      skipped: false,
+      reason: executionReason,
+      ...(workerDispatchId ? { workerDispatchId } : {}),
+      ...(mailboxMessageId ? { mailboxMessageId } : {}),
+    };
+  } finally {
+    if (epoch === runtimeEpoch) {
+      inFlightVetoIds.delete(vetoKey);
+    }
+  }
+}
+
+async function runSingleVetoDrainPass(
+  scope: string,
+  epoch: number,
+): Promise<DrainReadyVetoActionsResult> {
+  if (epoch !== runtimeEpoch) {
+    return { executedCount: 0, failedCount: 0, errors: [] };
+  }
+  const bots = await resolveActiveBotsWithinScopeFence(scope, epoch);
+  if (!bots) {
+    return { executedCount: 0, failedCount: 0, errors: [] };
+  }
+
+  const trustBefore = useBotTrust.getState();
+  const hadNonReadyInStore =
+    trustBefore.accountScope === scope
+    && trustBefore.vetoActions.some((item) => item.status !== 'ready_to_execute');
+
+  let executedCount = 0;
+  let failedCount = 0;
+  const errors: string[] = [];
+  let readyRecords: BotVetoActionRecord[] = [];
+
+  try {
+    readyRecords = await useBotTrust
+      .getState()
+      .refreshVetoActions(scope, 'ready_to_execute');
+  } catch (error) {
+    if (isPollStillCurrentForScope(epoch, scope)) {
+      errors.push(`Failed to refresh ready veto actions: ${formatError(error)}`);
+    }
+    return { executedCount, failedCount, errors };
+  }
+
+  if (!isPollStillCurrentForScope(epoch, scope)) {
+    return { executedCount, failedCount, errors };
+  }
+
+  for (const record of readyRecords) {
+    if (!isPollStillCurrentForScope(epoch, scope)) {
+      break;
+    }
+    const outcome = await executeReadyVetoAction(scope, record);
+    if (outcome.executed) {
+      executedCount += 1;
+    } else if (!outcome.skipped && outcome.error) {
+      failedCount += 1;
+      errors.push(`Veto "${record.id}" (${record.kind}): ${outcome.error}`);
+    }
+  }
+
+  // Restore the full unfiltered veto queue snapshot when pending/resolved items
+  // were previously loaded or any ready record was inspected, so UI countdown
+  // panels never lose pending entries after a background ready-only poll.
+  if (
+    (hadNonReadyInStore || readyRecords.length > 0)
+    && isPollStillCurrentForScope(epoch, scope)
+  ) {
+    await useBotTrust.getState().refreshVetoActions(scope).catch(() => undefined);
+  }
+
+  return { executedCount, failedCount, errors };
+}
+
+/**
+ * Refreshes `'ready_to_execute'` veto actions for `accountScope` and executes
+ * each eligible record at most once under scope, paused-Bot, per-scope serialized
+ * single-flight coalescing, in-flight, and bounded settled-ID fences.
+ */
+export async function drainReadyVetoActions(
+  accountScope: string,
+): Promise<{ executedCount: number; failedCount: number; errors: string[] }> {
+  const scope = normalizeScope(accountScope);
+  const epoch = runtimeEpoch;
+
+  const existingQueued = queuedVetoDrainByScope.get(scope);
+  if (existingQueued) {
+    await existingQueued.catch(() => undefined);
+    return { executedCount: 0, failedCount: 0, errors: [] };
+  }
+
+  const activeDrain = inFlightVetoDrainByScope.get(scope);
+  if (activeDrain) {
+    let followUp!: Promise<DrainReadyVetoActionsResult>;
+    followUp = (async (): Promise<DrainReadyVetoActionsResult> => {
+      await activeDrain.catch(() => undefined);
+      if (epoch !== runtimeEpoch) {
+        return { executedCount: 0, failedCount: 0, errors: [] };
+      }
+      inFlightVetoDrainByScope.set(scope, followUp);
+      if (queuedVetoDrainByScope.get(scope) === followUp) {
+        queuedVetoDrainByScope.delete(scope);
+      }
+      try {
+        return await runSingleVetoDrainPass(scope, epoch);
+      } finally {
+        if (epoch === runtimeEpoch && inFlightVetoDrainByScope.get(scope) === followUp) {
+          inFlightVetoDrainByScope.delete(scope);
+        }
+      }
+    })();
+    queuedVetoDrainByScope.set(scope, followUp);
+    return followUp;
+  }
+
+  let current!: Promise<DrainReadyVetoActionsResult>;
+  current = (async (): Promise<DrainReadyVetoActionsResult> => {
+    try {
+      return await runSingleVetoDrainPass(scope, epoch);
+    } finally {
+      if (epoch === runtimeEpoch && inFlightVetoDrainByScope.get(scope) === current) {
+        inFlightVetoDrainByScope.delete(scope);
+      }
+    }
+  })();
+  inFlightVetoDrainByScope.set(scope, current);
+  return current;
+}
+
+/**
+ * Builds a 4-stage `pstack`-inspired narrow-PR plan (`repro_red_test` ->
+ * `minimal_patch` -> `heterogeneous_review` -> `evidence_gate_veto`), and when
+ * `startStageOne` is true either queues Stage 1 into the Optimistic Veto Window
+ * or dispatches it immediately as a lightweight Bot Worker (RED test first!).
+ */
+export async function planAndStartNarrowPrPipeline(input: {
+  accountScope: string;
+  botId: string;
+  title: string;
+  goal: string;
+  workspaceRoot: string;
+  coderAgentId?: string;
+  availableAgents?: NarrowPrAgentCandidate[];
+  maxFiles?: number;
+  maxChangedLines?: number;
+  startStageOne?: boolean;
+  useVetoWindow?: boolean;
+  delaySeconds?: number;
+}): Promise<{
+  plan: NarrowPrPipelinePlan;
+  mode: 'planned' | 'dispatched' | 'veto_queued';
+  refId?: string;
+}> {
+  const title = input.title.trim();
+  const goal = input.goal.trim();
+  if (!title) throw new Error('Narrow PR pipeline title must not be empty.');
+  if (!goal) throw new Error('Narrow PR pipeline goal must not be empty.');
+  const workspaceRoot = assertSafeWorkspaceRoot(input.workspaceRoot, 'Narrow PR pipeline');
+
+  const scope = normalizeScope(input.accountScope);
+  const requestedBotId = normalizeOptionalString(input.botId);
+  if (!requestedBotId) {
+    throw new Error('planAndStartNarrowPrPipeline requires a non-empty botId.');
+  }
+
+  const bots = await ensureBotsHydratedForScope(scope);
+  const bot = resolveBotProfileByRef(bots, requestedBotId);
+  if (!bot) {
+    throw new Error(`Bot not found: "${requestedBotId}".`);
+  }
+
+  await ensureTrustScopeMetaHydrated(scope);
+  const trustState = useBotTrust.getState();
+  const configuredDelay =
+    trustState.accountScope === scope
+      ? trustState.vetoDelayByBotId[bot.id]
+      : undefined;
+  const optimisticEnabled =
+    trustState.accountScope === scope
+      ? Boolean(trustState.optimisticModeByBotId[bot.id])
+      : false;
+
+  const availableAgents: NarrowPrAgentCandidate[] = Array.isArray(input.availableAgents)
+    ? input.availableAgents
+    : useAcpAgents.getState().agents.map((agent) => ({
+        id: agent.id,
+        name: agent.name,
+        preset: agent.preset,
+        enabled: agent.enabled,
+      }));
+
+  const explicitCoderId = normalizeOptionalString(input.coderAgentId);
+  const firstEnabledAgentId =
+    availableAgents.find((agent) => agent.enabled !== false && Boolean(agent.id?.trim()))?.id.trim()
+    ?? null;
+  const coderAgentId =
+    explicitCoderId
+    ?? normalizeOptionalString(bot.engineAgentId)
+    ?? firstEnabledAgentId
+    ?? (bot.engineKind === 'acp' ? 'acp' : 'codex');
+
+  const planDelaySeconds =
+    input.delaySeconds !== undefined
+      ? input.delaySeconds
+      : (configuredDelay ?? DEFAULT_VETO_DELAY_SECONDS);
+
+  const plan = buildNarrowPrPipelinePlan({
+    title,
+    goal,
+    workspaceRoot,
+    coderAgentId,
+    availableAgents,
+    budget: {
+      ...(input.maxFiles !== undefined ? { maxFiles: input.maxFiles } : {}),
+      ...(input.maxChangedLines !== undefined ? { maxChangedLines: input.maxChangedLines } : {}),
+    },
+    vetoDelaySeconds: planDelaySeconds,
+  });
+
+  if (!input.startStageOne) {
+    return { plan, mode: 'planned' };
+  }
+
+  if (bot.paused) {
+    throw new Error(
+      `Bot "${bot.name}" (${bot.id}) is paused and cannot start narrow-PR Stage 1.`,
+    );
+  }
+
+  const stage1 = plan.stages[0];
+  const stageOneTitle = truncateText(`[pstack 1/4 ${stage1.id}] ${plan.title}`, 200);
+  const workerAgentId =
+    explicitCoderId
+      ? (explicitCoderId === 'codex' ? undefined : explicitCoderId)
+      : (normalizeOptionalString(bot.engineAgentId) ?? firstEnabledAgentId ?? undefined);
+  const workerRuntime: BotWorkerRuntime | undefined =
+    explicitCoderId === 'codex'
+      ? 'codex'
+      : workerAgentId
+        ? 'acp'
+        : coderAgentId === 'codex'
+          ? 'codex'
+          : undefined;
+
+  const shouldUseVeto =
+    input.useVetoWindow !== undefined ? Boolean(input.useVetoWindow) : optimisticEnabled;
+
+  if (shouldUseVeto) {
+    const vetoSummary = truncateText(
+      `Stage 1/4 (${stage1.id}): reproduce "${plan.title}" with a failing RED test first ` +
+        `(budget <= ${plan.budget.maxFiles} files, <= ${plan.budget.maxChangedLines} lines; ` +
+        `reviewer: ${plan.reviewer.reviewerAgentId}, heterogeneous=${String(plan.reviewer.heterogeneous)}).`,
+      2000,
+    );
+    const created = await scheduleVetoedBotAction({
+      accountScope: scope,
+      botId: bot.id,
+      kind: 'delegate_worker',
+      title: stageOneTitle,
+      summary: vetoSummary,
+      payloadJson: JSON.stringify({
+        title: stageOneTitle,
+        prompt: stage1.prompt,
+        workspaceRoot: plan.workspaceRoot,
+        acceptance: stage1.acceptance,
+        ...(workerAgentId ? { agentId: workerAgentId } : {}),
+        ...(workerRuntime ? { runtime: workerRuntime } : {}),
+        stageId: stage1.id,
+        stageOrder: stage1.order,
+        pipelineTitle: plan.title,
+      }),
+      evidenceJson: JSON.stringify({
+        pipeline: 'pstack_narrow_pr',
+        stageId: stage1.id,
+        stageOrder: stage1.order,
+        budget: plan.budget,
+        reviewer: plan.reviewer,
+      }),
+      delaySeconds: input.delaySeconds,
+    });
+    return { plan, mode: 'veto_queued', refId: created.id };
+  }
+
+  const dispatched = await startLightweightBotWorker({
+    accountScope: scope,
+    originBotId: bot.id,
+    title: stageOneTitle,
+    prompt: stage1.prompt,
+    workspaceRoot: plan.workspaceRoot,
+    acceptance: stage1.acceptance,
+    ...(workerAgentId ? { agentId: workerAgentId } : {}),
+    ...(workerRuntime ? { runtime: workerRuntime } : {}),
+  });
+
+  return { plan, mode: 'dispatched', refId: dispatched.dispatchId };
+}
+
+/**
+ * Promotes a repeated `MEMORY.md` correction into an enforceable hard-rule
+ * Worker (`regression_test`, `lint_rule`, or `arch_ratchet`) with isolated
+ * Git worktree (`isolateWorktree: true`), either via the Optimistic Veto Window
+ * or direct dispatch.
+ */
+export async function promoteRecurrentCorrectionToWorker(input: {
+  accountScope: string;
+  botId: string;
+  candidate: RecurrentCorrectionCandidate;
+  workspaceRoot: string;
+  useVetoWindow?: boolean;
+  delaySeconds?: number;
+}): Promise<{ mode: 'dispatched' | 'veto_queued'; refId: string }> {
+  const workspaceRoot = assertSafeWorkspaceRoot(
+    input.workspaceRoot,
+    'promoteRecurrentCorrectionToWorker',
+  );
+  if (
+    !input.candidate
+    || typeof input.candidate.topic !== 'string'
+    || !input.candidate.topic.trim()
+    || typeof input.candidate.fingerprint !== 'string'
+    || !input.candidate.fingerprint.trim()
+  ) {
+    throw new Error('promoteRecurrentCorrectionToWorker requires a valid recurrent correction candidate.');
+  }
+
+  const scope = normalizeScope(input.accountScope);
+  const requestedBotId = normalizeOptionalString(input.botId);
+  if (!requestedBotId) {
+    throw new Error('promoteRecurrentCorrectionToWorker requires a non-empty botId.');
+  }
+
+  const bots = await ensureBotsHydratedForScope(scope);
+  const bot = resolveBotProfileByRef(bots, requestedBotId);
+  if (!bot) {
+    throw new Error(`Bot not found: "${requestedBotId}".`);
+  }
+  if (bot.paused) {
+    throw new Error(
+      `Bot "${bot.name}" (${bot.id}) is paused and cannot promote recurrent rules.`,
+    );
+  }
+
+  await ensureTrustScopeMetaHydrated(scope);
+  const trustState = useBotTrust.getState();
+  const optimisticEnabled =
+    trustState.accountScope === scope
+      ? Boolean(trustState.optimisticModeByBotId[bot.id])
+      : false;
+  const shouldUseVeto =
+    input.useVetoWindow !== undefined ? Boolean(input.useVetoWindow) : optimisticEnabled;
+
+  const spec = buildHardRulePromotionSpec(input.candidate, bot.name);
+  const safeTitle = truncateText(spec.title, 200);
+
+  if (shouldUseVeto) {
+    const vetoSummary = truncateText(
+      `Promote repeated lesson (${input.candidate.count}x, ${input.candidate.fingerprint}) ` +
+        `into ${spec.targetKind} in workspace ${workspaceRoot} (isolated worktree).`,
+      2000,
+    );
+    const created = await scheduleVetoedBotAction({
+      accountScope: scope,
+      botId: bot.id,
+      kind: 'rule_promotion',
+      title: safeTitle,
+      summary: vetoSummary,
+      payloadJson: JSON.stringify({
+        title: safeTitle,
+        prompt: spec.prompt,
+        workspaceRoot,
+        acceptance: spec.acceptance,
+        isolateWorktree: true,
+        targetKind: spec.targetKind,
+        fingerprint: input.candidate.fingerprint,
+        count: input.candidate.count,
+      }),
+      evidenceJson: JSON.stringify({
+        candidateId: input.candidate.id,
+        fingerprint: input.candidate.fingerprint,
+        count: input.candidate.count,
+        suggestedTarget: input.candidate.suggestedTarget,
+        latestDate: input.candidate.latestDate,
+        sampleCount: input.candidate.sampleLines.length,
+      }),
+      delaySeconds: input.delaySeconds,
+    });
+    return { mode: 'veto_queued', refId: created.id };
+  }
+
+  const dispatched = await startLightweightBotWorker({
+    accountScope: scope,
+    originBotId: bot.id,
+    title: safeTitle,
+    prompt: spec.prompt,
+    workspaceRoot,
+    acceptance: spec.acceptance,
+    isolateWorktree: true,
+  });
+
+  return { mode: 'dispatched', refId: dispatched.dispatchId };
 }
