@@ -1,5 +1,20 @@
 # 更新日志
 
+## v0.57.0 - 2026-12-04
+
+### 统一 Bot MCP / CLI 工具桥与引擎无关 Bot 运行时
+
+- 新增 Rust 原生 `rocketx_bot` Stdio MCP Server（`--bot-mcp`，JSON-RPC 2.0 有界 `512 KiB` 帧读取）与等价单次命令行模式（`--bot-cli`），直接复用 `bot_registry` 与 SQLite WAL `dispatch_mailbox` 暴露 8 项编排工具（`rocketx_bot_list`、`rocketx_bot_home_read`、`rocketx_bot_memory_append`、`rocketx_bot_mailbox_list`、`rocketx_bot_mailbox_send`、`rocketx_bot_delegate_worker`、`rocketx_bot_handover_workspace`、`rocketx_bot_propose_create`）及 `butler_bot_bridge_config` 命令；在 `<scope_dir>/.scope.json` 持久化规范 `accountScope`，保证登录态 Bot Home 端到端正确还原归属账号，并自动更新 `AGENTS.md` 引导。
+- 向全部 ACP 进程（自动为 Claude Code 注入 `0o600` 临时 `--mcp-config` 并在退出/`SIGINT`/`SIGTERM` 清理；为 Codex CLI 以 TOML v1.0 字面量格式注入 `mcp_servers.rocketx_bot` 并加固 Windows `.cmd` 引号防注入）、直接 PTY、脱离 Sidecar PTY（强制环境变量白名单防伪造）及 Pi / Codex `AppServerController` 自动挂载 `rocketx_bot` 工具桥，让任意引擎无需依赖宿主动态工具即可原生担任 Bot。
+- 落地跨进程桥接动作执行器（含跨账号围栏、跳数上限、脱敏回执消重与毒消息重试上限）与引擎无关 `startBotSession` 启动器；Bot Studio「资料与引擎」页新增「引擎桥接（MCP / CLI）」卡片，支持一键复制外部 MCP 客户端配置 JSON 与一键启动 ACP / Butler Bot 会话。
+
+### 后台唤醒守护、否决窗口队列、动态信任阶梯与窄 PR 流水线
+
+- 新增 Rust 后台常驻唤醒守护线程（`bot_daemon.rs`，每 `3s` 可中断轮询、`Condvar` 即时响应退出）与持久化 SQLite WAL 否决队列（`bot_veto_queue.sqlite`），主窗口最小化托盘或重载期间仍持续推进倒计时并只读探测邮箱，经 `butler-bot-wakeup-pending` 与 `butler-bot-veto-ready` 实时推送唤醒前端；提供 7 个 `spawn_blocking` 异步命令，全量状态跃迁采用 `BEGIN IMMEDIATE` 原子 CAS、跨平台符号链接防护及含 JSON Unicode 转义（如 `\u0073k-`）的迭代秘钥拒收。
+- 上线四档动态信任阶梯（`readonly → confirm → optimistic_veto → autonomous`）与「犯错两次升级硬规则」聚类器（`botTrustLadder.ts`）：按交付通过率 / 否决率 / 回滚率自动给出升降级建议，自动扫描 `MEMORY.md` 重复教训并一键派发 Worker 固化为回归测试、Lint 规则或架构棘轮。
+- 新增 `pstack` 风格四阶段窄 PR 流水线（`narrowPrPipeline.ts`：失败测试先行 → 默认 `≤8` 文件 / `≤400` 行最小改动 → 优先异构模型对抗审阅 → 证据门禁与否决窗口），并打通 Rocket.Chat 频道/群聊/私聊 `@Bot` 远程直连路由（`botRoomRouter.ts`，自动剥离代码块与 `>` 引用防误唤醒，500 条 FIFO `messageId` 去重，保留 `@butler --help` 参数连字符）。
+- Bot Studio 新增第 4 页签「信任与否决」（`BotTrustVetoPanel`），并在「Needs You」抽屉挂载待否决倒计时停靠区（`BotVetoDockSection`，队列为空时零 DOM 渲染），提供 1 秒按需倒计时、「一键否决」与「立即放行」；同步新增 `bot_schedule_veto_action`、`bot_narrow_pr_plan`、`bot_escalate_recurrent_rule` 宿主工具与完整 `zh-CN` / `en-US` 双语覆盖，并修复 `token-usage-panel.spec.ts` 午夜 `00:00–01:00` 时间边界越界问题。
+
 ## v0.56.0 - 2026-12-03
 
 ### 跨来源工作台重构、事实证据校准与日常协作全链路闭环
