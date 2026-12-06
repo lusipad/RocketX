@@ -10,7 +10,9 @@
  * or Tauri runtime APIs.
  */
 
+import { containsAnySecret, isSafeSuggestionLinkUrl } from './botLookAround';
 import type { BotProfileRecord } from './botProfiles';
+import type { VetoReasonTag } from './ketchupFeed';
 
 export type BotRoomRouteMatchKind = 'explicit_mention' | 'room_binding';
 
@@ -526,4 +528,596 @@ export function resolveRoomBotRoute(
     cleanedPrompt: input.text.trim(),
     matchedToken: `room:${roomId}`,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Poteto Phase 2: Mobile / IM Remote Short-Command Contracts & Room Formatters
+// ---------------------------------------------------------------------------
+
+export type MobileRemoteCommand =
+  | { kind: 'ketchup' }
+  | { kind: 'approve_veto'; vetoId?: string }
+  | { kind: 'veto_action'; vetoId?: string; reason: string; reasonTag: VetoReasonTag }
+  | { kind: 'babysit_pr'; prNumber: number; repo?: string };
+
+export interface AuthorizedRemoteOperatorInput {
+  senderUserId?: string | null;
+  selfUserId?: string | null;
+  allowedOperatorIds?: readonly string[] | null;
+}
+
+export interface RoomKetchupDigestItem {
+  id: string;
+  title: string;
+  isVeto?: boolean;
+  isCountdown?: boolean;
+  countdownLabel?: string;
+  isIrreversible?: boolean;
+  riskHint?: string;
+}
+
+export interface RoomKetchupDigestInput {
+  calls: number;
+  vetos: number;
+  running: number;
+  shipped: number;
+  topItems: ReadonlyArray<RoomKetchupDigestItem>;
+}
+
+export interface RoomDeliveryCardInput {
+  botName: string;
+  title: string;
+  summary: string;
+  diffFiles?: number;
+  diffAdded?: number;
+  diffRemoved?: number;
+  reviewerLabel?: string;
+  vetoId?: string;
+  countdownLabel?: string;
+  linkUrl?: string;
+}
+
+const REDACTED_TEXT = '[redacted]';
+const MAX_REMOTE_VETO_REASON_CHARS = 200;
+const MAX_DIGEST_ITEMS = 10;
+const MAX_DIGEST_TITLE_CHARS = 160;
+const MAX_DIGEST_LABEL_CHARS = 48;
+const MAX_DIGEST_RISK_CHARS = 200;
+const MAX_DIGEST_ID_CHARS = 64;
+const MAX_DELIVERY_BOT_NAME_CHARS = 80;
+const MAX_DELIVERY_TITLE_CHARS = 160;
+const MAX_DELIVERY_SUMMARY_CHARS = 600;
+const MAX_DELIVERY_REVIEWER_CHARS = 80;
+const MIN_PR_NUMBER = 1;
+const MAX_PR_NUMBER = 999_999;
+
+const REMOTE_ALL_CONTROL_RE = /[\u0000-\u001f\u007f]/g;
+const REMOTE_NON_WS_CONTROL_TEST_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+const REMOTE_NON_WS_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
+const REMOTE_WS_CONTROL_RE = /[\r\n\t]+/g;
+const REMOTE_LINE_BREAK_RE = /[\r\n]/;
+const REMOTE_MULTI_SENTENCE_RE = /(?:[。!?！？][ \t]*\S|\.[ \t]+\S)/;
+
+const REMOTE_KETCHUP_RE = /^(?:\/?ketchup|简报|早报)$/i;
+const REMOTE_APPROVE_RE =
+  /^(?:ok|approve|lgtm|批准|立刻修|立刻执行)(?:(?:[ \t]+(#?)|[ \t]*(#))([A-Za-z0-9_-]{4,65}))?$/i;
+const REMOTE_APPROVE_VETO_PREFIX_RE = /^veto-[A-Za-z0-9_-]{4,60}$/i;
+const REMOTE_VETO_HEAD_RE = /^(?:veto|否决|叫停)(?:$|[:：][ \t]*|[ \t]+|(?=#))/i;
+const REMOTE_VETO_PREFIX_ID_RE = /^veto-[a-zA-Z0-9_-]{1,64}$/i;
+const REMOTE_HASH_ID_RE = /^#([a-zA-Z0-9_-]{3,64})$/;
+const REMOTE_REPO_SLUG_RE = /^[A-Za-z0-9._-]{1,80}\/[A-Za-z0-9._-]{1,80}$/;
+
+const REMOTE_BABYSIT_WITH_REPO_RE =
+  /^(?:babysit|盯住|盯)[ \t]+([A-Za-z0-9._-]{1,80}\/[A-Za-z0-9._-]{1,80})(?:[ \t]+pr(?:[ \t]*#|[ \t]+)|[ \t]+#)([1-9]\d{0,5})$/i;
+const REMOTE_BABYSIT_EN_RE =
+  /^babysit(?:[ \t]+pr(?:[ \t]*#|[ \t]+)|[ \t]+#?|[ \t]*#)([1-9]\d{0,5})$/i;
+const REMOTE_BABYSIT_ZH_HOLD_RE =
+  /^盯住(?:[ \t]*pr(?:[ \t]*#|[ \t]+)|[ \t]*#|[ \t]+)([1-9]\d{0,5})$/i;
+const REMOTE_BABYSIT_ZH_SHORT_RE =
+  /^盯(?:[ \t]*pr(?:[ \t]*#|[ \t]+)|[ \t]*#)([1-9]\d{0,5})$/i;
+
+const VETO_REASON_RULES: ReadonlyArray<{ tag: VetoReasonTag; pattern: RegExp }> = [
+  {
+    tag: 'scope_too_wide',
+    pattern:
+      /(?:范围|太大|过大|越界|改动太多|太广|\bscope\b|\btoo\s+(?:wide|broad)\b|\bout\s+of\s+scope\b|\bunrelated\b)/i,
+  },
+  {
+    tag: 'no_red_repro',
+    pattern:
+      /(?:复现|红灯|缺少测试|无测试|\brepro(?:duce|duction)?\b|\bred\b|\bfailing\s+test\b|\bmissing\s+test\b)/i,
+  },
+  {
+    tag: 'wrong_module',
+    pattern:
+      /(?:改错|模块|错文件|文件不对|放错|\bwrong\s+(?:file|module|place|layer)\b|\bmodule\b)/i,
+  },
+  {
+    tag: 'false_positive',
+    pattern:
+      /(?:误报|假阳性|不是\s*bug|不是问题|无需修|不用修|\bfalse\s+positive\b|\bnot\s+a\s+bug\b|\bwontfix\b)/i,
+  },
+  {
+    tag: 'style_mismatch',
+    pattern:
+      /(?:风格|格式|命名|排版|代码规范|\bstyle\b|\bformat(?:ting)?\b|\blint\b|\bnaming\b|\bconvention\b)/i,
+  },
+];
+
+function sanitizeRemoteSingleLine(value: string, maxLength: number): string {
+  return value
+    .replace(REMOTE_WS_CONTROL_RE, ' ')
+    .replace(REMOTE_ALL_CONTROL_RE, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLength);
+}
+
+function sanitizeRemoteMultiline(value: string, maxLength: number): string {
+  return value
+    .replace(/\r\n?/g, '\n')
+    .replace(REMOTE_NON_WS_CONTROL_RE, '')
+    .trim()
+    .slice(0, maxLength);
+}
+
+function sanitizeAndRedactSingleLine(
+  value: string | null | undefined,
+  maxLength: number,
+): string {
+  if (typeof value !== 'string') return '';
+  if (containsAnySecret(value)) return REDACTED_TEXT;
+  const cleaned = sanitizeRemoteSingleLine(value, maxLength);
+  if (!cleaned) return '';
+  return containsAnySecret(cleaned) ? REDACTED_TEXT : cleaned;
+}
+
+function sanitizeAndRedactMultiline(
+  value: string | null | undefined,
+  maxLength: number,
+): string {
+  if (typeof value !== 'string') return '';
+  if (containsAnySecret(value)) return REDACTED_TEXT;
+  const cleaned = sanitizeRemoteMultiline(value, maxLength);
+  if (!cleaned) return '';
+  return containsAnySecret(cleaned) ? REDACTED_TEXT : cleaned;
+}
+
+function sanitizeSafeCommandId(value: string | null | undefined): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  if (containsAnySecret(value)) return undefined;
+  const cleaned = sanitizeRemoteSingleLine(value, MAX_DIGEST_ID_CHARS).replace(/`/g, '');
+  if (!cleaned || /\s/.test(cleaned) || containsAnySecret(cleaned)) {
+    return undefined;
+  }
+  return cleaned;
+}
+
+function clampNonNegativeCount(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    return 0;
+  }
+  return Math.floor(value);
+}
+
+function readOptionalNonNegativeInt(value: unknown): number | undefined {
+  if (
+    typeof value !== 'number' ||
+    !Number.isFinite(value) ||
+    value < 0 ||
+    value > Number.MAX_SAFE_INTEGER
+  ) {
+    return undefined;
+  }
+  return Math.floor(value);
+}
+
+function isSafeRepoSlug(repo: string): boolean {
+  if (!REMOTE_REPO_SLUG_RE.test(repo)) return false;
+  if (repo.includes('..') || containsAnySecret(repo)) return false;
+  const slashIdx = repo.indexOf('/');
+  const owner = repo.slice(0, slashIdx);
+  const name = repo.slice(slashIdx + 1);
+  return owner !== '.' && owner !== '..' && name !== '.' && name !== '..';
+}
+
+function parseBoundedPrNumber(digits: string): number | null {
+  const num = Number.parseInt(digits, 10);
+  if (!Number.isInteger(num) || num < MIN_PR_NUMBER || num > MAX_PR_NUMBER) {
+    return null;
+  }
+  return num;
+}
+
+function isValidApproveVetoIdToken(token: string, hasHashPrefix: boolean): boolean {
+  if (containsAnySecret(token)) return false;
+  const lower = token.toLowerCase();
+  if (lower === 'veto') return false;
+  if (lower.startsWith('veto-')) {
+    if (hasHashPrefix && token.length > 64) return false;
+    return REMOTE_APPROVE_VETO_PREFIX_RE.test(token);
+  }
+  if (token.length < 4 || token.length > 64) return false;
+  if (hasHashPrefix) return true;
+  return /[0-9]/.test(token);
+}
+
+function formatRemoteReplyHintToken(safeId: string): string | undefined {
+  const bare = safeId.startsWith('#') ? safeId.slice(1) : safeId;
+  if (!bare || containsAnySecret(bare)) return undefined;
+  const lower = bare.toLowerCase();
+  if (lower === 'veto' || lower === 'veto-') return undefined;
+  if (lower.startsWith('veto-')) {
+    return REMOTE_VETO_PREFIX_ID_RE.test(bare) ? bare : undefined;
+  }
+  return /^[A-Za-z0-9_-]{3,64}$/.test(bare) ? `#${bare}` : undefined;
+}
+
+function canUseForApproveHint(hintToken: string): boolean {
+  const hasHash = hintToken.startsWith('#');
+  const bare = hasHash ? hintToken.slice(1) : hintToken;
+  return isValidApproveVetoIdToken(bare, hasHash);
+}
+
+function pickSafeMarkdownLinkUrl(rawUrl: string | null | undefined): string | undefined {
+  if (typeof rawUrl !== 'string') return undefined;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || containsAnySecret(rawUrl) || containsAnySecret(trimmed)) {
+    return undefined;
+  }
+  if (!isSafeSuggestionLinkUrl(trimmed)) {
+    return undefined;
+  }
+  let normalized: string;
+  try {
+    normalized = new URL(trimmed).toString();
+  } catch {
+    return undefined;
+  }
+  if (containsAnySecret(normalized)) {
+    return undefined;
+  }
+  return normalized
+    .replace(/\(/g, '%28')
+    .replace(/\)/g, '%29')
+    .replace(/"/g, '%22')
+    .replace(/\s/g, '%20');
+}
+
+/**
+ * Infers a structured `VetoReasonTag` from a free-text veto reason using
+ * boundary-safe keyword matching (defaulting to `'skip_only'`).
+ */
+export function inferVetoReasonTagFromText(reason: string): VetoReasonTag {
+  if (typeof reason !== 'string') return 'skip_only';
+  const normalized = reason.normalize('NFKC').trim();
+  if (!normalized || normalized === REDACTED_TEXT) {
+    return 'skip_only';
+  }
+  for (const rule of VETO_REASON_RULES) {
+    if (rule.pattern.test(normalized)) {
+      return rule.tag;
+    }
+  }
+  return 'skip_only';
+}
+
+/**
+ * Parses a concise single-line IM / mobile remote short-command from an already
+ * mention-stripped `cleanedPrompt`. Rejects multi-line or multi-sentence prose.
+ */
+export function parseMobileRemoteCommand(
+  cleanedPrompt: string,
+): MobileRemoteCommand | null {
+  if (typeof cleanedPrompt !== 'string') return null;
+  const trimmed = cleanedPrompt.trim();
+  if (!trimmed || REMOTE_LINE_BREAK_RE.test(trimmed)) {
+    return null;
+  }
+
+  // `veto` allows sanitizing embedded control chars inside its reason text.
+  const vetoHead = trimmed.match(REMOTE_VETO_HEAD_RE);
+  if (vetoHead) {
+    const rest = trimmed.slice(vetoHead[0].length).trim();
+    if (!rest) {
+      return { kind: 'veto_action', reason: '', reasonTag: 'skip_only' };
+    }
+
+    const wsIdx = rest.search(/[ \t]+/);
+    const firstToken = wsIdx >= 0 ? rest.slice(0, wsIdx) : rest;
+    const afterFirst = wsIdx >= 0 ? rest.slice(wsIdx).trim() : '';
+
+    let vetoId: string | undefined;
+    let rawReason = rest;
+
+    if (!containsAnySecret(firstToken)) {
+      const hashMatch = firstToken.match(REMOTE_HASH_ID_RE);
+      if (hashMatch && !containsAnySecret(hashMatch[1])) {
+        vetoId = hashMatch[1];
+        rawReason = afterFirst;
+      } else if (REMOTE_VETO_PREFIX_ID_RE.test(firstToken)) {
+        vetoId = firstToken;
+        rawReason = afterFirst;
+      }
+    }
+
+    if (rawReason && REMOTE_MULTI_SENTENCE_RE.test(rawReason)) {
+      return null;
+    }
+
+    let reason = '';
+    if (rawReason.length > 0) {
+      if (containsAnySecret(rawReason)) {
+        reason = REDACTED_TEXT;
+      } else {
+        const cleaned = sanitizeRemoteSingleLine(rawReason, MAX_REMOTE_VETO_REASON_CHARS);
+        reason = containsAnySecret(cleaned) ? REDACTED_TEXT : cleaned;
+      }
+    }
+
+    const reasonTag: VetoReasonTag =
+      reason === REDACTED_TEXT ? 'skip_only' : inferVetoReasonTagFromText(reason);
+
+    return {
+      kind: 'veto_action',
+      ...(vetoId !== undefined ? { vetoId } : {}),
+      reason,
+      reasonTag,
+    };
+  }
+
+  // All remaining strict short commands forbid non-whitespace control characters.
+  if (REMOTE_NON_WS_CONTROL_TEST_RE.test(trimmed)) {
+    return null;
+  }
+
+  if (REMOTE_KETCHUP_RE.test(trimmed)) {
+    return { kind: 'ketchup' };
+  }
+
+  const approveMatch = trimmed.match(REMOTE_APPROVE_RE);
+  if (approveMatch) {
+    const hasHashPrefix = approveMatch[1] === '#' || approveMatch[2] === '#';
+    const vetoId = approveMatch[3];
+    if (vetoId !== undefined && !isValidApproveVetoIdToken(vetoId, hasHashPrefix)) {
+      return null;
+    }
+    return {
+      kind: 'approve_veto',
+      ...(vetoId !== undefined ? { vetoId } : {}),
+    };
+  }
+
+  const babysitRepoMatch = trimmed.match(REMOTE_BABYSIT_WITH_REPO_RE);
+  if (babysitRepoMatch) {
+    const repo = babysitRepoMatch[1];
+    const prNumber = parseBoundedPrNumber(babysitRepoMatch[2]);
+    if (!isSafeRepoSlug(repo) || prNumber === null) {
+      return null;
+    }
+    return { kind: 'babysit_pr', prNumber, repo };
+  }
+
+  const babysitSimpleMatch =
+    trimmed.match(REMOTE_BABYSIT_EN_RE) ??
+    trimmed.match(REMOTE_BABYSIT_ZH_HOLD_RE) ??
+    trimmed.match(REMOTE_BABYSIT_ZH_SHORT_RE);
+  if (babysitSimpleMatch) {
+    const prNumber = parseBoundedPrNumber(babysitSimpleMatch[1]);
+    if (prNumber === null) {
+      return null;
+    }
+    return { kind: 'babysit_pr', prNumber };
+  }
+
+  return null;
+}
+
+/**
+ * Fail-closed authorization gate for mobile / IM remote Bot commands.
+ * Returns `true` ONLY when non-empty `senderUserId` exactly matches non-empty
+ * `selfUserId` or an entry in `allowedOperatorIds` (trimmed).
+ */
+export function isAuthorizedRemoteOperator(
+  input: AuthorizedRemoteOperatorInput,
+): boolean {
+  if (!input || typeof input.senderUserId !== 'string') {
+    return false;
+  }
+  const sender = input.senderUserId.trim();
+  if (!sender) {
+    return false;
+  }
+
+  if (typeof input.selfUserId === 'string') {
+    const self = input.selfUserId.trim();
+    if (self && sender === self) {
+      return true;
+    }
+  }
+
+  if (Array.isArray(input.allowedOperatorIds)) {
+    for (const candidate of input.allowedOperatorIds) {
+      if (typeof candidate === 'string') {
+        const trimmed = candidate.trim();
+        if (trimmed && trimmed === sender) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Formats a concise plain-words Chinese Markdown Ketchup digest for Rocket.Chat
+ * rooms with `ok <id>` / `veto <id> <原因>` reply hints and secret redaction.
+ */
+export function formatRoomKetchupDigestMarkdown(
+  input: RoomKetchupDigestInput,
+): string {
+  const calls = clampNonNegativeCount(input?.calls);
+  const vetos = clampNonNegativeCount(input?.vetos);
+  const running = clampNonNegativeCount(input?.running);
+  const shipped = clampNonNegativeCount(input?.shipped);
+  const rawItems = Array.isArray(input?.topItems) ? input.topItems : [];
+
+  const header = `**今日简报** · 待拍板 ${calls} · 倒计时 ${vetos} · 进行中 ${running} · 已完成 ${shipped}`;
+  if (rawItems.length === 0) {
+    return `${header}\n\n当前没有需要立刻处理的事项。`;
+  }
+
+  const lines: string[] = [header, ''];
+  const items = rawItems.slice(0, MAX_DIGEST_ITEMS);
+  let hasAnyVetoItem = false;
+  let hasAnyReversibleVeto = false;
+  let firstApproveAndVetoToken: string | undefined;
+  let firstVetoOnlyToken: string | undefined;
+
+  for (const item of items) {
+    if (!item) continue;
+    const safeId = sanitizeSafeCommandId(item.id);
+    const isVetoItem =
+      item.isVeto === true ||
+      (item.isVeto !== false &&
+        (item.isCountdown === true ||
+          (safeId !== undefined && REMOTE_VETO_PREFIX_ID_RE.test(safeId))));
+    if (isVetoItem) {
+      hasAnyVetoItem = true;
+      if (!item.isIrreversible) {
+        hasAnyReversibleVeto = true;
+      }
+      const hintToken = safeId ? formatRemoteReplyHintToken(safeId) : undefined;
+      if (hintToken) {
+        if (
+          !item.isIrreversible &&
+          !firstApproveAndVetoToken &&
+          canUseForApproveHint(hintToken)
+        ) {
+          firstApproveAndVetoToken = hintToken;
+        }
+        if (!firstVetoOnlyToken) {
+          firstVetoOnlyToken = hintToken;
+        }
+      }
+    }
+    const safeTitle =
+      sanitizeAndRedactSingleLine(item.title, MAX_DIGEST_TITLE_CHARS) || '未命名事项';
+    const safeCountdown = sanitizeAndRedactSingleLine(
+      item.countdownLabel,
+      MAX_DIGEST_LABEL_CHARS,
+    );
+    const safeRisk = sanitizeAndRedactSingleLine(item.riskHint, MAX_DIGEST_RISK_CHARS);
+
+    let badge = '待确认';
+    if (item.isIrreversible) {
+      badge =
+        item.isCountdown && safeCountdown ? `需拍板 · ${safeCountdown}` : '需拍板';
+    } else if (item.isCountdown) {
+      badge = safeCountdown ? `倒计时 ${safeCountdown}` : '倒计时';
+    }
+
+    const idPart = safeId ? ` (\`${safeId}\`)` : '';
+    const riskPart = safeRisk ? ` — ${safeRisk}` : '';
+    lines.push(`- [${badge}] **${safeTitle}**${idPart}${riskPart}`);
+  }
+
+  let replyHintLine: string | undefined;
+  if (firstApproveAndVetoToken) {
+    replyHintLine = `快捷回复：\`ok <id>\` 批准执行，\`veto <id> <原因>\` 叫停（例如：\`ok ${firstApproveAndVetoToken}\` 或 \`veto ${firstApproveAndVetoToken} 范围太大\`）。`;
+  } else if (firstVetoOnlyToken) {
+    replyHintLine = hasAnyReversibleVeto
+      ? `快捷回复：\`ok <id>\` 批准执行，\`veto <id> <原因>\` 叫停（例如：\`veto ${firstVetoOnlyToken} 范围太大\`）。`
+      : `快捷回复：\`veto <id> <原因>\` 叫停（例如：\`veto ${firstVetoOnlyToken} 范围太大\`；不可逆动作需在桌面端批准）。`;
+  } else if (hasAnyVetoItem) {
+    replyHintLine = hasAnyReversibleVeto
+      ? '快捷回复：`ok <id>` 批准执行，`veto <id> <原因>` 叫停。'
+      : '快捷回复：`veto <id> <原因>` 叫停（不可逆动作需在桌面端批准）。';
+  }
+
+  if (replyHintLine) {
+    lines.push('');
+    lines.push(replyHintLine);
+  }
+
+  const out = lines.join('\n');
+  if (containsAnySecret(out)) {
+    return hasAnyVetoItem
+      ? `${header}\n\n${REDACTED_TEXT}\n\n${hasAnyReversibleVeto ? '快捷回复：`ok <id>` 批准执行，`veto <id> <原因>` 叫停。' : '快捷回复：`veto <id> <原因>` 叫停（不可逆动作需在桌面端批准）。'}`
+      : `${header}\n\n${REDACTED_TEXT}`;
+  }
+  return out;
+}
+
+/**
+ * Formats a concise secret-redacted Chinese Markdown delivery card for posting
+ * into a bound Rocket.Chat room, keeping only validated safe `http(s):` links.
+ */
+export function formatRoomDeliveryCardMarkdown(
+  input: RoomDeliveryCardInput,
+): string {
+  const safeBotName =
+    sanitizeAndRedactSingleLine(input?.botName, MAX_DELIVERY_BOT_NAME_CHARS) || 'Bot';
+  const safeTitle =
+    sanitizeAndRedactSingleLine(input?.title, MAX_DELIVERY_TITLE_CHARS) || '任务交付';
+  const safeSummary = sanitizeAndRedactMultiline(
+    input?.summary,
+    MAX_DELIVERY_SUMMARY_CHARS,
+  );
+  const safeReviewer = sanitizeAndRedactSingleLine(
+    input?.reviewerLabel,
+    MAX_DELIVERY_REVIEWER_CHARS,
+  );
+  const safeVetoId = sanitizeSafeCommandId(input?.vetoId);
+  const safeCountdown = sanitizeAndRedactSingleLine(
+    input?.countdownLabel,
+    MAX_DIGEST_LABEL_CHARS,
+  );
+  const safeLink = pickSafeMarkdownLinkUrl(input?.linkUrl);
+
+  const diffFiles = readOptionalNonNegativeInt(input?.diffFiles);
+  const diffAdded = readOptionalNonNegativeInt(input?.diffAdded);
+  const diffRemoved = readOptionalNonNegativeInt(input?.diffRemoved);
+
+  const lines: string[] = [`**${safeBotName} · 交付更新**：${safeTitle}`];
+  if (safeSummary) {
+    lines.push(safeSummary);
+  }
+
+  const metaParts: string[] = [];
+  const diffTokens: string[] = [];
+  if (diffFiles !== undefined) diffTokens.push(`${diffFiles} 个文件`);
+  if (diffAdded !== undefined) diffTokens.push(`+${diffAdded}`);
+  if (diffRemoved !== undefined) diffTokens.push(`-${diffRemoved}`);
+  if (diffTokens.length > 0) {
+    metaParts.push(`变更：${diffTokens.join(' ')}`);
+  }
+  if (safeReviewer) {
+    metaParts.push(`复核：${safeReviewer}`);
+  }
+  if (metaParts.length > 0) {
+    lines.push(metaParts.join(' · '));
+  }
+
+  const vetoHintToken = safeVetoId ? formatRemoteReplyHintToken(safeVetoId) : undefined;
+  if (vetoHintToken) {
+    const countdownPart = safeCountdown ? `（${safeCountdown}）` : '';
+    lines.push(
+      canUseForApproveHint(vetoHintToken)
+        ? `倒计时${countdownPart}：回复 \`ok ${vetoHintToken}\` 立即执行，或 \`veto ${vetoHintToken} <原因>\` 叫停。`
+        : `倒计时${countdownPart}：回复 \`veto ${vetoHintToken} <原因>\` 叫停。`,
+    );
+  } else if (safeCountdown) {
+    lines.push(`倒计时：${safeCountdown}`);
+  }
+
+  if (safeLink) {
+    lines.push(`详情：[查看链接](${safeLink})`);
+  }
+
+  const out = lines.join('\n');
+  return containsAnySecret(out)
+    ? `**${safeBotName} · 交付更新**：${REDACTED_TEXT}`
+    : out;
 }

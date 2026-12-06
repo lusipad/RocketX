@@ -623,7 +623,20 @@ export function buildBotSessionPreamble(input: BuildBotSessionPreambleInput): st
     '</rocketx_bot_worker_protocol>',
   ];
 
-  const sections: string[] = [identityLines.join('\n'), protocolLines.join('\n')];
+  const structuredCardLines = [
+    '<rocketx_structured_cards>',
+    'When replying in RocketX chat, you may emit closed ```rocketx-card JSON blocks from this closed set only: `interview`, `confirm`, `secret_request`, `veto`, `delivery` (max 6 per message).',
+    'Use `interview` for 1-2 quick multiple-choice clarifications, `confirm` to restate goal/predicate before acting, `veto` for countdown actions, and `delivery` for verified outcome summaries.',
+    'Keep each card concise, strictly valid JSON, and free of embedded secrets; place normal prose outside the fenced block.',
+    'Credential Rule: NEVER ask the user to paste plaintext API keys, passwords, tokens, or private keys in chat — ALWAYS emit a `secret_request` card (`kind`, `id`, `label`, `connector`, `field`) so RocketX writes the credential directly to the local vault without entering chat history or memory.',
+    '</rocketx_structured_cards>',
+  ];
+
+  const sections: string[] = [
+    identityLines.join('\n'),
+    protocolLines.join('\n'),
+    structuredCardLines.join('\n'),
+  ];
 
   if (workers) {
     const fencedWorkers = escapeClosingTag(

@@ -256,6 +256,7 @@ const DSM_FORBIDDEN_RULES = [
       'lib/botLookAround.ts',
       'lib/botProfiles.ts',
       'lib/botRoomRouter.ts',
+      'lib/botStructuredCards.ts',
       'lib/botTrustLadder.ts',
       'lib/botWakeupRouter.ts',
       'lib/butlerMemoryMarkdown.ts',

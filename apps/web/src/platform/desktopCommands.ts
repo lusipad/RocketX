@@ -2471,6 +2471,55 @@ export async function importButlerBotPackage(
   });
 }
 
+export interface BotSecretMetadata {
+  connector: string;
+  field: string;
+  maskedPreview: string;
+  sha256Prefix: string;
+  updatedAt: number;
+}
+
+export async function setButlerBotSecret(input: {
+  accountScope: string;
+  botId: string;
+  connector: string;
+  field: string;
+  value: string;
+}): Promise<BotSecretMetadata> {
+  return invoke<BotSecretMetadata>('butler_bot_secret_set', {
+    accountScope: input.accountScope,
+    botId: input.botId,
+    connector: input.connector,
+    field: input.field,
+    value: input.value,
+  });
+}
+
+export async function listButlerBotSecrets(
+  accountScope: string,
+  botId: string,
+): Promise<BotSecretMetadata[]> {
+  const res = await invoke<BotSecretMetadata[] | null>('butler_bot_secret_list', {
+    accountScope,
+    botId,
+  });
+  return Array.isArray(res) ? res : [];
+}
+
+export async function deleteButlerBotSecret(input: {
+  accountScope: string;
+  botId: string;
+  connector: string;
+  field: string;
+}): Promise<boolean> {
+  return invoke<boolean>('butler_bot_secret_delete', {
+    accountScope: input.accountScope,
+    botId: input.botId,
+    connector: input.connector,
+    field: input.field,
+  });
+}
+
 export async function getButlerBotBridgeConfig(
   accountScope: string,
   botId?: string | null,

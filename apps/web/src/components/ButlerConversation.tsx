@@ -73,6 +73,8 @@ import { useBotProfiles } from '../stores/botProfiles';
 import { useButlerCognition } from '../stores/butlerCognition';
 import { resolveButlerAccountScope, useButlerMemory, type ButlerMemoryEntry } from '../stores/butlerMemory';
 import BotUpNextStrip from './BotUpNextStrip';
+import { BotAssistantMessageBody, BotCardReplyContext } from './BotStructuredMessageCards';
+import { extractStructuredCardsFromMessage } from '../lib/botStructuredCards';
 import { parseDelegationEvent, type ParsedDelegationEvent } from '../agent/chiefOfStaff';
 import {
   extractMemoryCandidates,
@@ -116,15 +118,9 @@ import CodexImagePicker, {
 } from './CodexImagePicker';
 
 function ConversationMessage({
-  entry,
-  renderLink,
-  progressive = false,
-  streaming = false,
+  entry, renderLink, progressive = false, streaming = false,
 }: {
-  entry: CodexWorkspaceMessage;
-  renderLink: MarkdownLinkRenderer;
-  progressive?: boolean;
-  streaming?: boolean;
+  entry: CodexWorkspaceMessage; renderLink: MarkdownLinkRenderer; progressive?: boolean; streaming?: boolean;
 }) {
   const t = useT();
   const workspaceRoot = useCodexWorkspace((state) => state.workspaceRoot);
@@ -178,6 +174,11 @@ function ConversationMessage({
     }
   };
 
+  const extractedCards = useMemo(
+    () => (isAssistant && !streaming && !entry.pending && entry.text.includes('```') ? extractStructuredCardsFromMessage(entry.text) : null),
+    [entry.pending, entry.text, isAssistant, streaming],
+  );
+  const hasStructuredCards = Boolean(extractedCards && (extractedCards.cards.length > 0 || extractedCards.rejectedSecretCount > 0));
   const hasUserMeta = !isAssistant && (parsedUser.isPlanMode || parsedUser.recalledCount > 0);
   const modelTag = selectedModel
     ? selectedModel.replace(/^(deepseek|anthropic|openai|google|ollama)\//i, '')
@@ -225,9 +226,11 @@ function ConversationMessage({
       <div className="butler-conversation-markdown">
         {entry.text
           ? isAssistant
-            ? progressive
-              ? <StableStreamingMarkdown text={entry.text} renderLink={renderLink} />
-              : renderMarkdownDoc(entry.text, undefined, renderLink)
+            ? !hasStructuredCards
+              ? progressive
+                ? <StableStreamingMarkdown text={entry.text} renderLink={renderLink} />
+                : renderMarkdownDoc(entry.text, undefined, renderLink)
+              : <BotAssistantMessageBody text={entry.text} streaming={false} extracted={extractedCards} renderProse={(prose) => renderMarkdownDoc(prose, undefined, renderLink)} />
             : parsedUser.cleanText
           : null}
         <CodexImageAttachments attachments={entry.attachments} />
@@ -1080,6 +1083,9 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
     />
   );
 
+  const handleCardDraft = (draftText: string) => { setInput(draftText); requestAnimationFrame(() => textareaRef.current?.focus()); };
+  const handleCardReply = (replyText: string): boolean => { if (canCompose) { void submit(replyText); return true; } handleCardDraft(replyText); return false; };
+
   return (
     <div className={`butler-conversation-layout codex-native-workspace${butlerSidebarCollapsed ? ' sidebar-collapsed' : ''}${portalOpen && (!diffOpen || splitDiffDocked) ? ' has-portal' : ''} ${embedded ? 'bg-transparent' : 'bg-surface'}`}>
       {!butlerSidebarCollapsed ? <ButlerConversationHistory /> : null}
@@ -1351,6 +1357,7 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
               </div>
             </div>
           ) : (
+            <BotCardReplyContext.Provider value={{ accountScope: botAccountScope, botId: activeBotId, onSendReply: handleCardReply, onDraftReply: handleCardDraft }}>
             <div className="codex-native-transcript-inner space-y-4 py-6">
               {status === 'connecting' || status === 'idle' || status === 'unavailable' ? (
                 <div role={status === 'unavailable' ? 'alert' : 'status'} className="rounded-lg border border-line bg-surface-2 p-3 text-xs text-ink-2">
@@ -1422,13 +1429,7 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
                 : <InputCard key={request.id} request={request} />)}
 
               {activeAssistantMessage ? (
-                <ConversationMessage
-                  key="active-assistant"
-                  entry={activeAssistantMessage}
-                  renderLink={renderArtifactLink}
-                  progressive
-                  streaming={Boolean(streamingText)}
-                />
+                <ConversationMessage key="active-assistant" entry={activeAssistantMessage} renderLink={renderArtifactLink} progressive streaming={Boolean(streamingText)} />
               ) : null}
 
               {queuedMessages.length > 0 ? (
@@ -1443,6 +1444,7 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
                 ? <div className="codex-native-inline-error" role="alert">{error}</div>
                 : null}
             </div>
+            </BotCardReplyContext.Provider>
           )}
         </main>
 

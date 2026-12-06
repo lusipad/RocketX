@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fmt::Write as _,
     fs::{self, OpenOptions},
     io::Write as _,
@@ -11,6 +11,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::Manager;
+use zeroize::Zeroize;
 
 const BOTS_ROOT_DIR: &str = "bots";
 const LEGACY_MEMORY_MIRROR_ROOT: &str = "butler_memory_markdown";
@@ -22,6 +23,7 @@ const MEMORY_TOPICS_DIR: &str = "memory";
 const SKILLS_DIR: &str = "skills";
 const UNDO_HISTORY_DIR: &str = ".history";
 const UNDO_HISTORY_FILE: &str = "undo.jsonl";
+const SECRETS_DIR: &str = ".secrets";
 const SCOPE_META_FILENAME: &str = ".scope.json";
 
 const MAX_UNDO_REVISIONS: usize = 20;
@@ -29,6 +31,11 @@ const MAX_MARKDOWN_BYTES: usize = 256 * 1024;
 const MAX_UNDO_HISTORY_BYTES: usize = MAX_MARKDOWN_BYTES * 8;
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_SCOPE_META_BYTES: usize = 4 * 1024;
+const MAX_SECRET_KEY_LEN: usize = 64;
+const MAX_SECRET_VALUE_BYTES: usize = 8192;
+const MAX_SECRET_FIELDS_PER_CONNECTOR: usize = 16;
+const MAX_SECRET_CONNECTORS_PER_BOT: usize = 32;
+const MAX_SECRET_FILE_BYTES: usize = 512 * 1024;
 const MAX_SLUG_LEN: usize = 48;
 const MAX_NAME_LEN: usize = 80;
 const MAX_PURPOSE_LEN: usize = 512;
@@ -240,6 +247,38 @@ struct BotUndoRevisionRecord {
     reason: String,
     soul_content: String,
     memory_content: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BotSecretMetadata {
+    pub connector: String,
+    pub field: String,
+    pub masked_preview: String,
+    pub sha256_prefix: String,
+    pub updated_at: i64,
+}
+
+// Intentionally omits `Debug` so plaintext secret values can never be logged via `{:?}`.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BotSecretStoredField {
+    value: String,
+    updated_at: i64,
+    sha256_prefix: String,
+}
+
+impl Drop for BotSecretStoredField {
+    fn drop(&mut self) {
+        self.value.zeroize();
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BotSecretConnectorFile {
+    #[serde(default)]
+    fields: BTreeMap<String, BotSecretStoredField>,
 }
 
 fn now_epoch_ms() -> i64 {
@@ -2166,6 +2205,391 @@ pub(crate) fn import_bot_package_in_root(
     Ok(profile)
 }
 
+// ---- Per-Bot Secret Vault (<bot_home>/.secrets/<connector>.json) ----
+
+fn validate_secret_identifier<'a>(
+    raw: &'a str,
+    label: &str,
+    check_reserved_filename: bool,
+) -> Result<&'a str, String> {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_SECRET_KEY_LEN {
+        return Err(format!(
+            "{label} 名称长度必须在 1 到 {MAX_SECRET_KEY_LEN} 个字符之间"
+        ));
+    }
+    if !matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9') {
+        return Err(format!("{label} 名称必须以小写英文字母或数字开头"));
+    }
+    if !bytes
+        .iter()
+        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+    {
+        return Err(format!(
+            "{label} 名称仅允许小写英文字母、数字、下划线和连字符"
+        ));
+    }
+    if check_reserved_filename && is_windows_reserved_name(raw) {
+        return Err(format!("{label} 名称使用了系统保留字"));
+    }
+    Ok(raw)
+}
+
+fn validate_secret_value(raw: &str) -> Result<&str, String> {
+    if raw.len() > MAX_SECRET_VALUE_BYTES {
+        return Err(format!(
+            "密钥值超出最大长度（{MAX_SECRET_VALUE_BYTES} 字节）"
+        ));
+    }
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || raw
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+    {
+        return Err("密钥值不能包含控制字符或换行".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("密钥值不能为空".to_string());
+    }
+    Ok(trimmed)
+}
+
+fn mask_secret_preview(value: &str) -> String {
+    let char_len = value.chars().count();
+    let tail_len = if char_len <= 6 {
+        0
+    } else if char_len <= 8 {
+        2
+    } else {
+        4
+    };
+    if tail_len == 0 {
+        return "••••".to_string();
+    }
+    let mut out = String::from("••••");
+    for ch in value.chars().skip(char_len - tail_len) {
+        out.push(ch);
+    }
+    out
+}
+
+fn secret_sha256_prefix(value: &str) -> String {
+    let digest = Sha256::digest(value.as_bytes());
+    let mut hex = String::with_capacity(8);
+    for b in &digest[..4] {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn is_valid_sha256_prefix(prefix: &str) -> bool {
+    prefix.len() == 8
+        && prefix
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn inspect_existing_secrets_dir(bot_dir: &Path) -> Result<Option<PathBuf>, String> {
+    reject_symlink_dir(bot_dir, "Bot Home 目录")?;
+    let target = bot_dir.join(SECRETS_DIR);
+    match fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err("拒绝通过符号链接访问 .secrets 目录".to_string());
+            }
+            if !meta.file_type().is_dir() {
+                return Err(".secrets 路径不是有效目录".to_string());
+            }
+            Ok(Some(target))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("检查 .secrets 目录失败：{err}")),
+    }
+}
+
+fn ensure_safe_secrets_dir(bot_dir: &Path) -> Result<PathBuf, String> {
+    if let Some(existing) = inspect_existing_secrets_dir(bot_dir)? {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = fs::symlink_metadata(&existing)
+                .map_err(|e| format!("检查 .secrets 目录权限失败：{e}"))?;
+            if is_symlink_or_reparse(&meta) {
+                return Err("拒绝通过符号链接访问 .secrets 目录".to_string());
+            }
+            if meta.permissions().mode() & 0o077 != 0 {
+                fs::set_permissions(&existing, fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("无法收敛 .secrets 目录权限：{e}"))?;
+            }
+        }
+        return Ok(existing);
+    }
+
+    let target = bot_dir.join(SECRETS_DIR);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&target)
+            .map_err(|e| format!("无法创建 .secrets 目录：{e}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(&target).map_err(|e| format!("无法创建 .secrets 目录：{e}"))?;
+    }
+    reject_symlink_dir(&target, ".secrets 目录")?;
+    Ok(target)
+}
+
+fn count_secret_connectors(secrets_dir: &Path) -> Result<usize, String> {
+    reject_symlink_dir(secrets_dir, ".secrets 目录")?;
+    let entries = fs::read_dir(secrets_dir).map_err(|e| format!("读取 .secrets 目录失败：{e}"))?;
+    let mut count = 0usize;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("遍历 .secrets 目录失败：{e}"))?;
+        let path = entry.path();
+        let meta =
+            fs::symlink_metadata(&path).map_err(|e| format!("检查 Bot 密钥文件元数据失败：{e}"))?;
+        if is_symlink_or_reparse(&meta) {
+            return Err("拒绝通过符号链接访问 Bot 密钥文件".to_string());
+        }
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if name.to_ascii_lowercase().ends_with(".json") {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn read_secret_connector_file(
+    path: &Path,
+    connector: &str,
+) -> Result<Option<BotSecretConnectorFile>, String> {
+    let Some(mut raw) = read_safe_text_file(path, MAX_SECRET_FILE_BYTES, "Bot 密钥文件")?
+    else {
+        return Ok(None);
+    };
+    // Never include serde_json error details to avoid leaking secret fragments.
+    let parsed = serde_json::from_str::<BotSecretConnectorFile>(&raw)
+        .map_err(|_| format!("解析 Bot 密钥文件失败：{connector}"));
+    raw.zeroize();
+    parsed.map(Some)
+}
+
+fn write_secret_connector_file(
+    path: &Path,
+    connector: &str,
+    doc: &BotSecretConnectorFile,
+) -> Result<(), String> {
+    // Never include serde_json error details to avoid leaking secret fragments.
+    let mut bytes = serde_json::to_vec_pretty(doc)
+        .map_err(|_| format!("序列化 Bot 密钥文件失败：{connector}"))?;
+    let res = atomic_write_bytes(path, &bytes, MAX_SECRET_FILE_BYTES, "Bot 密钥文件");
+    bytes.zeroize();
+    res
+}
+
+pub(crate) fn set_bot_secret_in_root(
+    base_dir: &Path,
+    account_scope: &str,
+    bot_id: &str,
+    connector: &str,
+    field: &str,
+    value: &str,
+) -> Result<BotSecretMetadata, String> {
+    let target_id = validate_bot_id(bot_id)?;
+    let connector = validate_secret_identifier(connector, "连接器", true)?;
+    let field = validate_secret_identifier(field, "密钥字段", false)?;
+    let trimmed_value = validate_secret_value(value)?;
+
+    let _guard = registry_lock()
+        .lock()
+        .map_err(|_| "Bot 注册表锁不可用".to_string())?;
+    let Some((bot_dir, _profile)) = find_bot_by_id_locked(base_dir, account_scope, target_id)?
+    else {
+        return Err(format!("未找到指定的 Bot：{target_id}"));
+    };
+    let secrets_dir = ensure_safe_secrets_dir(&bot_dir)?;
+    let file_path = secrets_dir.join(format!("{connector}.json"));
+    reject_symlink_file(&file_path, "Bot 密钥文件")?;
+
+    let is_new_connector = match fs::symlink_metadata(&file_path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err("拒绝读写符号链接形式的 Bot 密钥文件".to_string());
+            }
+            if !meta.file_type().is_file() {
+                return Err("Bot 密钥文件路径不是普通文件".to_string());
+            }
+            false
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(err) => return Err(format!("检查 Bot 密钥文件失败：{err}")),
+    };
+    if is_new_connector && count_secret_connectors(&secrets_dir)? >= MAX_SECRET_CONNECTORS_PER_BOT {
+        return Err(format!(
+            "单个 Bot 最多支持 {MAX_SECRET_CONNECTORS_PER_BOT} 个密钥连接器"
+        ));
+    }
+
+    let mut doc = read_secret_connector_file(&file_path, connector)?.unwrap_or_default();
+    if !doc.fields.contains_key(field) && doc.fields.len() >= MAX_SECRET_FIELDS_PER_CONNECTOR {
+        return Err(format!(
+            "单个连接器最多支持 {MAX_SECRET_FIELDS_PER_CONNECTOR} 个密钥字段"
+        ));
+    }
+
+    let updated_at = now_epoch_ms();
+    let sha256_prefix = secret_sha256_prefix(trimmed_value);
+    let masked_preview = mask_secret_preview(trimmed_value);
+    doc.fields.insert(
+        field.to_string(),
+        BotSecretStoredField {
+            value: trimmed_value.to_string(),
+            updated_at,
+            sha256_prefix: sha256_prefix.clone(),
+        },
+    );
+    write_secret_connector_file(&file_path, connector, &doc)?;
+
+    Ok(BotSecretMetadata {
+        connector: connector.to_string(),
+        field: field.to_string(),
+        masked_preview,
+        sha256_prefix,
+        updated_at,
+    })
+}
+
+pub(crate) fn list_bot_secrets_in_root(
+    base_dir: &Path,
+    account_scope: &str,
+    bot_id: &str,
+) -> Result<Vec<BotSecretMetadata>, String> {
+    let target_id = validate_bot_id(bot_id)?;
+
+    let _guard = registry_lock()
+        .lock()
+        .map_err(|_| "Bot 注册表锁不可用".to_string())?;
+    let Some((bot_dir, _profile)) = find_bot_by_id_locked(base_dir, account_scope, target_id)?
+    else {
+        return Err(format!("未找到指定的 Bot：{target_id}"));
+    };
+    let Some(secrets_dir) = inspect_existing_secrets_dir(&bot_dir)? else {
+        return Ok(Vec::new());
+    };
+
+    let entries = fs::read_dir(&secrets_dir).map_err(|e| format!("读取 .secrets 目录失败：{e}"))?;
+    let mut items = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("遍历 .secrets 目录失败：{e}"))?;
+        let path = entry.path();
+        let meta =
+            fs::symlink_metadata(&path).map_err(|e| format!("检查 Bot 密钥文件元数据失败：{e}"))?;
+        if is_symlink_or_reparse(&meta) {
+            return Err("拒绝通过符号链接访问 Bot 密钥文件".to_string());
+        }
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let Some(stem) = name.strip_suffix(".json") else {
+            continue;
+        };
+        let Ok(connector) = validate_secret_identifier(stem, "连接器", true) else {
+            continue;
+        };
+        let Some(doc) = read_secret_connector_file(&path, connector)? else {
+            continue;
+        };
+        for (field_key, stored) in &doc.fields {
+            let Ok(valid_field) = validate_secret_identifier(field_key, "密钥字段", false)
+            else {
+                continue;
+            };
+            let sha256_prefix = if is_valid_sha256_prefix(&stored.sha256_prefix) {
+                stored.sha256_prefix.clone()
+            } else {
+                secret_sha256_prefix(&stored.value)
+            };
+            items.push(BotSecretMetadata {
+                connector: connector.to_string(),
+                field: valid_field.to_string(),
+                masked_preview: mask_secret_preview(&stored.value),
+                sha256_prefix,
+                updated_at: stored.updated_at,
+            });
+        }
+    }
+
+    items.sort_by(|a, b| {
+        a.connector
+            .cmp(&b.connector)
+            .then_with(|| a.field.cmp(&b.field))
+    });
+    Ok(items)
+}
+
+pub(crate) fn delete_bot_secret_in_root(
+    base_dir: &Path,
+    account_scope: &str,
+    bot_id: &str,
+    connector: &str,
+    field: &str,
+) -> Result<bool, String> {
+    let target_id = validate_bot_id(bot_id)?;
+    let connector = validate_secret_identifier(connector, "连接器", true)?;
+    let field = validate_secret_identifier(field, "密钥字段", false)?;
+
+    let _guard = registry_lock()
+        .lock()
+        .map_err(|_| "Bot 注册表锁不可用".to_string())?;
+    let Some((bot_dir, _profile)) = find_bot_by_id_locked(base_dir, account_scope, target_id)?
+    else {
+        return Err(format!("未找到指定的 Bot：{target_id}"));
+    };
+    let Some(secrets_dir) = inspect_existing_secrets_dir(&bot_dir)? else {
+        return Ok(false);
+    };
+
+    let file_path = secrets_dir.join(format!("{connector}.json"));
+    reject_symlink_file(&file_path, "Bot 密钥文件")?;
+    let Some(mut doc) = read_secret_connector_file(&file_path, connector)? else {
+        return Ok(false);
+    };
+    if doc.fields.remove(field).is_none() {
+        return Ok(false);
+    }
+
+    if doc.fields.is_empty() {
+        reject_symlink_file(&file_path, "Bot 密钥文件")?;
+        match fs::remove_file(&file_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("删除空密钥文件失败：{err}")),
+        }
+    } else {
+        write_secret_connector_file(&file_path, connector, &doc)?;
+    }
+
+    Ok(true)
+}
+
 // ---- Tauri Command Layer (all filesystem I/O offloaded to spawn_blocking) ----
 
 fn app_base_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -2283,6 +2707,63 @@ pub async fn butler_bot_package_import(
     tauri::async_runtime::spawn_blocking(move || import_bot_package_in_root(&base_dir, input))
         .await
         .map_err(|e| format!("导入 Bot 分享包失败：{e}"))?
+}
+
+#[tauri::command]
+pub async fn butler_bot_secret_set(
+    app: tauri::AppHandle,
+    account_scope: String,
+    bot_id: String,
+    connector: String,
+    field: String,
+    value: String,
+) -> Result<BotSecretMetadata, String> {
+    let base_dir = app_base_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut secret_value = value;
+        let res = set_bot_secret_in_root(
+            &base_dir,
+            &account_scope,
+            &bot_id,
+            &connector,
+            &field,
+            &secret_value,
+        );
+        secret_value.zeroize();
+        res
+    })
+    .await
+    .map_err(|_| "保存 Bot 密钥任务异常终止".to_string())?
+}
+
+#[tauri::command]
+pub async fn butler_bot_secret_list(
+    app: tauri::AppHandle,
+    account_scope: String,
+    bot_id: String,
+) -> Result<Vec<BotSecretMetadata>, String> {
+    let base_dir = app_base_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        list_bot_secrets_in_root(&base_dir, &account_scope, &bot_id)
+    })
+    .await
+    .map_err(|_| "读取 Bot 密钥列表任务异常终止".to_string())?
+}
+
+#[tauri::command]
+pub async fn butler_bot_secret_delete(
+    app: tauri::AppHandle,
+    account_scope: String,
+    bot_id: String,
+    connector: String,
+    field: String,
+) -> Result<bool, String> {
+    let base_dir = app_base_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        delete_bot_secret_in_root(&base_dir, &account_scope, &bot_id, &connector, &field)
+    })
+    .await
+    .map_err(|_| "删除 Bot 密钥任务异常终止".to_string())?
 }
 
 #[cfg(test)]
@@ -3276,5 +3757,513 @@ mod tests {
                 "symlinked .scope.json must be refused"
             );
         }
+    }
+
+    fn create_minimal_test_bot(
+        root: &Path,
+        scope: &str,
+        name: &str,
+        slug: &str,
+    ) -> BotProfileRecord {
+        create_bot_in_root(
+            root,
+            BotCreateInput {
+                account_scope: scope.to_string(),
+                name: name.to_string(),
+                slug: Some(slug.to_string()),
+                purpose: Some("Secret vault test bot".to_string()),
+                avatar_emoji: None,
+                avatar_color: None,
+                engine_kind: None,
+                engine_agent_id: None,
+                model_override: None,
+                permission_mode: None,
+                room_bindings: None,
+                mcp_servers: None,
+                routine_ids: None,
+                linked_workspaces: None,
+                template_id: None,
+                soul_content: Some("# Clean SOUL\n".to_string()),
+                memory_content: Some("# Clean MEMORY\n".to_string()),
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn secret_vault_lifecycle_masks_previews_and_cleans_empty_connector_file() {
+        let tmp = TempRoot::new("secret-lifecycle");
+        let scope = "vault@host";
+        let bot = create_minimal_test_bot(&tmp.0, scope, "Vault Bot", "vault-bot");
+        let bot_dir = PathBuf::from(&bot.home_dir);
+
+        // Set in unsorted order with short (<=6), medium (7..=8), and long (>=9) tokens.
+        let slack_pin =
+            set_bot_secret_in_root(&tmp.0, scope, &bot.id, "slack", "pin_short", "s3cr").unwrap();
+        assert_eq!(slack_pin.masked_preview, "••••");
+
+        let slack_six =
+            set_bot_secret_in_root(&tmp.0, scope, &bot.id, "slack", "pin_six", "123456").unwrap();
+        assert_eq!(slack_six.masked_preview, "••••");
+
+        let slack_eight =
+            set_bot_secret_in_root(&tmp.0, scope, &bot.id, "slack", "code_eight", "ab345678")
+                .unwrap();
+        assert_eq!(slack_eight.masked_preview, "••••78");
+
+        let gh_secret = "ghp_SuperSecretToken9876";
+        let gh_meta = set_bot_secret_in_root(
+            &tmp.0,
+            scope,
+            &bot.id,
+            "github",
+            "access_token",
+            &format!("  {gh_secret}  "),
+        )
+        .unwrap();
+        assert_eq!(gh_meta.connector, "github");
+        assert_eq!(gh_meta.field, "access_token");
+        assert_eq!(gh_meta.masked_preview, "••••9876");
+        assert_eq!(gh_meta.sha256_prefix, secret_sha256_prefix(gh_secret));
+        assert_eq!(gh_meta.sha256_prefix.len(), 8);
+        assert!(is_valid_sha256_prefix(&gh_meta.sha256_prefix));
+
+        // Verify exact on-disk JSON schema under <bot_home>/.secrets/<connector>.json.
+        let secrets_dir = bot_dir.join(SECRETS_DIR);
+        let gh_file = secrets_dir.join("github.json");
+        assert!(gh_file.is_file());
+        let raw_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&gh_file).unwrap()).unwrap();
+        assert_eq!(raw_json["fields"]["access_token"]["value"], gh_secret);
+        assert_eq!(
+            raw_json["fields"]["access_token"]["sha256Prefix"],
+            gh_meta.sha256_prefix
+        );
+        assert_eq!(
+            raw_json["fields"]["access_token"]["updatedAt"],
+            gh_meta.updated_at
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::symlink_metadata(&secrets_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = fs::symlink_metadata(&gh_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        // List returns records sorted strictly by (connector, field) with zero plaintext leakage.
+        let listed = list_bot_secrets_in_root(&tmp.0, scope, &bot.id).unwrap();
+        let keys: Vec<(&str, &str)> = listed
+            .iter()
+            .map(|m| (m.connector.as_str(), m.field.as_str()))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("github", "access_token"),
+                ("slack", "code_eight"),
+                ("slack", "pin_short"),
+                ("slack", "pin_six"),
+            ]
+        );
+        let listed_json = serde_json::to_string(&listed).unwrap();
+        for forbidden in [
+            gh_secret,
+            "ghp_",
+            "SuperSecret",
+            "ab345678",
+            "ab3456",
+            "123456",
+            "s3cr",
+        ] {
+            assert!(
+                !listed_json.contains(forbidden),
+                "metadata list leaked secret material: {forbidden}"
+            );
+        }
+
+        // Update existing field changes preview & hash without adding duplicates.
+        let rotated = set_bot_secret_in_root(
+            &tmp.0,
+            scope,
+            &bot.id,
+            "github",
+            "access_token",
+            "ghp_RotatedBrandNew4321",
+        )
+        .unwrap();
+        assert_eq!(rotated.masked_preview, "••••4321");
+        assert_ne!(rotated.sha256_prefix, gh_meta.sha256_prefix);
+        assert!(rotated.updated_at >= gh_meta.updated_at);
+        assert_eq!(
+            list_bot_secrets_in_root(&tmp.0, scope, &bot.id)
+                .unwrap()
+                .len(),
+            4
+        );
+
+        // Deleting one field of a multi-field connector keeps the file & remaining fields.
+        assert!(delete_bot_secret_in_root(&tmp.0, scope, &bot.id, "slack", "pin_short").unwrap());
+        assert!(secrets_dir.join("slack.json").is_file());
+        assert_eq!(
+            list_bot_secrets_in_root(&tmp.0, scope, &bot.id)
+                .unwrap()
+                .len(),
+            3
+        );
+
+        // Deleting the last field of github removes github.json cleanly.
+        assert!(
+            delete_bot_secret_in_root(&tmp.0, scope, &bot.id, "github", "access_token").unwrap()
+        );
+        assert!(!gh_file.exists());
+    }
+
+    #[test]
+    fn secret_vault_rejects_invalid_identifiers_values_caps_and_symlinks() {
+        let tmp = TempRoot::new("secret-validation");
+        let outside = TempRoot::new("secret-outside");
+        let scope = "strict@host";
+        let bot = create_minimal_test_bot(&tmp.0, scope, "Strict Bot", "strict-bot");
+        let bot_dir = PathBuf::from(&bot.home_dir);
+
+        let too_long_key = "a".repeat(MAX_SECRET_KEY_LEN + 1);
+        for bad_id in [
+            "",
+            ".",
+            "..",
+            "../etc",
+            "..\\etc",
+            "UPPER",
+            "GitHub",
+            "foo/bar",
+            "foo\\bar",
+            "bad\0id",
+            "bad\nid",
+            "bad\tid",
+            " leading",
+            "trailing ",
+            "has space",
+            "-leading-dash",
+            "_leading_under",
+            "has.dot",
+            too_long_key.as_str(),
+        ] {
+            assert!(
+                set_bot_secret_in_root(&tmp.0, scope, &bot.id, bad_id, "token", "valid-token-123")
+                    .is_err(),
+                "expected invalid connector to fail: {bad_id:?}"
+            );
+            assert!(
+                set_bot_secret_in_root(&tmp.0, scope, &bot.id, "github", bad_id, "valid-token-123")
+                    .is_err(),
+                "expected invalid field to fail: {bad_id:?}"
+            );
+            assert!(
+                delete_bot_secret_in_root(&tmp.0, scope, &bot.id, bad_id, "token").is_err(),
+                "expected delete with invalid connector to fail: {bad_id:?}"
+            );
+            assert!(
+                delete_bot_secret_in_root(&tmp.0, scope, &bot.id, "github", bad_id).is_err(),
+                "expected delete with invalid field to fail: {bad_id:?}"
+            );
+        }
+
+        // Windows reserved device names rejected as connector filenames.
+        for reserved in ["con", "prn", "aux", "nul", "com1", "lpt1"] {
+            assert!(
+                set_bot_secret_in_root(
+                    &tmp.0,
+                    scope,
+                    &bot.id,
+                    reserved,
+                    "token",
+                    "valid-token-123"
+                )
+                .is_err(),
+                "expected reserved connector name to fail: {reserved}"
+            );
+        }
+
+        // Invalid values: empty, whitespace-only, NUL/control chars, oversized (>8192 bytes).
+        let oversized = format!("PROBE_OVERSIZED_{}", "x".repeat(MAX_SECRET_VALUE_BYTES));
+        for bad_val in [
+            "",
+            "   ",
+            "PROBE_NUL\0secret",
+            "PROBE_LF\nsecret",
+            "PROBE_CR\rsecret",
+            "PROBE_TAB\tsecret",
+            "PROBE_CTRL\x1fsecret",
+            "PROBE_DEL\x7fsecret",
+            "PROBE_LS\u{2028}secret",
+            oversized.as_str(),
+        ] {
+            let err = set_bot_secret_in_root(&tmp.0, scope, &bot.id, "github", "token", bad_val)
+                .unwrap_err();
+            assert!(
+                !err.contains("PROBE_"),
+                "validation error leaked plaintext secret fragment: {err}"
+            );
+        }
+
+        // Valid max-length value (8192 bytes) and 16-field per connector cap.
+        let exact_max = "v".repeat(MAX_SECRET_VALUE_BYTES);
+        set_bot_secret_in_root(&tmp.0, scope, &bot.id, "conn_0", "f_0", &exact_max).unwrap();
+        for idx in 1..MAX_SECRET_FIELDS_PER_CONNECTOR {
+            set_bot_secret_in_root(
+                &tmp.0,
+                scope,
+                &bot.id,
+                "conn_0",
+                &format!("f_{idx}"),
+                "token-value-12345",
+            )
+            .unwrap();
+        }
+        // Updating an existing field at cap succeeds; adding a 17th fails.
+        set_bot_secret_in_root(&tmp.0, scope, &bot.id, "conn_0", "f_0", "updated-ok-12345")
+            .unwrap();
+        assert!(set_bot_secret_in_root(
+            &tmp.0,
+            scope,
+            &bot.id,
+            "conn_0",
+            "f_overflow",
+            "token-value-12345",
+        )
+        .is_err());
+
+        // 32-connector per Bot cap.
+        for c_idx in 1..MAX_SECRET_CONNECTORS_PER_BOT {
+            set_bot_secret_in_root(
+                &tmp.0,
+                scope,
+                &bot.id,
+                &format!("conn_{c_idx}"),
+                "api_key",
+                "token-value-12345",
+            )
+            .unwrap();
+        }
+        // Updating existing connector at cap succeeds; adding 33rd fails.
+        set_bot_secret_in_root(
+            &tmp.0,
+            scope,
+            &bot.id,
+            "conn_31",
+            "api_key_2",
+            "token-value-67890",
+        )
+        .unwrap();
+        assert!(set_bot_secret_in_root(
+            &tmp.0,
+            scope,
+            &bot.id,
+            "conn_overflow",
+            "api_key",
+            "token-value-12345",
+        )
+        .is_err());
+
+        // Symlink / junction guard on <connector>.json and .secrets/ directory.
+        let secrets_dir = bot_dir.join(SECRETS_DIR);
+        let outside_file = outside.0.join("outside-secret.json");
+        fs::write(&outside_file, r#"{"fields":{}}"#).unwrap();
+        let linked_conn = secrets_dir.join("conn_0.json");
+        fs::remove_file(&linked_conn).unwrap();
+        let linked_file = if create_test_file_link(&outside_file, &linked_conn) {
+            true
+        } else {
+            create_test_dir_link(&outside.0, &linked_conn)
+        };
+        assert!(linked_file, "failed to create test symlink/junction");
+        assert!(list_bot_secrets_in_root(&tmp.0, scope, &bot.id).is_err());
+        assert!(
+            set_bot_secret_in_root(&tmp.0, scope, &bot.id, "conn_0", "f_0", "should-fail-123")
+                .is_err()
+        );
+        assert!(delete_bot_secret_in_root(&tmp.0, scope, &bot.id, "conn_0", "f_0").is_err());
+        let _ = fs::remove_file(&linked_conn).or_else(|_| fs::remove_dir(&linked_conn));
+
+        fs::remove_dir_all(&secrets_dir).unwrap();
+        assert!(
+            create_test_dir_link(&outside.0, &secrets_dir),
+            "failed to create .secrets dir symlink/junction"
+        );
+        assert!(list_bot_secrets_in_root(&tmp.0, scope, &bot.id).is_err());
+        assert!(set_bot_secret_in_root(
+            &tmp.0,
+            scope,
+            &bot.id,
+            "github",
+            "token",
+            "should-fail-123"
+        )
+        .is_err());
+        assert!(delete_bot_secret_in_root(&tmp.0, scope, &bot.id, "github", "token").is_err());
+        let _ = fs::remove_dir(&secrets_dir).or_else(|_| fs::remove_file(&secrets_dir));
+    }
+
+    #[test]
+    fn export_bot_package_excludes_secrets_directory_completely() {
+        let tmp = TempRoot::new("secret-export-exclude");
+        let scope = "export@host";
+        let bot = create_minimal_test_bot(&tmp.0, scope, "Export Bot", "export-bot");
+
+        let custom_meta = set_bot_secret_in_root(
+            &tmp.0,
+            scope,
+            &bot.id,
+            "custom_vault_conn",
+            "opaque_field_xyz",
+            "ultra_unique_vault_payload_99112233",
+        )
+        .unwrap();
+        let gh_meta = set_bot_secret_in_root(
+            &tmp.0,
+            scope,
+            &bot.id,
+            "github_vault_conn",
+            "pat_token",
+            "ghp_1234567890abcdef1234567890abcdef",
+        )
+        .unwrap();
+
+        let exported = export_bot_package_in_root(&tmp.0, scope, &bot.id).unwrap();
+        let exported_json = serde_json::to_string(&exported).unwrap();
+        for forbidden in [
+            ".secrets",
+            "custom_vault_conn",
+            "opaque_field_xyz",
+            "ultra_unique_vault_payload_99112233",
+            "github_vault_conn",
+            "pat_token",
+            "ghp_1234567890abcdef1234567890abcdef",
+            custom_meta.sha256_prefix.as_str(),
+            gh_meta.sha256_prefix.as_str(),
+            "99112233",
+        ] {
+            assert!(
+                !exported_json.contains(forbidden),
+                "exported BotPackageV1 leaked vault content: {forbidden}\n{exported_json}"
+            );
+        }
+
+        // Home snapshot also never reads or exposes .secrets/.
+        let snapshot = read_bot_home_in_root(&tmp.0, scope, &bot.id).unwrap();
+        let snapshot_json = serde_json::to_string(&snapshot).unwrap();
+        assert!(!snapshot_json.contains("ultra_unique_vault_payload_99112233"));
+        assert!(!snapshot_json.contains("custom_vault_conn"));
+    }
+
+    #[test]
+    fn secret_vault_isolates_across_account_scopes() {
+        let tmp = TempRoot::new("secret-scope-iso");
+        let scope_a = "alice@corp.example";
+        let scope_b = "bob@corp.example";
+
+        // Same builtin bot ID across two scopes must remain strictly isolated.
+        let meta_a = set_bot_secret_in_root(
+            &tmp.0,
+            scope_a,
+            BUILTIN_BUTLER_ID,
+            "github",
+            "token",
+            "ghp_AliceOnlyToken1111",
+        )
+        .unwrap();
+        assert_eq!(
+            list_bot_secrets_in_root(&tmp.0, scope_a, BUILTIN_BUTLER_ID).unwrap(),
+            vec![meta_a.clone()]
+        );
+        assert!(list_bot_secrets_in_root(&tmp.0, scope_b, BUILTIN_BUTLER_ID)
+            .unwrap()
+            .is_empty());
+        assert!(
+            !delete_bot_secret_in_root(&tmp.0, scope_b, BUILTIN_BUTLER_ID, "github", "token")
+                .unwrap()
+        );
+        assert_eq!(
+            list_bot_secrets_in_root(&tmp.0, scope_a, BUILTIN_BUTLER_ID).unwrap(),
+            vec![meta_a]
+        );
+
+        // Custom bot created in scope A cannot be accessed from scope B.
+        let bot_a = create_minimal_test_bot(&tmp.0, scope_a, "Alice Bot", "alice-bot");
+        set_bot_secret_in_root(
+            &tmp.0,
+            scope_a,
+            &bot_a.id,
+            "slack",
+            "bot_token",
+            "xoxb-alice-secret-9999",
+        )
+        .unwrap();
+        assert!(list_bot_secrets_in_root(&tmp.0, scope_b, &bot_a.id).is_err());
+        assert!(set_bot_secret_in_root(
+            &tmp.0,
+            scope_b,
+            &bot_a.id,
+            "slack",
+            "bot_token",
+            "xoxb-bob-overwrite-8888",
+        )
+        .is_err());
+        assert!(
+            delete_bot_secret_in_root(&tmp.0, scope_b, &bot_a.id, "slack", "bot_token").is_err()
+        );
+    }
+
+    #[test]
+    fn secret_vault_refuses_missing_bot_and_returns_false_for_missing_field() {
+        let tmp = TempRoot::new("secret-missing");
+        let scope = "missing@host";
+        let missing_id = "bot:does-not-exist";
+
+        assert!(set_bot_secret_in_root(
+            &tmp.0,
+            scope,
+            missing_id,
+            "github",
+            "token",
+            "valid-secret-1234",
+        )
+        .is_err());
+        assert!(list_bot_secrets_in_root(&tmp.0, scope, missing_id).is_err());
+        assert!(delete_bot_secret_in_root(&tmp.0, scope, missing_id, "github", "token").is_err());
+
+        // Existing bot without .secrets/: list returns empty, delete returns Ok(false), neither creates .secrets/.
+        let bot = create_minimal_test_bot(&tmp.0, scope, "Clean Bot", "clean-bot");
+        let secrets_dir = PathBuf::from(&bot.home_dir).join(SECRETS_DIR);
+        assert!(list_bot_secrets_in_root(&tmp.0, scope, &bot.id)
+            .unwrap()
+            .is_empty());
+        assert!(!delete_bot_secret_in_root(&tmp.0, scope, &bot.id, "github", "token").unwrap());
+        assert!(!secrets_dir.exists());
+
+        // Deleting missing field or missing connector returns Ok(false); deleting twice returns Ok(true) then Ok(false).
+        set_bot_secret_in_root(
+            &tmp.0,
+            scope,
+            &bot.id,
+            "github",
+            "token",
+            "valid-secret-567890",
+        )
+        .unwrap();
+        assert!(
+            !delete_bot_secret_in_root(&tmp.0, scope, &bot.id, "github", "nonexistent_field")
+                .unwrap()
+        );
+        assert!(!delete_bot_secret_in_root(&tmp.0, scope, &bot.id, "slack", "token").unwrap());
+        assert!(delete_bot_secret_in_root(&tmp.0, scope, &bot.id, "github", "token").unwrap());
+        assert!(!delete_bot_secret_in_root(&tmp.0, scope, &bot.id, "github", "token").unwrap());
     }
 }

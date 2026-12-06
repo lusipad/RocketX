@@ -6,7 +6,10 @@ import {
   Download,
   FileText,
   Folder,
+  Hash,
+  KeyRound,
   Loader2,
+  Lock,
   Package,
   PauseCircle,
   Play,
@@ -46,8 +49,14 @@ import {
   type BuiltinBotTemplateId,
 } from '../lib/botProfiles';
 import { isTauri, isTauriRuntime } from '../lib/http';
-import { getButlerBotBridgeConfig } from '../platform/desktopCommands';
+import {
+  deleteButlerBotSecret,
+  getButlerBotBridgeConfig,
+  listButlerBotSecrets,
+  type BotSecretMetadata,
+} from '../platform/desktopCommands';
 import { useBotProfiles } from '../stores/botProfiles';
+import { useChat } from '../stores/chat';
 import { toast } from '../stores/toast';
 import BotTrustVetoPanel from './BotTrustVetoPanel';
 
@@ -205,6 +214,14 @@ function errorMessageOf(error: unknown): string {
 }
 
 const DEFAULT_LOCAL_SCOPE = 'local-user@local';
+const SAFE_SECRET_MASK_RE = /^[•*●]{3,16}[A-Za-z0-9]{0,4}$/;
+const MAX_ROOM_STATION_ROWS = 80;
+
+function formatSafeSecretMask(raw: string | undefined): string {
+  if (typeof raw !== 'string') return '••••';
+  const trimmed = raw.trim();
+  return SAFE_SECRET_MASK_RE.test(trimmed) ? trimmed : '••••';
+}
 
 function normalizeScopeKey(accountScope: string): string {
   return accountScope.trim() || DEFAULT_LOCAL_SCOPE;
@@ -255,6 +272,23 @@ export function BotStudioDrawer({
   const undoBotHome = useBotProfiles((s) => s.undoBotHome);
   const exportPackage = useBotProfiles((s) => s.exportPackage);
   const importPackage = useBotProfiles((s) => s.importPackage);
+  const subscriptions = useChat((s) => s.subscriptions);
+  const rooms = useChat((s) => s.rooms);
+
+  const [roomSearch, setRoomSearch] = useState('');
+  const [togglingRoomId, setTogglingRoomId] = useState<string | null>(null);
+  const roomToggleBusyRef = useRef(false);
+  const roomToggleSeqRef = useRef(0);
+
+  // Masked secrets metadata (desktop-only protected credential file; never holds plaintext)
+  const [secrets, setSecrets] = useState<BotSecretMetadata[]>([]);
+  const [secretsLoading, setSecretsLoading] = useState(false);
+  const [secretsError, setSecretsError] = useState<string | null>(null);
+  const [deletingSecretKey, setDeletingSecretKey] = useState<string | null>(null);
+  const secretsLoadSeqRef = useRef(0);
+  const secretsTargetKeyRef = useRef<string | null>(null);
+  const deletingSecretRef = useRef<string | null>(null);
+  const deleteSecretSeqRef = useRef(0);
 
   const [selectedBotId, setSelectedBotId] = useState<string>('');
   const [activeTab, setActiveTab] = useState<StudioTab>('profile');
@@ -368,6 +402,55 @@ export function BotStudioDrawer({
     [profileDraft],
   );
 
+  const boundRoomIdSet = useMemo(
+    () => new Set(selectedBot?.roomBindings ?? []),
+    [selectedBot?.roomBindings],
+  );
+
+  const bindableRooms = useMemo(() => {
+    const list: Array<{ rid: string; label: string; isPrivate: boolean; bound: boolean }> = [];
+    for (const sub of Object.values(subscriptions)) {
+      if (!sub || (sub.t !== 'c' && sub.t !== 'p')) continue;
+      if (sub.open === false) continue;
+      if (rooms[sub.rid]?.archived) continue;
+      const label = (sub.fname || sub.name || sub.rid).trim();
+      if (!label) continue;
+      list.push({
+        rid: sub.rid,
+        label,
+        isPrivate: sub.t === 'p',
+        bound: boundRoomIdSet.has(sub.rid),
+      });
+    }
+    list.sort((a, b) => {
+      if (a.bound !== b.bound) return a.bound ? -1 : 1;
+      return a.label.localeCompare(b.label);
+    });
+    return list;
+  }, [subscriptions, rooms, boundRoomIdSet]);
+
+  const filteredBindableRooms = useMemo(() => {
+    const query = roomSearch.trim().toLowerCase();
+    const matched = query
+      ? bindableRooms.filter(
+          (room) =>
+            room.label.toLowerCase().includes(query) ||
+            room.rid.toLowerCase().includes(query),
+        )
+      : bindableRooms;
+    return matched.slice(0, MAX_ROOM_STATION_ROWS);
+  }, [bindableRooms, roomSearch]);
+
+  const roomLabelById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const sub of Object.values(subscriptions)) {
+      if (!sub) continue;
+      const label = (sub.fname || sub.name || '').trim();
+      if (label) map.set(sub.rid, label);
+    }
+    return map;
+  }, [subscriptions]);
+
   // Hydrate bots when opening drawer or switching accountScope
   useEffect(() => {
     if (!open) return;
@@ -402,6 +485,18 @@ export function BotStudioDrawer({
       setLaunchingSession(false);
       setBridgeLaunchNotice(null);
       setBridgeLaunchError(null);
+      setRoomSearch('');
+      setTogglingRoomId(null);
+      roomToggleSeqRef.current += 1;
+      roomToggleBusyRef.current = false;
+      secretsLoadSeqRef.current += 1;
+      secretsTargetKeyRef.current = null;
+      deleteSecretSeqRef.current += 1;
+      deletingSecretRef.current = null;
+      setSecrets([]);
+      setSecretsLoading(false);
+      setSecretsError(null);
+      setDeletingSecretKey(null);
       homeLoadSeqRef.current += 1;
       homeDraftKeyRef.current = null;
       homeLoadAttemptedKeyRef.current = null;
@@ -444,6 +539,18 @@ export function BotStudioDrawer({
       setBridgeConfig(null);
       setBridgeLoading(false);
       setLaunchingSession(false);
+      setRoomSearch('');
+      setTogglingRoomId(null);
+      roomToggleSeqRef.current += 1;
+      roomToggleBusyRef.current = false;
+      secretsLoadSeqRef.current += 1;
+      secretsTargetKeyRef.current = null;
+      deleteSecretSeqRef.current += 1;
+      deletingSecretRef.current = null;
+      setSecrets([]);
+      setSecretsLoading(false);
+      setSecretsError(null);
+      setDeletingSecretKey(null);
       homeLoadSeqRef.current += 1;
       homeDraftKeyRef.current = null;
       homeLoadAttemptedKeyRef.current = null;
@@ -582,6 +689,62 @@ export function BotStudioDrawer({
       });
   }, [open, accountScope, normalizedScope, selectedBotIdForBridge]);
 
+  const desktopRuntime = isTauri || isTauriRuntime();
+
+  const fetchSelectedBotSecrets = useCallback(
+    async (requestScope: string, botId: string) => {
+      if (!desktopRuntime || !botId) {
+        setSecrets([]);
+        setSecretsLoading(false);
+        setSecretsError(null);
+        return;
+      }
+      const targetKey = botScopeKey(requestScope, botId);
+      const seq = ++secretsLoadSeqRef.current;
+      secretsTargetKeyRef.current = targetKey;
+      setSecretsLoading(true);
+      setSecretsError(null);
+      try {
+        const items = await listButlerBotSecrets(requestScope, botId);
+        if (secretsLoadSeqRef.current !== seq || secretsTargetKeyRef.current !== targetKey) return;
+        setSecrets(items);
+      } catch {
+        if (secretsLoadSeqRef.current !== seq || secretsTargetKeyRef.current !== targetKey) return;
+        setSecrets([]);
+        setSecretsError(t('agent.bots.secrets.loadFailed'));
+      } finally {
+        if (secretsLoadSeqRef.current === seq) {
+          setSecretsLoading(false);
+        }
+      }
+    },
+    [desktopRuntime, t],
+  );
+
+  // Load masked secret metadata for the selected Bot (scope-fenced; never touches plaintext)
+  useEffect(() => {
+    if (!open || !selectedBotIdForBridge) {
+      secretsLoadSeqRef.current += 1;
+      secretsTargetKeyRef.current = null;
+      deleteSecretSeqRef.current += 1;
+      deletingSecretRef.current = null;
+      setSecrets([]);
+      setSecretsLoading(false);
+      setSecretsError(null);
+      setDeletingSecretKey(null);
+      return;
+    }
+    const targetKey = botScopeKey(normalizedScope, selectedBotIdForBridge);
+    if (secretsTargetKeyRef.current !== targetKey) {
+      deleteSecretSeqRef.current += 1;
+      setSecrets([]);
+      setSecretsError(null);
+      setDeletingSecretKey(null);
+      deletingSecretRef.current = null;
+    }
+    void fetchSelectedBotSecrets(accountScope, selectedBotIdForBridge);
+  }, [open, accountScope, normalizedScope, selectedBotIdForBridge, fetchSelectedBotSecrets]);
+
   useEffect(
     () => () => {
       if (copiedMcpTimerRef.current !== null) {
@@ -664,6 +827,10 @@ export function BotStudioDrawer({
     setProfileError(null);
     setHomeError(null);
     setExportError(null);
+    setRoomSearch('');
+    roomToggleSeqRef.current += 1;
+    roomToggleBusyRef.current = false;
+    setTogglingRoomId(null);
   };
 
   const handleCreateFromTemplate = async (templateId: BuiltinBotTemplateId) => {
@@ -954,6 +1121,102 @@ export function BotStudioDrawer({
       );
     } finally {
       setImporting(false);
+    }
+  };
+
+  const handleToggleRoomStation = async (rid: string, roomLabel: string) => {
+    if (!selectedBot || roomToggleBusyRef.current) return;
+    const targetKey = botScopeKey(normalizedScope, selectedBot.id);
+    const current = selectedBot.roomBindings ?? [];
+    const alreadyBound = current.includes(rid);
+    const nextBindings = alreadyBound
+      ? current.filter((item) => item !== rid)
+      : [...current, rid];
+
+    const seq = ++roomToggleSeqRef.current;
+    roomToggleBusyRef.current = true;
+    setTogglingRoomId(rid);
+    setProfileError(null);
+    try {
+      const updated = await updateBot(accountScope, {
+        botId: selectedBot.id,
+        roomBindings: nextBindings,
+      });
+      if (roomToggleSeqRef.current !== seq) return;
+      if (profileSyncRef.current?.scopeKey === targetKey) {
+        profileSyncRef.current = {
+          scopeKey: targetKey,
+          updatedAt: updated.updatedAt,
+        };
+        if (profileDirtyRef.current) {
+          setProfileDraftState((prev) => {
+            if (!prev) return prev;
+            const prevList = parseTagList(prev.roomBindingsText);
+            const syncedList = alreadyBound
+              ? prevList.filter((item) => item !== rid)
+              : prevList.includes(rid)
+                ? prevList
+                : [...prevList, rid];
+            return { ...prev, roomBindingsText: syncedList.join(', ') };
+          });
+        } else {
+          setProfileDraft(
+            createProfileDraft(
+              updated,
+              resolveDisplayName(updated),
+              resolveDisplayPurpose(updated),
+            ),
+          );
+        }
+      }
+      toast.success(
+        t(
+          alreadyBound
+            ? 'agent.bots.roomStation.unboundToast'
+            : 'agent.bots.roomStation.boundToast',
+          { room: roomLabel },
+        ),
+      );
+    } catch {
+      if (roomToggleSeqRef.current === seq && profileSyncRef.current?.scopeKey === targetKey) {
+        toast.error(t('agent.bots.roomStation.updateFailedToast'));
+      }
+    } finally {
+      if (roomToggleSeqRef.current === seq) {
+        roomToggleBusyRef.current = false;
+        setTogglingRoomId(null);
+      }
+    }
+  };
+
+  const handleDeleteSecret = async (connector: string, field: string) => {
+    if (!selectedBot || !desktopRuntime || deletingSecretRef.current !== null) return;
+    const targetKey = botScopeKey(normalizedScope, selectedBot.id);
+    const rowKey = `${connector}.${field}`;
+    const seq = ++deleteSecretSeqRef.current;
+    deletingSecretRef.current = rowKey;
+    setDeletingSecretKey(rowKey);
+    setSecretsError(null);
+    try {
+      await deleteButlerBotSecret({
+        accountScope,
+        botId: selectedBot.id,
+        connector,
+        field,
+      });
+      if (deleteSecretSeqRef.current !== seq || secretsTargetKeyRef.current !== targetKey) return;
+      setSecrets((prev) =>
+        prev.filter((item) => !(item.connector === connector && item.field === field)),
+      );
+      toast.success(t('agent.bots.secrets.deletedToast', { connector, field }));
+    } catch {
+      if (deleteSecretSeqRef.current !== seq || secretsTargetKeyRef.current !== targetKey) return;
+      toast.error(t('agent.bots.secrets.deleteFailedToast'));
+    } finally {
+      if (deleteSecretSeqRef.current === seq) {
+        deletingSecretRef.current = null;
+        setDeletingSecretKey(null);
+      }
     }
   };
 
@@ -1683,6 +1946,114 @@ export function BotStudioDrawer({
 
                       {/* Bindings & Scopes */}
                       <section className="space-y-3 rounded-2xl border border-line bg-surface-4 p-4 shadow-raise">
+                        {/* Channel-as-Role Quick Picker */}
+                        <div
+                          data-testid="bot-room-station-picker"
+                          className="space-y-2 rounded-xl border border-line-soft bg-surface-2/60 p-3"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <Hash size={13} className="shrink-0 text-primary" aria-hidden="true" />
+                              <span className="text-xs font-semibold text-ink">
+                                {t('agent.bots.roomStation.title')}
+                              </span>
+                            </div>
+                            <span className="rounded-full border border-primary/25 bg-primary-light px-2 py-0.5 text-2xs font-medium text-primary">
+                              {t('agent.bots.roomStation.boundCountBadge', {
+                                count: selectedBot.roomBindings.length,
+                              })}
+                            </span>
+                          </div>
+                          <p className="text-xs leading-relaxed text-ink-3">
+                            {t('agent.bots.roomStation.desc')}
+                          </p>
+
+                          {bindableRooms.length > 0 ? (
+                            <>
+                              {bindableRooms.length > 6 ? (
+                                <input
+                                  type="text"
+                                  value={roomSearch}
+                                  onChange={(event) => setRoomSearch(event.target.value)}
+                                  aria-label={t('agent.bots.roomStation.searchAria')}
+                                  placeholder={t('agent.bots.roomStation.searchPlaceholder')}
+                                  className="h-8 w-full rounded-lg border border-line bg-surface-4 px-2.5 text-xs text-ink outline-none transition focus:border-primary"
+                                />
+                              ) : null}
+                              {filteredBindableRooms.length > 0 ? (
+                                <div className="max-h-36 space-y-1 overflow-y-auto pr-0.5">
+                                  {filteredBindableRooms.map((room) => {
+                                    const isToggling = togglingRoomId === room.rid;
+                                    return (
+                                      <button
+                                        key={room.rid}
+                                        type="button"
+                                        role="checkbox"
+                                        aria-checked={room.bound}
+                                        disabled={togglingRoomId !== null || saving}
+                                        onClick={() =>
+                                          void handleToggleRoomStation(room.rid, room.label)
+                                        }
+                                        className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition ${
+                                          room.bound
+                                            ? 'border-primary/45 bg-primary-light/60 text-ink'
+                                            : 'border-line bg-surface-4/80 text-ink-2 hover:border-line-hover hover:bg-surface-hover'
+                                        } disabled:opacity-60`}
+                                      >
+                                        <span className="flex min-w-0 items-center gap-2">
+                                          <span
+                                            aria-hidden="true"
+                                            className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
+                                              room.bound
+                                                ? 'border-primary bg-primary text-white'
+                                                : 'border-line-strong bg-surface-2'
+                                            }`}
+                                          >
+                                            {isToggling ? (
+                                              <Loader2 size={10} className="animate-spin" />
+                                            ) : room.bound ? (
+                                              <Check size={10} />
+                                            ) : null}
+                                          </span>
+                                          {room.isPrivate ? (
+                                            <Lock
+                                              size={11}
+                                              className="shrink-0 text-ink-3"
+                                              aria-hidden="true"
+                                            />
+                                          ) : (
+                                            <Hash
+                                              size={11}
+                                              className="shrink-0 text-ink-3"
+                                              aria-hidden="true"
+                                            />
+                                          )}
+                                          <span className="truncate font-medium">{room.label}</span>
+                                        </span>
+                                        <span className="shrink-0 rounded-full border border-line bg-surface-2 px-1.5 py-0.5 text-2xs text-ink-3">
+                                          {t(
+                                            room.isPrivate
+                                              ? 'agent.bots.roomStation.channelKindPrivate'
+                                              : 'agent.bots.roomStation.channelKindPublic',
+                                          )}
+                                        </span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              ) : (
+                                <p className="py-2 text-center text-xs text-ink-3">
+                                  {t('agent.bots.roomStation.noMatches')}
+                                </p>
+                              )}
+                            </>
+                          ) : (
+                            <p className="rounded-lg border border-dashed border-line bg-surface-4/50 px-2.5 py-2 text-xs text-ink-3">
+                              {t('agent.bots.roomStation.emptyRooms')}
+                            </p>
+                          )}
+                        </div>
+
                         <div className="space-y-1.5">
                           <label className="block text-xs font-medium text-ink-2">
                             <span>{t('agent.bots.field.roomBindings')}</span>
@@ -1700,14 +2071,18 @@ export function BotStudioDrawer({
                           </label>
                           {parsedRoomTags.length > 0 ? (
                             <div className="flex flex-wrap gap-1">
-                              {parsedRoomTags.map((tag) => (
-                                <span
-                                  key={tag}
-                                  className="rounded-full border border-line bg-surface-2 px-2 py-0.5 text-2xs text-ink-2"
-                                >
-                                  {tag}
-                                </span>
-                              ))}
+                              {parsedRoomTags.map((tag) => {
+                                const knownLabel = roomLabelById.get(tag);
+                                return (
+                                  <span
+                                    key={tag}
+                                    title={knownLabel ? tag : undefined}
+                                    className="rounded-full border border-line bg-surface-2 px-2 py-0.5 text-2xs text-ink-2"
+                                  >
+                                    {knownLabel ? `#${knownLabel}` : tag}
+                                  </span>
+                                );
+                              })}
                             </div>
                           ) : null}
                         </div>
@@ -1774,6 +2149,113 @@ export function BotStudioDrawer({
                             {t('agent.bots.field.tagListHint')}
                           </p>
                         </div>
+                      </section>
+
+                      {/* Saved Masked Secrets Metadata (Desktop Vault) */}
+                      <section
+                        data-testid="bot-studio-secrets-card"
+                        className="space-y-3 rounded-2xl border border-line bg-surface-4 p-4 shadow-raise"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <KeyRound size={13} className="shrink-0 text-warning" aria-hidden="true" />
+                              <h4 className="text-xs font-semibold text-ink">
+                                {t('agent.bots.secrets.title')}
+                              </h4>
+                              {desktopRuntime ? (
+                                <span className="rounded-full border border-line bg-surface-2 px-2 py-0.5 text-2xs font-medium text-ink-2">
+                                  {t('agent.bots.secrets.countBadge', { count: secrets.length })}
+                                </span>
+                              ) : null}
+                            </div>
+                            <p className="mt-0.5 text-xs leading-relaxed text-ink-3">
+                              {t('agent.bots.secrets.desc')}
+                            </p>
+                          </div>
+                          {desktopRuntime ? (
+                            <button
+                              type="button"
+                              disabled={secretsLoading}
+                              aria-label={t('agent.bots.secrets.refreshAria')}
+                              onClick={() =>
+                                void fetchSelectedBotSecrets(accountScope, selectedBot.id)
+                              }
+                              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-line bg-surface-2 text-ink-3 transition hover:border-line-hover hover:text-ink disabled:opacity-50"
+                            >
+                              <RefreshCw
+                                size={12}
+                                className={secretsLoading ? 'animate-spin' : undefined}
+                                aria-hidden="true"
+                              />
+                            </button>
+                          ) : null}
+                        </div>
+
+                        {!desktopRuntime ? (
+                          <p className="rounded-xl border border-dashed border-line bg-surface-2/60 px-3 py-2.5 text-xs text-ink-3">
+                            {t('agent.bots.secrets.webOnlyHint')}
+                          </p>
+                        ) : secretsError ? (
+                          <div
+                            role="alert"
+                            className="flex items-start gap-2 rounded-xl border border-danger/35 bg-danger/10 px-3 py-2 text-xs text-danger"
+                          >
+                            <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
+                            <span>{secretsError}</span>
+                          </div>
+                        ) : secretsLoading && secrets.length === 0 ? (
+                          <div className="flex items-center gap-2 rounded-xl border border-line-soft bg-surface-2/60 px-3 py-3 text-xs text-ink-3">
+                            <Loader2 size={12} className="animate-spin" aria-hidden="true" />
+                            <span>{t('agent.bots.secrets.loading')}</span>
+                          </div>
+                        ) : secrets.length === 0 ? (
+                          <p className="rounded-xl border border-dashed border-line bg-surface-2/60 px-3 py-3 text-center text-xs text-ink-3">
+                            {t('agent.bots.secrets.empty')}
+                          </p>
+                        ) : (
+                          <ul className="space-y-1.5">
+                            {secrets.map((secret) => {
+                              const rowKey = `${secret.connector}.${secret.field}`;
+                              const isDeleting = deletingSecretKey === rowKey;
+                              return (
+                                <li
+                                  key={rowKey}
+                                  className="flex items-center justify-between gap-2 rounded-xl border border-line-soft bg-surface-2/70 px-3 py-2 text-xs"
+                                >
+                                  <div className="flex min-w-0 flex-wrap items-center gap-1.5 font-mono">
+                                    <span className="font-medium text-ink">{secret.connector}</span>
+                                    <span className="text-ink-4" aria-hidden="true">·</span>
+                                    <span className="text-ink-2">{secret.field}</span>
+                                    <span className="text-ink-4" aria-hidden="true">·</span>
+                                    <span className="rounded-full border border-line bg-surface-4 px-2 py-0.5 text-2xs text-ink-3">
+                                      {formatSafeSecretMask(secret.maskedPreview)}
+                                    </span>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    disabled={deletingSecretKey !== null}
+                                    aria-label={t('agent.bots.secrets.deleteAria', {
+                                      connector: secret.connector,
+                                      field: secret.field,
+                                    })}
+                                    onClick={() =>
+                                      void handleDeleteSecret(secret.connector, secret.field)
+                                    }
+                                    className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-line bg-surface-4 px-2 text-xs font-medium text-ink-2 transition hover:border-danger/40 hover:bg-danger/10 hover:text-danger disabled:opacity-50"
+                                  >
+                                    {isDeleting ? (
+                                      <Loader2 size={11} className="animate-spin" aria-hidden="true" />
+                                    ) : (
+                                      <Trash2 size={11} aria-hidden="true" />
+                                    )}
+                                    <span>{t('agent.bots.secrets.deleteBtn')}</span>
+                                  </button>
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        )}
                       </section>
 
                       {/* Delete Confirmation Callout */}
