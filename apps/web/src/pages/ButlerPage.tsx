@@ -7,7 +7,6 @@ import AcpWorkspaceSurface from '../components/AcpWorkspaceSurface';
 import AppCloseSurvivalBridge from '../components/AppCloseSurvivalBridge';
 import BotWakeupBridge from '../components/BotWakeupBridge';
 import ButlerAssistantCenter from '../components/ButlerAssistantCenter';
-import ButlerAwayDigestCard from '../components/ButlerAwayDigestCard';
 import ButlerConversation from '../components/ButlerConversation';
 import ButlerConversationBrief, { type ConversationWorkTarget } from '../components/ButlerConversationBrief';
 import ButlerConversationHistory from '../components/ButlerConversationHistory';
@@ -15,6 +14,7 @@ import ButlerPluginsPage from '../components/ButlerPluginsPage';
 import ButlerRoutines from '../components/ButlerRoutines';
 import ButlerTokenUsagePanel from '../components/ButlerTokenUsagePanel';
 import HarnessSurface from '../components/HarnessSurface';
+import KetchupConversationBanner from '../components/KetchupConversationBanner';
 import KetchupHomeSurface from '../components/KetchupHomeSurface';
 import NeedsYouDrawer, { useGlobalAttentionBridge } from '../components/NeedsYouDrawer';
 import WorkKanbanBoard from '../components/WorkKanbanBoard';
@@ -241,9 +241,7 @@ export default function ButlerPage() {
         ) : aiRuntimeProvider === 'none' ? (
           <ManagedSurface>
             {workBrief}
-            <div className="mx-auto w-full max-w-2xl px-4 pt-3">
-              <ButlerAwayDigestCard />
-            </div>
+            <KetchupConversationBanner accountScope={scope} />
             <AiDisabledSurface />
           </ManagedSurface>
         ) : (

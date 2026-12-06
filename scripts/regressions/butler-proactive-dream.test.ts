@@ -434,7 +434,8 @@ test('主动心智 UI、Pi 系统提示与词条完整性契约', () => {
   assert.match(center, /runDreamNow/);
   assert.match(center, /runAmbientTurn/);
   assert.match(conv, /useButlerCognition/);
-  assert.match(conv, /unreadProactiveInsights\.length > 0/);
+  assert.match(conv, /<KetchupConversationBanner\b/);
+  assert.doesNotMatch(conv, /unreadProactiveInsights\.length > 0/);
   assert.match(piServer, /watchpoint_manage/);
   assert.match(piServer, /read_activity_stream/);
   assert.ok(zhCN['butler.assistant.tabCognition']);

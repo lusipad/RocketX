@@ -9,6 +9,7 @@ mod agent_hooks;
 mod bot_daemon;
 mod bot_mcp;
 mod bot_registry;
+mod bot_webhook;
 mod browser_tool;
 mod business_mcp;
 mod butler_db;
@@ -1930,6 +1931,14 @@ fn main() {
             bot_daemon::butler_bot_veto_cancel,
             bot_daemon::butler_bot_veto_approve_now,
             bot_daemon::butler_bot_veto_mark_outcome,
+            bot_webhook::butler_bot_webhook_server_status,
+            bot_webhook::butler_bot_webhook_server_configure,
+            bot_webhook::butler_bot_webhook_list,
+            bot_webhook::butler_bot_webhook_create,
+            bot_webhook::butler_bot_webhook_set_enabled,
+            bot_webhook::butler_bot_webhook_rotate_key,
+            bot_webhook::butler_bot_webhook_delete,
+            bot_webhook::butler_bot_webhook_probe,
             mcp::mcp_config_enable,
             mcp::mcp_config_status,
             mcp::mcp_config_disable,
@@ -1967,6 +1976,7 @@ fn main() {
         .manage(pty_terminal::PtyManagerState::default())
         .manage(agent_hooks::AgentHookServerState::default())
         .manage(bot_daemon::BotDaemonState::new())
+        .manage(bot_webhook::BotWebhookServerState::default())
         .manage(mcp::McpConfigLock(Mutex::new(())))
         .manage(mcp_registry::McpRegistryLock(Mutex::new(())))
         .manage(business_mcp::BusinessMcpConfigLock(Mutex::new(())))
@@ -2100,6 +2110,7 @@ fn main() {
                 pty_terminal::shutdown_all_pty_sessions(app);
                 agent_hooks::shutdown_hook_server(app);
                 bot_daemon::shutdown_bot_daemon(app);
+                bot_webhook::shutdown_webhook_server(app);
                 butler_db::shutdown_native_work_runtime(app);
                 app.state::<native::host::NativeHost>().shutdown(app);
             }

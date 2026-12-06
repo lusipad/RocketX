@@ -35,6 +35,7 @@ import { useUI } from '../stores/ui';
 import { useVetoFeedback } from '../stores/vetoFeedback';
 import BotStudioDrawer from './BotStudioDrawer';
 import HarnessTrailAndReflectSection from './HarnessTrailAndReflectSection';
+import HarnessWebhookSection from './HarnessWebhookSection';
 
 export interface HarnessSurfaceProps {
   accountScope?: string;
@@ -596,6 +597,12 @@ export function HarnessSurface({ accountScope }: HarnessSurfaceProps) {
           </div>
 
           <HarnessTrailAndReflectSection
+            accountScope={normalizedScope}
+            botId={effectiveBotId}
+            botName={effectiveBotDisplayName}
+          />
+
+          <HarnessWebhookSection
             accountScope={normalizedScope}
             botId={effectiveBotId}
             botName={effectiveBotDisplayName}

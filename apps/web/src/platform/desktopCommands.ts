@@ -2667,6 +2667,138 @@ export async function markButlerBotVetoOutcome(
   });
 }
 
+export type BotWebhookBindMode = 'loopback' | 'lan';
+
+export interface BotWebhookRecord {
+  id: string;
+  accountScope: string;
+  botId: string;
+  name: string;
+  slug: string;
+  promptTemplate: string;
+  allowedFields: string[];
+  maskedKeyPreview: string;
+  enabled: boolean;
+  createdAt: number;
+  updatedAt: number;
+  lastTriggeredAt: number | null;
+  lastProbedAt: number | null;
+  triggerCount: number;
+}
+
+export interface BotWebhookServerStatus {
+  running: boolean;
+  bindMode: BotWebhookBindMode;
+  bindAddr: string;
+  port: number | null;
+  baseUrl: string | null;
+  activeWebhookCount: number;
+}
+
+export interface BotWebhookCreateResult {
+  record: BotWebhookRecord;
+  senderKeyOnce: string;
+  endpointUrl: string | null;
+}
+
+export interface BotWebhookRotateResult {
+  record: BotWebhookRecord;
+  senderKeyOnce: string;
+}
+
+export interface BotWebhookProbeResult {
+  ok: boolean;
+  probedAt: number;
+  message: string;
+}
+
+export async function getButlerBotWebhookServerStatus(): Promise<BotWebhookServerStatus> {
+  return invoke<BotWebhookServerStatus>('butler_bot_webhook_server_status');
+}
+
+export async function configureButlerBotWebhookServer(input: {
+  enabled: boolean;
+  bindMode?: BotWebhookBindMode | null;
+  preferredPort?: number | null;
+}): Promise<BotWebhookServerStatus> {
+  return invoke<BotWebhookServerStatus>('butler_bot_webhook_server_configure', {
+    enabled: input.enabled,
+    bindMode: input.bindMode ?? null,
+    preferredPort: input.preferredPort ?? null,
+  });
+}
+
+export async function listButlerBotWebhooks(
+  accountScope: string,
+  botId?: string | null,
+): Promise<BotWebhookRecord[]> {
+  const res = await invoke<BotWebhookRecord[] | null>('butler_bot_webhook_list', {
+    accountScope,
+    botId: botId ?? null,
+  });
+  return Array.isArray(res) ? res : [];
+}
+
+export async function createButlerBotWebhook(input: {
+  accountScope: string;
+  botId: string;
+  name: string;
+  slug: string;
+  promptTemplate: string;
+  allowedFields: string[];
+}): Promise<BotWebhookCreateResult> {
+  return invoke<BotWebhookCreateResult>('butler_bot_webhook_create', {
+    accountScope: input.accountScope,
+    botId: input.botId,
+    name: input.name,
+    slug: input.slug,
+    promptTemplate: input.promptTemplate,
+    allowedFields: input.allowedFields,
+  });
+}
+
+export async function setButlerBotWebhookEnabled(input: {
+  accountScope: string;
+  id: string;
+  enabled: boolean;
+}): Promise<BotWebhookRecord> {
+  return invoke<BotWebhookRecord>('butler_bot_webhook_set_enabled', {
+    accountScope: input.accountScope,
+    id: input.id,
+    enabled: input.enabled,
+  });
+}
+
+export async function rotateButlerBotWebhookKey(input: {
+  accountScope: string;
+  id: string;
+}): Promise<BotWebhookRotateResult> {
+  return invoke<BotWebhookRotateResult>('butler_bot_webhook_rotate_key', {
+    accountScope: input.accountScope,
+    id: input.id,
+  });
+}
+
+export async function deleteButlerBotWebhook(input: {
+  accountScope: string;
+  id: string;
+}): Promise<boolean> {
+  return invoke<boolean>('butler_bot_webhook_delete', {
+    accountScope: input.accountScope,
+    id: input.id,
+  });
+}
+
+export async function probeButlerBotWebhook(input: {
+  accountScope: string;
+  id: string;
+}): Promise<BotWebhookProbeResult> {
+  return invoke<BotWebhookProbeResult>('butler_bot_webhook_probe', {
+    accountScope: input.accountScope,
+    id: input.id,
+  });
+}
+
 export async function butlerGithubCreateComment(input: {
   owner: string;
   repo: string;

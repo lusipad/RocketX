@@ -446,10 +446,16 @@ test('日常协作 UI 体验闭环：多选卡片引用芯片、面板原位拍�
   await expect(delegateBar.getByTestId('delegate-card-chip')).toHaveCount(1);
   await delegateBar.getByRole('button', { name: '带入对话' }).click();
 
-  // 跳转到管家对话：输入框上方展示可移除卡片芯片，且欢迎页直接展示「我离开后，有什么需要我？」卡片！
+  // 跳转到管家对话：输入框上方展示可移除卡片芯片，旧重复离开摘要卡已收口，顶部以单行简报条直达「简报」页查看待拍板项
   await expect(page.getByTestId('composer-work-ref-chip')).toHaveCount(1);
-  await expect(page.getByTestId('butler-away-digest-card')).toContainText('我离开后，有什么需要我？');
-  await expect(page.getByTestId('butler-away-digest-card')).toContainText('待拍板 1');
+  await expect(page.getByTestId('butler-away-digest-card')).toHaveCount(0);
+  const ketchupBanner = page.getByTestId('ketchup-conversation-banner');
+  await expect(ketchupBanner).toBeVisible();
+  await ketchupBanner.getByTestId('ketchup-conversation-banner-open').click();
+  const ketchupHome = page.getByTestId('ketchup-home-surface');
+  await expect(ketchupHome).toBeVisible();
+  await expect(ketchupHome).toContainText('升级后通知回归核验');
+  await expect(ketchupHome).toContainText('本次先验桌面端还是移动端？');
 
   // 2) 回到「工作」面板打开「升级后通知回归核验」：在面板内一键点选「桌面端」消费待决问题，随后确认完成并一键存为「下次试用」！
   await page.getByRole('button', { name: /^工作/ }).first().click();

@@ -60,7 +60,6 @@ import { useUI } from '../stores/ui';
 import { useWorkPanelView } from '../stores/workPanelView';
 import ShareToRoomButton from './ShareToRoomButton';
 import PullAiToChatButton from './PullAiToChatButton';
-import ButlerAwayDigestCard from './ButlerAwayDigestCard';
 import {
   formatChatMessagesForButlerPrompt,
   hasChatToButlerDrag,
@@ -72,7 +71,7 @@ import { useAuth } from '../stores/auth';
 import { useBotProfiles } from '../stores/botProfiles';
 import { useButlerCognition } from '../stores/butlerCognition';
 import { resolveButlerAccountScope, useButlerMemory, type ButlerMemoryEntry } from '../stores/butlerMemory';
-import BotUpNextStrip from './BotUpNextStrip';
+import KetchupConversationBanner from './KetchupConversationBanner';
 import { BotAssistantMessageBody, BotCardReplyContext } from './BotStructuredMessageCards';
 import { extractStructuredCardsFromMessage } from '../lib/botStructuredCards';
 import { parseDelegationEvent, type ParsedDelegationEvent } from '../agent/chiefOfStaff';
@@ -91,10 +90,7 @@ import {
   InputCard,
   type ComposerChoice,
 } from './ButlerConversationCards';
-import {
-  ButlerMemoryNotices,
-  ButlerProactiveInsightNotice,
-} from './ButlerConversationNotices';
+import { ButlerMemoryNotices } from './ButlerConversationNotices';
 import ButlerWorkPortalDock, { type PortalTab } from './ButlerWorkPortalDock';
 import { CodexArtifactLink } from './CodexArtifactPanel';
 import WorkDiffDrawer from './WorkDiffDrawer';
@@ -478,12 +474,6 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
   const memoryPaused = useButlerMemory((state) => state.memoryPaused);
   const botAccountScope = useAuth(() => resolveButlerAccountScope());
   const activeBotId = useBotProfiles((state) => state.activeBotId);
-  const cognitionInsights = useButlerCognition((state) => state.insights);
-  const markInsightFeedback = useButlerCognition((state) => state.markInsightFeedback);
-  const unreadProactiveInsights = useMemo(
-    () => cognitionInsights.filter((item) => item.status === 'unread' && item.level !== 'silent_log'),
-    [cognitionInsights],
-  );
   const [recalledMemories, setRecalledMemories] = useState<ButlerMemoryEntry[]>([]);
   const [recalledExpanded, setRecalledExpanded] = useState(false);
   const [memoryCandidate, setMemoryCandidate] = useState<MemoryCandidate | null>(null);
@@ -1290,13 +1280,8 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
         </header>
 
         {workBrief}
-        <BotUpNextStrip accountScope={botAccountScope} botId={activeBotId} compact={messages.length > 0} onDraftPrompt={(prompt) => { setInput(prompt); requestAnimationFrame(() => textareaRef.current?.focus()); }} />
+        <KetchupConversationBanner accountScope={botAccountScope} />
         <main ref={scrollRef} onScroll={onScroll} className="codex-native-transcript">
-          {messages.length === 0 && !running ? (
-            <div className="px-4 pt-3">
-              <ButlerAwayDigestCard />
-            </div>
-          ) : null}
           {!desktopRuntime ? (
             <div className="codex-native-landing">
               <span><Bot size={24} aria-hidden="true" /></span>
@@ -1517,28 +1502,6 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
               onDismissCandidate={() => setMemoryCandidate(null)}
               workspaceRoot={workspaceRoot}
             />
-            {unreadProactiveInsights.length > 0 ? (
-              <ButlerProactiveInsightNotice
-                insights={unreadProactiveInsights}
-                onSendInsightNow={(insight) => {
-                  const actionPrompt = insight.suggestedActions?.[0]?.prompt ?? `${insight.title}\n\n${insight.summary}`;
-                  if (!canCompose) {
-                    useAgentComposerDrafts.getState().edit(composerKey, { text: actionPrompt });
-                    textareaRef.current?.focus();
-                    return;
-                  }
-                  markInsightFeedback(insight.id, 'acted');
-                  void submit(actionPrompt);
-                }}
-                onActOnInsight={(insight) => {
-                  markInsightFeedback(insight.id, 'acted');
-                  const actionPrompt = insight.suggestedActions?.[0]?.prompt ?? `${insight.title}\n\n${insight.summary}`;
-                  useAgentComposerDrafts.getState().edit(composerKey, { text: actionPrompt });
-                  textareaRef.current?.focus();
-                }}
-                onDismissInsight={(id) => markInsightFeedback(id, 'dismissed')}
-              />
-            ) : null}
             <ButlerComposerFilePopover
               open={composerToken?.kind === 'file'}
               loading={pickerLoading}
