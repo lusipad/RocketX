@@ -12,6 +12,7 @@ import {
   FolderMinus,
   FolderOpen,
   GitPullRequest,
+  Inbox,
   Loader2,
   MessageSquarePlus,
   MoreHorizontal,
@@ -20,15 +21,24 @@ import {
   Plus,
   Search,
   Settings,
+  ShieldCheck,
   Sparkles,
   SquareKanban,
+  Users,
 } from 'lucide-react';
 import { Fragment, useEffect, useMemo, useState } from 'react';
 import type { AgentSessionStatus } from '../agent/session';
 import { openCodexNewThread, openCodexSurface } from '../agent/codexTransfer';
+import { useAllFollowupRecords } from '../agent/messageFollowupRecords';
+import { buildChangesSinceAwayDigest } from '../agent/workDelegationContinuity';
 import { useI18n, type MessageKey, type TranslateFn } from '../i18n';
 import { isAttentionUnread } from '../lib/agentAttention';
 import { getServerBase, isTauriRuntime } from '../lib/client';
+import {
+  buildKetchupFeed,
+  clusterRecurrentVetoReasons,
+  type KetchupAttentionInput,
+} from '../lib/ketchupFeed';
 import { pinyinMatch, usePinyinReady } from '../lib/pinyin';
 import { openDesktopDialog } from '../platform/desktopDialog';
 import {
@@ -44,6 +54,9 @@ import {
 import { useAuth } from '../stores/auth';
 import { useAcpAgents } from '../stores/acpAgents';
 import { useAgentAttention } from '../stores/agentAttention';
+import { useBotLookAround } from '../stores/botLookAround';
+import { useBotProfiles } from '../stores/botProfiles';
+import { useBotTrust } from '../stores/botTrust';
 import { useButlerCognition } from '../stores/butlerCognition';
 import { resolveButlerAccountScope } from '../stores/butlerMemory';
 import { useChat } from '../stores/chat';
@@ -51,6 +64,7 @@ import { isSystemCodexWorkspace, useCodexWorkspace } from '../stores/codexWorksp
 import { useSharedAgent } from '../stores/sharedAgent';
 import { toast } from '../stores/toast';
 import { useUI } from '../stores/ui';
+import { useVetoFeedback } from '../stores/vetoFeedback';
 import { useWorkLedger } from '../stores/workLedger';
 import BotRosterStrip from './BotRosterStrip';
 import BotStudioDrawer from './BotStudioDrawer';
@@ -165,15 +179,47 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
   const activeModel = models.find((model) => model.model === selectedModel || model.id === selectedModel);
   const workCards = useWorkLedger((state) => state.cards);
   const workSessions = useWorkLedger((state) => state.sessions);
+  const workEvidences = useWorkLedger((state) => state.evidences);
+  const workActions = useWorkLedger((state) => state.actions);
+  const followupRecords = useAllFollowupRecords();
   const activeCardCount = useMemo(
     () => workCards.filter((card) => !card.done).length,
     [workCards],
   );
   const acpAgents = useAcpAgents((state) => state.agents);
   const acpSessions = useAcpAgents((state) => state.sessions);
+  const botProfilesScope = useBotProfiles((state) => state.accountScope);
+  const botProfiles = useBotProfiles((state) => state.bots);
+  const lookAroundScope = useBotLookAround((state) => state.accountScope);
+  const lookAroundSuggestions = useBotLookAround((state) => state.suggestions);
+  const botTrustScope = useBotTrust((state) => state.accountScope);
+  const botVetoActions = useBotTrust((state) => state.vetoActions);
+  const cognitionScope = useButlerCognition((state) => state.accountScope);
   const cognitionInsights = useButlerCognition((state) => state.insights);
-  const pendingInsightCount = cognitionInsights.filter((i) => i.status === 'unread' && i.level !== 'silent_log').length;
+  const vetoFeedbackScope = useVetoFeedback((state) => state.accountScope);
+  const vetoFeedbackRecords = useVetoFeedback((state) => state.records);
+  const vetoEscalatedByTag = useVetoFeedback((state) => state.escalatedByTag);
+  const vetoDismissedAtByTag = useVetoFeedback((state) => state.dismissedAtByTag);
+  const hydrateVetoFeedback = useVetoFeedback((state) => state.hydrate);
+  const pendingInsightCount =
+    cognitionScope === botAccountScope
+      ? cognitionInsights.filter((i) => i.status === 'unread' && i.level !== 'silent_log').length
+      : 0;
   const acpAttentionCount = Object.values(acpSessions).filter((s) => s.pendingPermissions.length > 0).length;
+  const visibleBotCount = botProfilesScope === botAccountScope ? botProfiles.length : 0;
+  const activeRecurrentClusterCount = useMemo(() => {
+    if (vetoFeedbackScope !== botAccountScope) return 0;
+    return clusterRecurrentVetoReasons(vetoFeedbackRecords, {
+      escalatedByTag: vetoEscalatedByTag,
+      dismissedAtByTag: vetoDismissedAtByTag,
+    }).filter((cluster) => !cluster.escalatedRuleId).length;
+  }, [
+    botAccountScope,
+    vetoDismissedAtByTag,
+    vetoEscalatedByTag,
+    vetoFeedbackRecords,
+    vetoFeedbackScope,
+  ]);
   const hydrate = useCodexWorkspace((state) => state.hydrate);
   const ensureDefaultWorkspace = useCodexWorkspace((state) => state.ensureDefaultWorkspace);
   const setWorkspaceRoot = useCodexWorkspace((state) => state.setWorkspaceRoot);
@@ -203,6 +249,85 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
     [liveAttentionSignals],
   );
   const needsYouBadgeCount = acpAttentionCount + liveAttentionCount;
+  const pendingKetchupCount = useMemo(() => {
+    void followupRecords;
+    void workCards;
+    void workEvidences;
+    void workActions;
+    const roundedNowMs = Math.floor(Date.now() / 60_000) * 60_000;
+    const cutoff = roundedNowMs - RECENT_DONE_WINDOW_MS;
+    const scopedBots = botProfilesScope === botAccountScope ? botProfiles : [];
+    const scopedVetos =
+      botTrustScope === botAccountScope
+        ? botVetoActions.filter(
+            (item) =>
+              item.accountScope === botAccountScope &&
+              (item.status === 'pending' || item.status === 'ready_to_execute'),
+          )
+        : [];
+    const scopedSuggestions = lookAroundScope === botAccountScope ? lookAroundSuggestions : [];
+    const scopedInsights =
+      cognitionScope === botAccountScope
+        ? cognitionInsights.filter((item) => item.status === 'unread' && item.level !== 'silent_log')
+        : [];
+    const digest = buildChangesSinceAwayDigest(cutoff, botAccountScope);
+    const attentionItems: KetchupAttentionInput[] = Object.values(liveAttentionSignals).map(
+      (sig) => ({
+        ...sig,
+        manualUnread: Boolean(attentionManualUnreadIds[sig.id] ?? sig.manualUnread),
+        readAt: attentionReadWatermarks[sig.id] ?? sig.readAt ?? null,
+      }),
+    );
+    for (const session of Object.values(acpSessions)) {
+      if (session.accountScope && session.accountScope !== botAccountScope) continue;
+      for (const perm of session.pendingPermissions) {
+        attentionItems.push({
+          id: `acp-perm:${session.sessionKey}:${perm.requestId}`,
+          sourceKind: 'acp_permission',
+          bucket: 'needs_you',
+          severity: 'high',
+          title: perm.toolCall.title || session.title || session.agentName,
+          summary: perm.reason,
+          workspaceRoot: session.workspaceRoot,
+          provider: session.agentName,
+          targetView: 'acp-hub',
+          targetId: session.sessionKey,
+          requestId: perm.requestId,
+          sessionKey: session.sessionKey,
+          cardId: session.linkedTodoId,
+          stateStartedAt: perm.createdAt,
+          updatedAt: perm.createdAt,
+        });
+      }
+    }
+    return buildKetchupFeed({
+      nowMs: roundedNowMs,
+      bots: scopedBots,
+      vetoActions: scopedVetos,
+      suggestions: scopedSuggestions,
+      insights: scopedInsights,
+      awayNeedsDecision: digest.needsDecision,
+      attentionItems,
+    }).counts.total;
+  }, [
+    acpSessions,
+    attentionManualUnreadIds,
+    attentionReadWatermarks,
+    botAccountScope,
+    botProfiles,
+    botProfilesScope,
+    botTrustScope,
+    botVetoActions,
+    cognitionInsights,
+    cognitionScope,
+    followupRecords,
+    liveAttentionSignals,
+    lookAroundScope,
+    lookAroundSuggestions,
+    workActions,
+    workCards,
+    workEvidences,
+  ]);
 
   const [menuThreadId, setMenuThreadId] = useState<string | null>(null);
   const [renamingThreadId, setRenamingThreadId] = useState<string | null>(null);
@@ -227,7 +352,9 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
   };
   const [collapsedWorkspace, setCollapsedWorkspace] = useState<string | null>(null);
   const [historyExpanded, setHistoryExpanded] = useState(false);
-  const [moreFeaturesOpen, setMoreFeaturesOpen] = useState(() => ['assistant', 'acp-hub', 'routines', 'plugins'].includes(activeView));
+  const [moreFeaturesOpen, setMoreFeaturesOpen] = useState(() =>
+    ['kanban', 'token-usage', 'assistant', 'acp-hub', 'routines', 'plugins'].includes(activeView),
+  );
   const [hostedSectionExpandedOverride, setHostedSectionExpandedOverride] = useState<boolean | null>(null);
   const pinyinReady = usePinyinReady();
   const [expandedHostedGroups, setExpandedHostedGroups] = useState<Record<string, boolean>>({});
@@ -256,7 +383,13 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
   }, [workspaceRoot]);
 
   useEffect(() => {
-    if (['assistant', 'acp-hub', 'routines', 'plugins'].includes(activeView)) setMoreFeaturesOpen(true);
+    hydrateVetoFeedback(botAccountScope);
+  }, [botAccountScope, hydrateVetoFeedback]);
+
+  useEffect(() => {
+    if (['kanban', 'token-usage', 'assistant', 'acp-hub', 'routines', 'plugins'].includes(activeView)) {
+      setMoreFeaturesOpen(true);
+    }
   }, [activeView]);
 
   useEffect(() => {
@@ -919,6 +1052,60 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
           <div className="mx-3 mb-2 space-y-1 text-xs">
             <button
               type="button"
+              aria-current={activeView === 'ketchup' ? 'page' : undefined}
+              onClick={() => { setButlerView('ketchup'); onNavigate?.(); }}
+              title={t('butler.history.navKetchupTitle')}
+              className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 transition ${
+                activeView === 'ketchup'
+                  ? 'bg-surface-4 font-semibold text-ink shadow-raise ring-1 ring-line'
+                  : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
+              }`}
+            >
+              <span className="flex items-center gap-2"><Inbox size={13} aria-hidden="true" />{t('butler.history.navKetchup')}</span>
+              {pendingKetchupCount > 0 ? (
+                <span className="rounded-full bg-warning/20 px-1.5 py-0.5 text-2xs font-semibold tabular-nums text-warning">
+                  {pendingKetchupCount > 99 ? '99+' : pendingKetchupCount}
+                </span>
+              ) : null}
+            </button>
+            <button
+              type="button"
+              aria-current={activeView === 'conversation' ? 'page' : undefined}
+              onClick={() => { setButlerView('conversation'); onNavigate?.(); }}
+              title={t('butler.history.navTeamTitle')}
+              className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 transition ${
+                activeView === 'conversation'
+                  ? 'bg-surface-4 font-semibold text-ink shadow-raise ring-1 ring-line'
+                  : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
+              }`}
+            >
+              <span className="flex items-center gap-2"><Users size={13} aria-hidden="true" />{t('butler.history.navTeam')}</span>
+              {visibleBotCount > 0 ? (
+                <span className="rounded-full bg-fill-2 px-1.5 py-0.5 text-2xs font-medium tabular-nums text-ink-2">
+                  {visibleBotCount}
+                </span>
+              ) : null}
+            </button>
+            <button
+              type="button"
+              aria-current={activeView === 'harness' ? 'page' : undefined}
+              onClick={() => { setButlerView('harness'); onNavigate?.(); }}
+              title={t('butler.history.navHarnessTitle')}
+              className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 transition ${
+                activeView === 'harness'
+                  ? 'bg-surface-4 font-semibold text-ink shadow-raise ring-1 ring-line'
+                  : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
+              }`}
+            >
+              <span className="flex items-center gap-2"><ShieldCheck size={13} aria-hidden="true" />{t('butler.history.navHarness')}</span>
+              {activeRecurrentClusterCount > 0 ? (
+                <span className="rounded-full bg-rose-500/15 px-1.5 py-0.5 text-2xs font-semibold tabular-nums text-rose-600 dark:text-rose-400">
+                  {activeRecurrentClusterCount}
+                </span>
+              ) : null}
+            </button>
+            <button
+              type="button"
               aria-current={activeView === 'kanban' ? 'page' : undefined}
               onClick={() => { setButlerView('kanban'); onNavigate?.(); }}
               className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 transition ${
@@ -1074,7 +1261,33 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
       <nav className="butler-codex-surface-nav work-first-primary-nav" aria-label={t('butler.history.aiCollabAria')}>
         <button
           type="button"
+          aria-current={activeView === 'ketchup' ? 'page' : undefined}
+          title={t('butler.history.navKetchupTitle')}
+          className={`flex h-8.5 w-full items-center justify-between rounded-lg px-2.5 text-xs transition ${
+            activeView === 'ketchup'
+              ? 'font-medium text-ink'
+              : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
+          }`}
+          onClick={() => {
+            setButlerView('ketchup');
+            onNavigate?.();
+          }}
+        >
+          <span className="flex items-center gap-2.5">
+            <Inbox size={15} className={activeView === 'ketchup' ? 'text-ink' : 'text-ink-3'} aria-hidden="true" />
+            <span>{t('butler.history.navKetchup')}</span>
+          </span>
+          {pendingKetchupCount > 0 ? (
+            <span className="rounded-full bg-warning/20 px-1.5 py-0.5 text-2xs font-semibold tabular-nums text-warning">
+              {pendingKetchupCount > 99 ? '99+' : pendingKetchupCount}
+            </span>
+          ) : null}
+        </button>
+
+        <button
+          type="button"
           aria-current={activeView === 'conversation' ? 'page' : undefined}
+          title={t('butler.history.navTeamTitle')}
           className={`flex h-8.5 w-full items-center justify-between rounded-lg px-2.5 text-xs transition ${
             activeView === 'conversation'
               ? 'font-medium text-ink'
@@ -1086,15 +1299,48 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
           }}
         >
           <span className="flex items-center gap-2.5">
-            <Bot size={15} className={activeView === 'conversation' ? 'text-ink' : 'text-ink-3'} aria-hidden="true" />
-            <span>{t('butler.history.navButler')}</span>
+            <Users size={15} className={activeView === 'conversation' ? 'text-ink' : 'text-ink-3'} aria-hidden="true" />
+            <span>{t('butler.history.navTeam')}</span>
           </span>
+          {visibleBotCount > 0 ? (
+            <span className="rounded-full bg-fill-2 px-1.5 py-0.5 text-2xs font-medium tabular-nums text-ink-2">
+              {visibleBotCount}
+            </span>
+          ) : null}
         </button>
 
         <button
           type="button"
-          aria-current={activeView === 'kanban' ? 'page' : undefined}
+          aria-current={activeView === 'harness' ? 'page' : undefined}
+          title={t('butler.history.navHarnessTitle')}
           className={`flex h-8.5 w-full items-center justify-between rounded-lg px-2.5 text-xs transition ${
+            activeView === 'harness'
+              ? 'font-medium text-ink'
+              : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
+          }`}
+          onClick={() => {
+            setButlerView('harness');
+            onNavigate?.();
+          }}
+        >
+          <span className="flex items-center gap-2.5">
+            <ShieldCheck size={15} className={activeView === 'harness' ? 'text-ink' : 'text-ink-3'} aria-hidden="true" />
+            <span>{t('butler.history.navHarness')}</span>
+          </span>
+          {activeRecurrentClusterCount > 0 ? (
+            <span className="rounded-full bg-rose-500/15 px-1.5 py-0.5 text-2xs font-semibold tabular-nums text-rose-600 dark:text-rose-400">
+              {activeRecurrentClusterCount}
+            </span>
+          ) : null}
+        </button>
+
+        <details className="work-first-more-features" open={moreFeaturesOpen} onToggle={(event) => setMoreFeaturesOpen(event.currentTarget.open)}>
+          <summary><MoreHorizontal size={15} aria-hidden="true" /><span>{t('butler.history.moreFeatures')}</span><ChevronRight size={13} aria-hidden="true" /></summary>
+          <div className="work-first-secondary-nav">
+        <button
+          type="button"
+          aria-current={activeView === 'kanban' ? 'page' : undefined}
+          className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-xs transition ${
             activeView === 'kanban'
               ? 'font-medium text-ink'
               : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
@@ -1105,7 +1351,7 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
           }}
         >
           <span className="flex items-center gap-2.5">
-            <SquareKanban size={15} className={activeView === 'kanban' ? 'text-ink' : 'text-ink-3'} aria-hidden="true" />
+            <SquareKanban size={14} className={activeView === 'kanban' ? 'text-ink' : 'text-ink-3'} aria-hidden="true" />
             <span>{t('butler.history.myWork')}</span>
           </span>
           {activeCardCount > 0 ? (
@@ -1118,7 +1364,7 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
         <button
           type="button"
           aria-current={activeView === 'token-usage' ? 'page' : undefined}
-          className={`flex h-8.5 w-full items-center justify-between rounded-lg px-2.5 text-xs transition ${
+          className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-xs transition ${
             activeView === 'token-usage'
               ? 'font-medium text-ink'
               : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
@@ -1130,14 +1376,11 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
           title={t('butler.history.navTokenUsageTitle')}
         >
           <span className="flex items-center gap-2.5">
-            <BarChart3 size={15} className={activeView === 'token-usage' ? 'text-ink' : 'text-ink-3'} aria-hidden="true" />
+            <BarChart3 size={14} className={activeView === 'token-usage' ? 'text-ink' : 'text-ink-3'} aria-hidden="true" />
             <span>{t('butler.history.navTokenUsage')}</span>
           </span>
         </button>
 
-        <details className="work-first-more-features" open={moreFeaturesOpen} onToggle={(event) => setMoreFeaturesOpen(event.currentTarget.open)}>
-          <summary><MoreHorizontal size={15} aria-hidden="true" /><span>{t('butler.history.moreFeatures')}</span><ChevronRight size={13} aria-hidden="true" /></summary>
-          <div className="work-first-secondary-nav">
         <button
           type="button"
           aria-current={activeView === 'assistant' ? 'page' : undefined}

@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { ButlerWorkspaceView } from '../lib/butlerWorkspace';
+import { DEFAULT_BUTLER_VIEW, type ButlerWorkspaceView } from '../lib/butlerWorkspace';
 import {
   AI_RUNTIME_PROVIDER_STORAGE_KEY,
   getAiRuntimeProvider,
@@ -226,6 +226,8 @@ interface UIState {
   openCommandCenter: () => void;
   seedComposer: (text: string, mode?: 'command' | 'append') => void;
   seedRoomButler: (rid: string, text: string) => void;
+  openButlerKetchup: () => void;
+  openButlerHarness: () => void;
   openButlerConversation: (focusSessionKey?: string) => void;
   openButlerAssistant: (tab?: 'briefing' | 'cognition' | 'skills' | 'memories' | 'archive') => void;
   openWorkPanel: (targetWorkId?: string | null) => void;
@@ -256,7 +258,7 @@ export const useUI = create<UIState>((set) => ({
   switcherCommandCenter: false,
   composerSeed: null,
   roomButlerDraftSeed: null,
-  butlerView: 'conversation',
+  butlerView: DEFAULT_BUTLER_VIEW,
   assistantTab: 'briefing',
   selectedHostedSessionKey: null,
   selectedAcpAgentId: null,
@@ -276,7 +278,7 @@ export const useUI = create<UIState>((set) => ({
       set(m === 'butler-view'
           ? {
             module: m,
-            butlerView: 'conversation',
+            butlerView: DEFAULT_BUTLER_VIEW,
             selectedHostedSessionKey: null,
           }
         : { module: m, initialSettingsSection });
@@ -297,6 +299,24 @@ export const useUI = create<UIState>((set) => ({
     set((state) => ({ composerSeed: { text, nonce: (state.composerSeed?.nonce ?? 0) + 1, mode } })),
   seedRoomButler: (rid, text) =>
     set((state) => ({ roomButlerDraftSeed: { rid, text, nonce: (state.roomButlerDraftSeed?.nonce ?? 0) + 1 } })),
+  openButlerKetchup: () => {
+    if (!runtimeFeatures().butler) return;
+    persistUIState({ module: 'butler-view' });
+    set({
+      module: 'butler-view',
+      butlerView: 'ketchup',
+      selectedHostedSessionKey: null,
+    });
+  },
+  openButlerHarness: () => {
+    if (!runtimeFeatures().butler) return;
+    persistUIState({ module: 'butler-view' });
+    set({
+      module: 'butler-view',
+      butlerView: 'harness',
+      selectedHostedSessionKey: null,
+    });
+  },
   openButlerConversation: (focusSessionKey?: string) => {
     if (!runtimeFeatures().butler) return;
     persistUIState({ module: 'butler-view' });

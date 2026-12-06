@@ -94,5 +94,13 @@ test('可编程入口只通过 butlerView 驱动任务、已安排、插件三�
   assert.equal(useUI.getState().butlerView, 'plugins');
 
   useUI.getState().setModule('butler-view');
-  assert.equal(useUI.getState().butlerView, 'conversation');
+  assert.equal(useUI.getState().butlerView, 'ketchup');
+
+  useUI.getState().openButlerHarness();
+  assert.equal(useUI.getState().module, 'butler-view');
+  assert.equal(useUI.getState().butlerView, 'harness');
+
+  useUI.getState().openButlerKetchup();
+  assert.equal(useUI.getState().module, 'butler-view');
+  assert.equal(useUI.getState().butlerView, 'ketchup');
 });

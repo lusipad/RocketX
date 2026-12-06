@@ -70,6 +70,19 @@ async function openNativeTask(page: Page): Promise<string[]> {
     await useCodexWorkspace.getState().resumeThread('native-thread');
   });
   await page.getByRole('navigation', { name: 'RocketX 主导航' }).getByRole('button', { name: /^管家$/ }).click();
+  await expect(page.getByTestId('ketchup-home-surface')).toBeVisible();
+  const teamButton = page.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^同事/ });
+  if (await teamButton.isVisible()) {
+    await teamButton.click();
+  } else {
+    await page.evaluate(async () => {
+      const loadUi = new Function('return import("/src/stores/ui.ts")') as () => Promise<{
+        useUI: { getState: () => { setButlerView: (view: string) => void } };
+      }>;
+      const { useUI } = await loadUi();
+      useUI.getState().setButlerView('conversation');
+    });
+  }
   await expect(page.getByRole('region', { name: 'Codex 任务' })).toBeVisible();
   return pageErrors;
 }

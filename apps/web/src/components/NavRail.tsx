@@ -28,11 +28,13 @@ import { useI18n, type MessageKey } from '../i18n';
 import { useAuth } from '../stores/auth';
 import { useCommandUi } from '../stores/commandUi';
 import { useChat } from '../stores/chat';
+import { normalizeSuggestionTitleKey } from '../lib/botLookAround';
 import { hasAiParticipantDrag, hasButlerShareDrag } from '../lib/butlerChatBridge';
 import { isOverdue, todayKey, useTodos } from '../stores/todos';
 import { useCalendar, eventsForDate, isEventDone } from '../stores/calendar';
 import { useUI } from '../stores/ui';
 import { useFocus } from '../stores/focus';
+import { useAcpAgents } from '../stores/acpAgents';
 import { useWorkLedger } from '../stores/workLedger';
 import { useBotLookAround } from '../stores/botLookAround';
 import { useBotTrust } from '../stores/botTrust';
@@ -197,6 +199,7 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
   const workCards = useWorkLedger((s) => s.cards);
   const workSessions = useWorkLedger((s) => s.sessions);
   const workActions = useWorkLedger((s) => s.actions);
+  const acpSessions = useAcpAgents((s) => s.sessions);
   const butlerAccountScope = useAuth(() => resolveButlerAccountScope());
   const lookScope = useBotLookAround((s) => s.accountScope);
   const lookSuggestions = useBotLookAround((s) => s.suggestions);
@@ -212,6 +215,7 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
 
   const { butlerProactiveCount, butlerPendingVetoCount } = useMemo(() => {
     const liveVetoIds = new Set<string>();
+    const seenTitleKeys = new Set<string>();
     if (trustScope === butlerAccountScope) {
       for (const item of vetoActions) {
         if (
@@ -219,6 +223,8 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
           (item.status === 'pending' || item.status === 'ready_to_execute')
         ) {
           liveVetoIds.add(item.id);
+          const titleKey = normalizeSuggestionTitleKey(item.title);
+          if (titleKey) seenTitleKeys.add(titleKey);
         }
       }
     }
@@ -226,22 +232,47 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
     let unseenSuggestions = 0;
     if (lookScope === butlerAccountScope) {
       for (const item of lookSuggestions) {
-        if (item.status !== 'open' || item.seenAt !== undefined) continue;
+        if (item.status !== 'open') continue;
+        const titleKey = normalizeSuggestionTitleKey(item.title);
+        if (titleKey) seenTitleKeys.add(titleKey);
+        if (item.seenAt !== undefined) continue;
         if (item.vetoActionId && liveVetoIds.has(item.vetoActionId)) continue;
         unseenSuggestions += 1;
       }
     }
-    const unreadNonSilentInsights =
-      cognitionScope === butlerAccountScope
-        ? cognitionInsights.filter(
-            (item) => item.status === 'unread' && item.level !== 'silent_log',
-          ).length
-        : 0;
+    let unreadNonSilentInsights = 0;
+    if (cognitionScope === butlerAccountScope) {
+      for (const item of cognitionInsights) {
+        if (item.status !== 'unread' || item.level === 'silent_log') continue;
+        if (
+          (item.ref?.actionId && liveVetoIds.has(item.ref.actionId)) ||
+          item.suggestedActions?.some((action) => action.actionId && liveVetoIds.has(action.actionId))
+        ) {
+          continue;
+        }
+        const titleKey = normalizeSuggestionTitleKey(item.title);
+        if (titleKey && seenTitleKeys.has(titleKey)) continue;
+        if (titleKey) seenTitleKeys.add(titleKey);
+        unreadNonSilentInsights += 1;
+      }
+    }
+    const seenPermissionRequestIds = new Set<string>();
+    for (const session of Object.values(acpSessions)) {
+      if (session.accountScope && session.accountScope !== butlerAccountScope) continue;
+      for (const perm of session.pendingPermissions) {
+        const reqKey = perm.requestId || `${session.sessionKey}:${perm.createdAt}`;
+        if (seenPermissionRequestIds.has(reqKey)) continue;
+        seenPermissionRequestIds.add(reqKey);
+      }
+    }
+    const pendingAcpPermissions = seenPermissionRequestIds.size;
     return {
-      butlerProactiveCount: unseenSuggestions + pendingOrReadyVetos + unreadNonSilentInsights,
+      butlerProactiveCount:
+        unseenSuggestions + pendingOrReadyVetos + unreadNonSilentInsights + pendingAcpPermissions,
       butlerPendingVetoCount: pendingOrReadyVetos,
     };
   }, [
+    acpSessions,
     butlerAccountScope,
     cognitionInsights,
     cognitionScope,

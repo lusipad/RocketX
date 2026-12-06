@@ -509,6 +509,19 @@ async function openWorkspace(page: Page): Promise<void> {
   await page.getByRole('navigation', { name: 'RocketX 主导航' })
     .getByRole('button', { name: /^管家$/, exact: true })
     .click();
+  await expect(page.getByTestId('ketchup-home-surface')).toBeVisible();
+  const mobileNav = page.getByRole('button', { name: '打开任务列表', exact: true });
+  if (await mobileNav.isVisible()) {
+    await mobileNav.click();
+    await page.getByRole('dialog', { name: '任务列表', exact: true })
+      .getByRole('navigation', { name: 'AI 协作' })
+      .getByRole('button', { name: /^同事/ })
+      .click();
+  } else {
+    await page.getByRole('navigation', { name: 'AI 协作' })
+      .getByRole('button', { name: /^同事/ })
+      .click();
+  }
   await expect(page.getByRole('region', { name: '任务', exact: true })).toBeVisible();
 }
 

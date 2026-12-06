@@ -135,12 +135,12 @@ test('完整日常界面突出工作和下一步，桌面与窄窗均可操作',
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.screenshot({ path: `${output}/work-list-900.png`, fullPage: true });
   await page.setViewportSize({ width: 1440, height: 960 });
-  await host.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: '管家', exact: true }).click();
+  await host.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^同事/ }).click();
   await expect(host.getByRole('heading', { name: '有什么事交给我？', exact: true })).toBeVisible();
   await page.screenshot({ path: `${output}/assistant-1440.png`, fullPage: true });
   await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
   await expect(host.locator('.work-first-suggestions button').first()).toHaveCSS('background-color', 'rgb(255, 255, 255)');
-  await expect(host.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: '管家', exact: true })).toHaveCSS('color', 'rgb(22, 25, 32)');
+  await expect(host.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^同事/ })).toHaveCSS('color', 'rgb(22, 25, 32)');
   await page.screenshot({ path: `${output}/assistant-light-1440.png`, fullPage: true, animations: 'disabled' });
 });
 

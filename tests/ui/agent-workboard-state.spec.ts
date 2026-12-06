@@ -108,11 +108,14 @@ test('协作区以管家和工作台为主入口，执行器与原有业务入�
     (domModule.default ?? domModule).createRoot(host).render((reactModule.default ?? reactModule).createElement(History));
   });
   const nav = page.locator('#navigation-under-test').getByRole('navigation', { name: 'AI 协作', exact: true });
-  const labels = await nav.getByRole('button').allTextContents();
-  expect(labels.slice(0, 2).map((text) => text.trim())).toEqual(['管家', '我的工作']);
+  const labels = (await nav.getByRole('button').allTextContents()).map((text) => text.trim());
+  expect(labels).toHaveLength(3);
+  expect(labels[0]).toMatch(/^简报(?:\d+|99\+)?$/);
+  expect(labels[1]).toMatch(/^同事(?:\d+)?$/);
+  expect(labels[2]).toMatch(/^护栏(?:\d+)?$/);
+  await nav.getByText('更多功能', { exact: true }).click();
   await nav.getByRole('button', { name: '我的工作', exact: true }).click();
   await expect(nav.getByRole('button', { name: '我的工作', exact: true })).toHaveAttribute('aria-current', 'page');
-  await nav.getByText('更多功能', { exact: true }).click();
   await nav.getByRole('button', { name: '执行器与会话', exact: true }).click();
   expect(await page.evaluate(() => (window as any).__readNavigationState().view)).toBe('acp-hub');
   await nav.getByRole('button', { name: '拉取请求', exact: true }).click();

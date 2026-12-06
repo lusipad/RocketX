@@ -12,6 +12,7 @@ import {
 import { useBotLookAround } from '../stores/botLookAround';
 import { useBotProfiles } from '../stores/botProfiles';
 import { useBotTrust } from '../stores/botTrust';
+import { useVetoFeedback } from '../stores/vetoFeedback';
 
 export interface BotWakeupBridgeProps {
   accountScope: string;
@@ -118,9 +119,14 @@ export function BotWakeupBridge({
       let unlistenVetoReady: (() => void) | null = null;
       let unlistenLookAround: (() => void) | null = null;
 
-      // Hydrate Look-Around synchronously and prime trust/daemon badge state right on mount.
+      // Hydrate Look-Around & Veto-Feedback synchronously and prime trust/daemon badge state right on mount.
       try {
         useBotLookAround.getState().hydrate(accountScope);
+      } catch {
+        // Ignore invalid scope or storage issues during early boot.
+      }
+      try {
+        useVetoFeedback.getState().hydrate(accountScope);
       } catch {
         // Ignore invalid scope or storage issues during early boot.
       }

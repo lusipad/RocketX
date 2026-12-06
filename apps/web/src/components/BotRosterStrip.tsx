@@ -1,8 +1,13 @@
 import { useEffect, useMemo } from 'react';
 import { Loader2, Plus, SlidersHorizontal } from 'lucide-react';
-import { useT, type TranslateFn } from '../i18n';
+import { useT, type MessageKey, type TranslateFn } from '../i18n';
 import { startOfLocalDayMs, type BotLookAroundRunRecord } from '../lib/botLookAround';
 import { isDefaultBuiltinBotName } from '../lib/botProfiles';
+import {
+  deriveBotTrustTier,
+  trustTierToBadgeCode,
+  type BotTrustBadgeCode,
+} from '../lib/ketchupFeed';
 import { selectOpenSuggestions, useBotLookAround } from '../stores/botLookAround';
 import { useBotProfiles } from '../stores/botProfiles';
 import { useBotTrust } from '../stores/botTrust';
@@ -16,6 +21,26 @@ export interface BotRosterStripProps {
 const DEFAULT_AVATAR_COLOR = '#6366f1';
 const DEFAULT_LOCAL_SCOPE = 'local-user@local';
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+const TIER_LABEL_KEY: Record<BotTrustBadgeCode, MessageKey> = {
+  L1: 'agent.harness.botTier.L1',
+  L2: 'agent.harness.botTier.L2',
+  L3: 'agent.harness.botTier.L3',
+  L4: 'agent.harness.botTier.L4',
+};
+
+function tierPillClass(code: BotTrustBadgeCode): string {
+  switch (code) {
+    case 'L4':
+      return 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300';
+    case 'L3':
+      return 'bg-primary-light text-primary';
+    case 'L2':
+      return 'bg-warning/15 text-warning';
+    case 'L1':
+      return 'bg-fill-2 text-ink-3';
+  }
+}
 
 function pad2(value: number): string {
   return String(value).padStart(2, '0');
@@ -60,6 +85,8 @@ export function BotRosterStrip({
 
   const trustScope = useBotTrust((s) => s.accountScope);
   const vetoActions = useBotTrust((s) => s.vetoActions);
+  const trustStatsByBotId = useBotTrust((s) => s.trustStatsByBotId);
+  const optimisticModeByBotId = useBotTrust((s) => s.optimisticModeByBotId);
 
   const visibleBots = storeAccountScope === normalizedScope ? bots : [];
   const lookMatchesScope = lookScope === normalizedScope;
@@ -137,6 +164,21 @@ export function BotRosterStrip({
             const lastLookAt = lookMatchesScope
               ? findLastLookEndedAt(botStatesById[bot.id]?.runs)
               : undefined;
+            const optimisticMode = trustMatchesScope
+              ? Boolean(optimisticModeByBotId[bot.id])
+              : false;
+            const tierCode = trustTierToBadgeCode(
+              deriveBotTrustTier(bot.permissionMode, optimisticMode),
+            );
+            const trustStats = trustMatchesScope ? trustStatsByBotId[bot.id] : undefined;
+            const tierTitlePart = t(TIER_LABEL_KEY[tierCode]);
+            const statsSuffix =
+              trustStats && (trustStats.deliveries > 0 || trustStats.vetoes > 0)
+                ? ` · ${t('agent.harness.botStatsLine', {
+                    accepted: trustStats.deliveries,
+                    vetoed: trustStats.vetoes,
+                  })}`
+                : '';
             const baseTitle = bot.paused
               ? t('agent.bots.botPillPausedTitle', { name: displayName })
               : t('agent.bots.botPillTitle', { name: displayName });
@@ -147,7 +189,7 @@ export function BotRosterStrip({
                     time: formatRosterLookTime(lastLookAt, Date.now(), t),
                   })
                 : '';
-            const pillTitle = `${baseTitle}${lookSuffix}`;
+            const pillTitle = `${baseTitle} · ${tierTitlePart}${statsSuffix}${lookSuffix}`;
 
             return (
               <div
@@ -189,6 +231,13 @@ export function BotRosterStrip({
                     className={`${compact ? 'max-w-[68px]' : 'max-w-[84px]'} truncate text-xs font-medium`}
                   >
                     {displayName}
+                  </span>
+                  <span
+                    data-testid="bot-roster-tier-badge"
+                    aria-label={tierTitlePart}
+                    className={`shrink-0 rounded-full px-1 py-0.5 text-2xs font-semibold leading-none tabular-nums ${tierPillClass(tierCode)}`}
+                  >
+                    {tierCode}
                   </span>
                   {badgeCount > 0 ? (
                     <span

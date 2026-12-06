@@ -2497,7 +2497,7 @@ export async function executeBotSuggestion(
 
   if (input.mode === 'draft') {
     useBotProfiles.getState().selectBot(suggestion.botId);
-    useUI.getState().setModule('butler-view');
+    useUI.getState().openButlerConversation();
     input.onDraft?.(suggestion.ask, suggestion.botId);
     return { ok: true, botId: suggestion.botId };
   }
@@ -2519,7 +2519,7 @@ export async function executeBotSuggestion(
         });
       }
       if (isScopeFenceValid(scope, epoch, initialAuthScope)) {
-        useUI.getState().setModule('butler-view');
+        useUI.getState().openButlerConversation();
         useAgentAttention.getState().setDrawerOpen(false);
       }
       return {

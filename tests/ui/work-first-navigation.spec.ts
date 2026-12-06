@@ -46,7 +46,11 @@ async function mountConversation(page: Page, options: { history?: boolean; view?
 test('默认导航突出管家与我的工作，管理按需展开且没有空分组', async ({ page }) => {
   const surface = await mountConversation(page);
   const nav = surface.getByRole('navigation', { name: 'AI 协作', exact: true });
-  expect(await nav.getByRole('button').allTextContents()).toEqual(['管家', '我的工作', 'Token 用量']);
+  const primaryLabels = (await nav.getByRole('button').allTextContents()).map((text) => text.trim());
+  expect(primaryLabels).toHaveLength(3);
+  expect(primaryLabels[0]).toMatch(/^简报(?:\d+|99\+)?$/);
+  expect(primaryLabels[1]).toMatch(/^同事(?:\d+)?$/);
+  expect(primaryLabels[2]).toMatch(/^护栏(?:\d+)?$/);
   await expect(surface.getByRole('button', { name: '执行器与会话', exact: true })).toBeHidden();
   await expect(surface.getByText('系统工作区', { exact: true })).toHaveCount(0);
   await expect(surface.getByText('个人项目', { exact: true })).toHaveCount(0);
@@ -137,6 +141,7 @@ test('窄屏导航展开更多或搜索时不关闭，完成导航或Escape后�
   await expect(drawer).toBeHidden();
   await expect(opener).toBeFocused();
   await opener.click();
+  await drawer.locator('.work-first-more-features > summary').click();
   await drawer.getByRole('button', { name: '我的工作', exact: true }).click();
   await expect(drawer).toBeHidden();
   expect(await page.evaluate(() => (window as any).__readNavigationView())).toBe('kanban');

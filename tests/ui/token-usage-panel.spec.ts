@@ -118,6 +118,7 @@ test('管家侧栏一键直达 Token 消耗统计面板，支持时间/引擎交
     useUI.getState().setModule('butler-view');
   });
 
+  await page.locator('details.work-first-more-features > summary').click();
   const navBtn = page.getByRole('button', { name: 'Token 用量' });
   await expect(navBtn).toBeVisible();
   await navBtn.click();

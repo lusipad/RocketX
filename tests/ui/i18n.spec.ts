@@ -95,9 +95,42 @@ test.describe('en-US authenticated multi-module coverage', () => {
     expect(await visibleUiTextWithoutSelfLabels(page)).not.toMatch(CJK_RE);
 
     await nav.getByRole('button', { name: /^Butler/ }).click();
+    await expect(page.getByTestId('ketchup-home-surface')).toBeVisible();
+    expect(await visibleUiTextWithoutSelfLabels(page)).not.toMatch(CJK_RE);
+
+    const butlerNav = page.getByRole('complementary', { name: 'AI Butler navigation' });
+    await butlerNav.getByRole('button', { name: /^Harness/ }).click();
+    await expect(page.getByTestId('harness-surface')).toBeVisible();
+    expect(await visibleUiTextWithoutSelfLabels(page)).not.toMatch(CJK_RE);
+
+    const teamBtn = butlerNav.getByRole('button', { name: /^Team/ });
+    if (await teamBtn.isVisible()) {
+      await teamBtn.click();
+    } else {
+      await page.evaluate(async () => {
+        const { useUI } = await new Function('return import("/src/stores/ui.ts")')();
+        useUI.getState().setButlerView('conversation');
+      });
+    }
     await expect(
       page.getByText(/Open unified board|Configure in Settings|Hand off tasks to Butler in Desktop|What can I take care of for you/).first(),
     ).toBeVisible();
+    expect(await visibleUiTextWithoutSelfLabels(page)).not.toMatch(CJK_RE);
+
+    // Also verify native Pi primary nav ('Ketchup' / 'Team' / 'Harness') stays 100% English.
+    await page.evaluate(async () => {
+      const { useUI } = await new Function('return import("/src/stores/ui.ts")')();
+      useUI.setState({ aiRuntimeProvider: 'pi', butlerView: 'ketchup' });
+    });
+    const collabNav = page.getByRole('navigation', { name: 'AI collaboration' });
+    await expect(collabNav.getByRole('button', { name: /^Team/ })).toBeVisible();
+    await collabNav.getByRole('button', { name: /^Team/ }).click();
+    await expect(
+      page.getByText(/Hand off tasks to Butler in Desktop|What can I take care of for you/).first(),
+    ).toBeVisible();
+    expect(await visibleUiTextWithoutSelfLabels(page)).not.toMatch(CJK_RE);
+    await collabNav.getByRole('button', { name: /^Harness/ }).click();
+    await expect(page.getByTestId('harness-surface')).toBeVisible();
     expect(await visibleUiTextWithoutSelfLabels(page)).not.toMatch(CJK_RE);
 
     expect(pageErrors).toEqual([]);

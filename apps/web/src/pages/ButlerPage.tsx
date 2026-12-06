@@ -14,6 +14,8 @@ import ButlerConversationHistory from '../components/ButlerConversationHistory';
 import ButlerPluginsPage from '../components/ButlerPluginsPage';
 import ButlerRoutines from '../components/ButlerRoutines';
 import ButlerTokenUsagePanel from '../components/ButlerTokenUsagePanel';
+import HarnessSurface from '../components/HarnessSurface';
+import KetchupHomeSurface from '../components/KetchupHomeSurface';
 import NeedsYouDrawer, { useGlobalAttentionBridge } from '../components/NeedsYouDrawer';
 import WorkKanbanBoard from '../components/WorkKanbanBoard';
 import { useT } from '../i18n';
@@ -220,6 +222,10 @@ export default function ButlerPage() {
       <main className="butler-workspace-stage min-h-0 min-w-0 flex-1 overflow-hidden">
         {activeView === 'kanban' ? (
           <ManagedSurface><WorkKanbanBoard defaultViewMode="list" initialWork={initialWork?.scope === scope ? initialWork : null} /></ManagedSurface>
+        ) : activeView === 'ketchup' ? (
+          <ManagedSurface><KetchupHomeSurface accountScope={scope} /></ManagedSurface>
+        ) : activeView === 'harness' ? (
+          <ManagedSurface><HarnessSurface accountScope={scope} /></ManagedSurface>
         ) : activeView === 'token-usage' ? (
           <ManagedSurface><ButlerTokenUsagePanel /></ManagedSurface>
         ) : activeView === 'assistant' ? (
