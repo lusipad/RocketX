@@ -1,5 +1,19 @@
 # 更新日志
 
+## v0.58.0 - 2026-12-06
+
+### 多引擎主动环顾（Look-Around）与高信号自动否决闭环
+
+- 新增默认开启的工作日定时只读环顾（`botLookAround.ts`、`botLookAroundRuntime.ts`，默认每 `4h` 且 `22:00–08:00` 静默）与 Rust `60s` 后台心跳事件（`bot_daemon.rs` 发射 `butler-bot-lookaround-tick`，含 `15s` 启动宽限、抗时钟回拨与主窗口最小化托盘保活）；将 `BotWakeupBridge` 提升至全局挂载（单主控去重、备机接力与 `AbortController` 卸载取消），并内置 3 次失败自动暂停熔断、静默标记 `BOT_QUIET_MARKER` 与已否决/已启动建议防复活（新失败 SHA 仍正常浮出）。
+- 零成本预扫本机与远端雷达信号，对 GitHub `ci_failed` / `changes_requested` 自动执行只读预调查（单轮最多 3 项）并入队默认 `15` 分钟（`900s`）可否决倒计时；强制使用独立隔离 `AppServerController` 与 `allowedDynamicTools` 只读白名单，严格校验非 UNC 本机仓库路径与仓库名匹配，加固 `containsAnySecret`（拦截控制字符、零宽字符、全角字符、换行拆分与迭代 JSON 转义）及 `prChecksFixPrompt.ts` XML 围栏防逃逸；同步新增 `bot_suggest_next_step` 宿主工具、去重角标与双语文案。
+
+### Poteto（土豆姐）交互重构与反向信任工程（Phases 1–4）
+
+- **简报（Ketchup）默认首屏与三主面减法**：AI 管家默认首屏切至 `简报 / Ketchup`（`KetchupHomeSurface`），以单一去重 `DecisionItem[]` 汇聚待拍板权限、否决倒计时、远端洞察与离开摘要，支持 `1s` 实时倒计时、`J/K/Enter/V/D/Escape` 键盘极速分拣（输入框/IME/弹窗打开时自动禁用）、不可逆操作四路二次确认、内联非阻塞「否决即教学」标签（同因满 2 次自动聚类 `/correct` 固化提案）、4 段退出谓词进度条、24 小时交付成果与底部 `Goal Bar`（`自主推进 / 先采访 / 逐步确认`）；侧栏精简为严格 3 主面（`简报 / 同事 / 护栏`），6 项传统视图收纳进 `<details>`，并移除对话页 3 处重复提示条（替换为 `KetchupConversationBanner`，无待办零 DOM，`ButlerConversation.tsx` 降至 `1737` 行）。
+- **5 类原生结构化消息卡、Rust 凭据库与手机端 IM 遥控**：新增 `<bot_home>/.secrets/<connector>.json` 写只读掩码凭据库（`0o700`/`0o600`、`zeroize`、`sha2` 前缀、屏蔽 Windows 保留设备名与符号链接，自动排除导出）；解析并内联渲染 5 类结构化消息卡（采访 / 复述确认 / `secret-request` / 内联否决 / 交付卡，`BotStructuredMessageCards` 提交后立即擦除明文密码且未水合否决卡默认 fail-closed）；打通 Rocket.Chat 授权手机端短口令（`/ketchup`、`ok`/`approve`、`veto [id] [reason]`、`babysit [repo] pr <n>`，fail-closed 操作者鉴权、防止 `ok thanks` / `ok veto` 误触发、硬拦截不可逆操作远程盲放行）与频道即岗位快捷绑定。
+- **只追加审计轨迹、诚实异构模型抽查与 `/reflect` 进化提案**：新增 `<bot_home>/decisions.tsv` 只追加 6 列审计日志（`4 MiB` 上限、`0o600`、剥离 Unicode `Cf` 零宽/双向字符后防公式注入、拒收混淆/拆分密钥、读取时脱敏被篡改单元格、导出自动排除）；上线 5 层反向信任金字塔、`Rule ↔ Enforcer` 实时扫描表、诚实异构模型 `Attention` 抽查（未知厂商或默认同源引擎绝不伪标 `Cross-model`，无可用异构模型时诚实降级 `static-checker`）与 `/reflect` Diff 提案卡（写回 `MEMORY.md` / `SOUL.md` 并保留 `.history/undo.jsonl` 撤销链）。
+- **本地受鉴权 Webhook 服务与 `make-bot-ui` 控制页生成器**：新增零额外 crate 的 Rust HTTP Webhook 服务（`bot_webhook.rs`，默认关闭且默认仅监听 `127.0.0.1`，支持 `0.0.0.0` 显式局域网/Tailscale 开关、`rkx_wh_<64hex>` 一次性密钥与 16B 加盐 SHA-256 恒定时间比对、`8 KiB` 请求头 / `64 KiB` 请求体 / `5s` 超时 / 16 并发 / 滑动窗口限流 `30/60s` 单钩子 & `60/60s` 单 IP、严格请求头白名单与 `<webhook_event>` 隔离入队）；配套 `HarnessWebhookSection` 与 `make-bot-ui` 一键脚手架生成器（零前端密钥 `index.html`、零依赖 Node 代理 `server.mjs` 含 `8s` 超时与 `0o600` 失败事件日志、`.env.example`）。
+
 ## v0.57.0 - 2026-12-04
 
 ### 统一 Bot MCP / CLI 工具桥与引擎无关 Bot 运行时
