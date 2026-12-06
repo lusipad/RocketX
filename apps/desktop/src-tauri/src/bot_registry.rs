@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     fmt::Write as _,
     fs::{self, OpenOptions},
-    io::Write as _,
+    io::{Read as _, Seek as _, SeekFrom, Write as _},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
@@ -50,6 +50,19 @@ const MAX_IMPORT_TOPICS: usize = 64;
 pub const BUILTIN_BUTLER_ID: &str = "bot:butler";
 pub const BUILTIN_BUTLER_SLUG: &str = "butler";
 pub const BOT_PACKAGE_SCHEMA_VERSION: u32 = 1;
+pub const DECISION_LOG_FILENAME: &str = "decisions.tsv";
+pub const DECISION_LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+const DECISION_LOG_HEADER: &str = "ts\tphase\tdecision\twhy\tevidence\tresult\n";
+const DECISION_LOG_DEFAULT_LIMIT: usize = 50;
+const DECISION_LOG_MIN_LIMIT: usize = 1;
+const DECISION_LOG_MAX_LIMIT: usize = 200;
+const DECISION_LOG_MAX_PHASE_CHARS: usize = 48;
+const DECISION_LOG_MAX_DECISION_CHARS: usize = 400;
+const DECISION_LOG_MAX_WHY_CHARS: usize = 400;
+const DECISION_LOG_MAX_EVIDENCE_CHARS: usize = 400;
+const DECISION_LOG_MAX_RESULT_CHARS: usize = 120;
+const DECISION_LOG_MAX_SECRET_DECODE_PASSES: usize = 5;
 
 const DEFAULT_BUILTIN_NAME: &str = "Butler";
 const DEFAULT_BUILTIN_PURPOSE: &str =
@@ -257,6 +270,17 @@ pub struct BotSecretMetadata {
     pub masked_preview: String,
     pub sha256_prefix: String,
     pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BotDecisionLogEntry {
+    pub ts: String,
+    pub phase: String,
+    pub decision: String,
+    pub why: String,
+    pub evidence: String,
+    pub result: String,
 }
 
 // Intentionally omits `Debug` so plaintext secret values can never be logged via `{:?}`.
@@ -2590,6 +2614,749 @@ pub(crate) fn delete_bot_secret_in_root(
     Ok(true)
 }
 
+// ---- Append-Only Decision Log (<bot_home>/decisions.tsv) ----
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn format_utc_iso8601_from_unix_secs(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let secs_of_day = unix_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's proleptic Gregorian civil_from_days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn now_utc_iso8601() -> String {
+    let unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format_utc_iso8601_from_unix_secs(unix_secs)
+}
+
+fn parse_ascii_digits<const N: usize>(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() != N {
+        return None;
+    }
+    let mut acc = 0_u32;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc * 10 + u32::from(b - b'0');
+    }
+    Some(acc)
+}
+
+fn is_valid_iso8601_timestamp(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 20 || bytes.len() > 40 {
+        return false;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return false;
+    }
+    let Some(year) = parse_ascii_digits::<4>(&bytes[0..4]) else {
+        return false;
+    };
+    let Some(month) = parse_ascii_digits::<2>(&bytes[5..7]) else {
+        return false;
+    };
+    let Some(day) = parse_ascii_digits::<2>(&bytes[8..10]) else {
+        return false;
+    };
+    let Some(hour) = parse_ascii_digits::<2>(&bytes[11..13]) else {
+        return false;
+    };
+    let Some(minute) = parse_ascii_digits::<2>(&bytes[14..16]) else {
+        return false;
+    };
+    let Some(second) = parse_ascii_digits::<2>(&bytes[17..19]) else {
+        return false;
+    };
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return false;
+    }
+    let max_day = u32::from(days_in_month(i64::from(year), month as u8));
+    if day < 1 || day > max_day {
+        return false;
+    }
+
+    let mut idx = 19;
+    if bytes.get(idx) == Some(&b'.') {
+        idx += 1;
+        let frac_start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        let frac_len = idx - frac_start;
+        if !(1..=9).contains(&frac_len) {
+            return false;
+        }
+    }
+
+    match &bytes[idx..] {
+        [b'Z'] => true,
+        [sign, h1, h2, b':', m1, m2] if matches!(*sign, b'+' | b'-') => {
+            let Some(off_h) = parse_ascii_digits::<2>(&[*h1, *h2]) else {
+                return false;
+            };
+            let Some(off_m) = parse_ascii_digits::<2>(&[*m1, *m2]) else {
+                return false;
+            };
+            off_h <= 23 && off_m <= 59
+        }
+        _ => false,
+    }
+}
+
+fn is_unicode_format_obfuscation(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00ad}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202f}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+    )
+}
+
+fn fold_fullwidth_ascii_char(ch: char) -> char {
+    let code = ch as u32;
+    if (0xff01..=0xff5e).contains(&code) {
+        char::from(((code - 0xff01) + 0x21) as u8)
+    } else if code == 0x3000 {
+        ' '
+    } else {
+        ch
+    }
+}
+
+fn strip_invisible_secret_obfuscation(input: &str) -> String {
+    input
+        .chars()
+        .filter(|&ch| {
+            let is_non_ws_ctrl =
+                ch == '\0' || (ch.is_control() && !matches!(ch, '\t' | '\r' | '\n' | '\u{0085}'));
+            !is_non_ws_ctrl && !is_unicode_format_obfuscation(ch)
+        })
+        .collect()
+}
+
+fn fold_fullwidth_ascii(input: &str) -> String {
+    input.chars().map(fold_fullwidth_ascii_char).collect()
+}
+
+fn is_decision_line_break(ch: char) -> bool {
+    matches!(ch, '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}')
+}
+
+fn collapse_wrapped_line_breaks(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if matches!(chars[i], ' ' | '\t') {
+            let ws_start = i;
+            while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+                i += 1;
+            }
+            if i < chars.len() && is_decision_line_break(chars[i]) {
+                while i < chars.len()
+                    && (is_decision_line_break(chars[i]) || matches!(chars[i], ' ' | '\t'))
+                {
+                    i += 1;
+                }
+            } else {
+                for &ch in &chars[ws_start..i] {
+                    out.push(ch);
+                }
+            }
+        } else if is_decision_line_break(chars[i]) {
+            while i < chars.len()
+                && (is_decision_line_break(chars[i]) || matches!(chars[i], ' ' | '\t'))
+            {
+                i += 1;
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn parse_ascii_hex(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() || bytes.len() > 8 {
+        return None;
+    }
+    let mut acc = 0_u32;
+    for &b in bytes {
+        let digit = match b {
+            b'0'..=b'9' => u32::from(b - b'0'),
+            b'a'..=b'f' => u32::from(b - b'a' + 10),
+            b'A'..=b'F' => u32::from(b - b'A' + 10),
+            _ => return None,
+        };
+        acc = (acc << 4) | digit;
+    }
+    Some(acc)
+}
+
+fn starts_with_json_escape_body(bytes: &[u8]) -> bool {
+    if bytes.len() >= 5 && bytes[0] == b'u' && parse_ascii_hex(&bytes[1..5]).is_some() {
+        return true;
+    }
+    if bytes.len() >= 4 && bytes[0] == b'u' && bytes[1] == b'{' {
+        if let Some(close) = (2..bytes.len().min(9)).find(|&j| bytes[j] == b'}') {
+            let hex_len = close - 2;
+            if (1..=6).contains(&hex_len) && parse_ascii_hex(&bytes[2..close]).is_some() {
+                return true;
+            }
+        }
+    }
+    if bytes.len() >= 3 && bytes[0] == b'x' && parse_ascii_hex(&bytes[1..3]).is_some() {
+        return true;
+    }
+    matches!(bytes.first(), Some(b'r' | b'n' | b't' | b'/'))
+}
+
+fn decode_json_escapes_once(value: &str) -> String {
+    if !value.as_bytes().contains(&b'\\') {
+        return value.to_string();
+    }
+    let bytes = value.as_bytes();
+    let mut out = String::with_capacity(value.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if next == b'\\' && starts_with_json_escape_body(&bytes[i + 2..]) {
+                out.push('\\');
+                i += 2;
+                continue;
+            }
+            if next == b'u' && i + 2 < bytes.len() && bytes[i + 2] == b'{' {
+                if let Some(close) = ((i + 3)..bytes.len().min(i + 10)).find(|&j| bytes[j] == b'}')
+                {
+                    let hex_len = close - (i + 3);
+                    if (1..=6).contains(&hex_len) {
+                        if let Some(ch) =
+                            parse_ascii_hex(&bytes[i + 3..close]).and_then(char::from_u32)
+                        {
+                            out.push(ch);
+                            i = close + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if next == b'u' && i + 6 <= bytes.len() {
+                if let Some(code) = parse_ascii_hex(&bytes[i + 2..i + 6]) {
+                    if (0xd800..=0xdbff).contains(&code)
+                        && i + 12 <= bytes.len()
+                        && bytes[i + 6] == b'\\'
+                        && bytes[i + 7] == b'u'
+                    {
+                        if let Some(low) = parse_ascii_hex(&bytes[i + 8..i + 12]) {
+                            if (0xdc00..=0xdfff).contains(&low) {
+                                let scalar = 0x10000 + (((code - 0xd800) << 10) | (low - 0xdc00));
+                                if let Some(ch) = char::from_u32(scalar) {
+                                    out.push(ch);
+                                    i += 12;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ch) = char::from_u32(code) {
+                        out.push(ch);
+                        i += 6;
+                        continue;
+                    }
+                }
+            }
+            if next == b'x' && i + 4 <= bytes.len() {
+                if let Some(code) = parse_ascii_hex(&bytes[i + 2..i + 4]) {
+                    out.push(char::from(code as u8));
+                    i += 4;
+                    continue;
+                }
+            }
+            match next {
+                b'r' | b'n' => {
+                    out.push('\n');
+                    i += 2;
+                    continue;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 2;
+                    continue;
+                }
+                b'/' => {
+                    out.push('/');
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let ch = value[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn decode_percent_escapes_safe(value: &str) -> String {
+    if !value.as_bytes().contains(&b'%') {
+        return value.to_string();
+    }
+    let bytes = value.as_bytes();
+    let mut out = String::with_capacity(value.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 3 <= bytes.len()
+            && parse_ascii_hex(&bytes[i + 1..i + 3]).is_some()
+        {
+            let seg_start = i;
+            let mut decoded = Vec::new();
+            while i + 3 <= bytes.len() && bytes[i] == b'%' {
+                let Some(byte) = parse_ascii_hex(&bytes[i + 1..i + 3]) else {
+                    break;
+                };
+                decoded.push(byte as u8);
+                i += 3;
+            }
+            if let Ok(text) = std::str::from_utf8(&decoded) {
+                out.push_str(text);
+            } else {
+                out.push_str(&value[seg_start..i]);
+            }
+            continue;
+        }
+        let ch = value[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn detect_secret_in_normalized_variants(candidate: &str) -> Option<&'static str> {
+    if let Some(kind) = detect_secret_pattern(candidate) {
+        return Some(kind);
+    }
+
+    let stripped = strip_invisible_secret_obfuscation(candidate);
+    if stripped != candidate {
+        if let Some(kind) = detect_secret_pattern(&stripped) {
+            return Some(kind);
+        }
+    }
+
+    let folded = strip_invisible_secret_obfuscation(&fold_fullwidth_ascii(&stripped));
+    if folded != stripped {
+        if let Some(kind) = detect_secret_pattern(&folded) {
+            return Some(kind);
+        }
+    }
+
+    let has_line_break = folded.chars().any(is_decision_line_break);
+    let has_tab = folded.as_bytes().contains(&b'\t');
+    if has_line_break {
+        let no_newlines: String = folded
+            .chars()
+            .filter(|&ch| !is_decision_line_break(ch))
+            .collect();
+        if let Some(kind) = detect_secret_pattern(&no_newlines) {
+            return Some(kind);
+        }
+        let tight_wrapped = collapse_wrapped_line_breaks(&folded);
+        if tight_wrapped != no_newlines {
+            if let Some(kind) = detect_secret_pattern(&tight_wrapped) {
+                return Some(kind);
+            }
+        }
+    }
+    if has_line_break || has_tab {
+        let space_ws: String = folded
+            .chars()
+            .map(|ch| {
+                if ch == '\t' || is_decision_line_break(ch) {
+                    ' '
+                } else {
+                    ch
+                }
+            })
+            .collect();
+        if let Some(kind) = detect_secret_pattern(&space_ws) {
+            return Some(kind);
+        }
+    }
+
+    None
+}
+
+fn detect_decision_log_secret(input: &str) -> Option<&'static str> {
+    if input.is_empty() {
+        return None;
+    }
+    let mut current = input.to_string();
+    for _pass in 0..=DECISION_LOG_MAX_SECRET_DECODE_PASSES {
+        if let Some(kind) = detect_secret_in_normalized_variants(&current) {
+            return Some(kind);
+        }
+        let percent_decoded = decode_percent_escapes_safe(&current);
+        if percent_decoded != current {
+            if let Some(kind) = detect_secret_in_normalized_variants(&percent_decoded) {
+                return Some(kind);
+            }
+        }
+        let normalized_for_decode =
+            strip_invisible_secret_obfuscation(&fold_fullwidth_ascii(&percent_decoded));
+        let next = decode_json_escapes_once(&normalized_for_decode);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    None
+}
+
+fn format_missing_decision_log_bot_error(target_id: &str) -> String {
+    if detect_decision_log_secret(target_id).is_some() {
+        format!("未找到指定的 Bot：{REDACTED_SECRET_PLACEHOLDER}")
+    } else {
+        format!("未找到指定的 Bot：{target_id}")
+    }
+}
+
+fn redact_decision_log_cell_on_read(cell: &str) -> String {
+    if detect_decision_log_secret(cell).is_some() {
+        REDACTED_SECRET_PLACEHOLDER.to_string()
+    } else {
+        cell.to_string()
+    }
+}
+
+fn normalize_decision_log_ts(raw: Option<&str>) -> Result<String, String> {
+    let Some(raw) = raw else {
+        return Ok(now_utc_iso8601());
+    };
+    if let Some(kind) = detect_decision_log_secret(raw) {
+        return Err(format!("拒绝写入包含敏感凭证（{kind}）的决策日志字段：ts"));
+    }
+    if raw.chars().any(|ch| {
+        ch.is_control()
+            || matches!(ch, '\u{2028}' | '\u{2029}')
+            || is_unicode_format_obfuscation(ch)
+    }) {
+        return Err("决策日志时间戳 ts 不能包含控制字符".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(now_utc_iso8601());
+    }
+    if !is_valid_iso8601_timestamp(trimmed) {
+        return Err(
+            "决策日志时间戳 ts 必须是有效的 ISO-8601 格式（例如 2026-12-06T05:20:00Z）".to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+fn sanitize_decision_log_cell(
+    raw: &str,
+    max_chars: usize,
+    required: bool,
+    label: &str,
+) -> Result<String, String> {
+    if let Some(kind) = detect_decision_log_secret(raw) {
+        return Err(format!(
+            "拒绝写入包含敏感凭证（{kind}）的决策日志字段：{label}"
+        ));
+    }
+
+    let cleaned: String = raw
+        .chars()
+        .filter_map(|ch| {
+            if matches!(ch, '\t' | '\r' | '\n' | '\u{0085}') {
+                Some(' ')
+            } else if ch == '\0'
+                || ch.is_ascii_control()
+                || ch.is_control()
+                || matches!(ch, '\u{2028}' | '\u{2029}')
+                || is_unicode_format_obfuscation(ch)
+            {
+                None
+            } else {
+                Some(ch)
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+
+    if let Some(kind) = detect_decision_log_secret(trimmed) {
+        return Err(format!(
+            "拒绝写入包含敏感凭证（{kind}）的决策日志字段：{label}"
+        ));
+    }
+
+    if trimmed.is_empty() {
+        if required {
+            return Err(format!("决策日志字段 {label} 不能为空"));
+        }
+        return Ok(String::new());
+    }
+
+    let mut bounded: String = trimmed.chars().take(max_chars).collect();
+    if bounded.starts_with(['=', '+', '-', '@']) {
+        let mut prefixed = String::with_capacity(bounded.len() + 1);
+        prefixed.push('\'');
+        for ch in trimmed.chars().take(max_chars.saturating_sub(1)) {
+            prefixed.push(ch);
+        }
+        bounded = prefixed;
+    }
+
+    if let Some(kind) = detect_decision_log_secret(&bounded) {
+        return Err(format!(
+            "拒绝写入包含敏感凭证（{kind}）的决策日志字段：{label}"
+        ));
+    }
+
+    Ok(bounded)
+}
+
+fn parse_decision_log_row(line: &str) -> Option<BotDecisionLogEntry> {
+    let mut parts = line.split('\t');
+    let ts = parts.next()?;
+    let phase = parts.next()?;
+    let decision = parts.next()?;
+    let why = parts.next()?;
+    let evidence = parts.next()?;
+    let result = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if ts.trim().is_empty() || phase.trim().is_empty() || decision.trim().is_empty() {
+        return None;
+    }
+    Some(BotDecisionLogEntry {
+        ts: redact_decision_log_cell_on_read(ts),
+        phase: redact_decision_log_cell_on_read(phase),
+        decision: redact_decision_log_cell_on_read(decision),
+        why: redact_decision_log_cell_on_read(why),
+        evidence: redact_decision_log_cell_on_read(evidence),
+        result: redact_decision_log_cell_on_read(result),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_bot_decision_log_in_root(
+    base_dir: &Path,
+    account_scope: &str,
+    bot_id: &str,
+    phase: &str,
+    decision: &str,
+    why: &str,
+    evidence: &str,
+    result: &str,
+    ts: Option<&str>,
+) -> Result<BotDecisionLogEntry, String> {
+    let target_id = validate_bot_id(bot_id)?;
+    let entry = BotDecisionLogEntry {
+        ts: normalize_decision_log_ts(ts)?,
+        phase: sanitize_decision_log_cell(phase, DECISION_LOG_MAX_PHASE_CHARS, true, "phase")?,
+        decision: sanitize_decision_log_cell(
+            decision,
+            DECISION_LOG_MAX_DECISION_CHARS,
+            true,
+            "decision",
+        )?,
+        why: sanitize_decision_log_cell(why, DECISION_LOG_MAX_WHY_CHARS, false, "why")?,
+        evidence: sanitize_decision_log_cell(
+            evidence,
+            DECISION_LOG_MAX_EVIDENCE_CHARS,
+            false,
+            "evidence",
+        )?,
+        result: sanitize_decision_log_cell(result, DECISION_LOG_MAX_RESULT_CHARS, false, "result")?,
+    };
+
+    let _guard = registry_lock()
+        .lock()
+        .map_err(|_| "Bot 注册表锁不可用".to_string())?;
+    let Some((bot_dir, _profile)) = find_bot_by_id_locked(base_dir, account_scope, target_id)?
+    else {
+        return Err(format_missing_decision_log_bot_error(target_id));
+    };
+    reject_symlink_dir(&bot_dir, "Bot Home 目录")?;
+    let log_path = bot_dir.join(DECISION_LOG_FILENAME);
+    reject_symlink_file(&log_path, DECISION_LOG_FILENAME)?;
+
+    let existing_len = match fs::symlink_metadata(&log_path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(format!("拒绝读写符号链接形式的 {DECISION_LOG_FILENAME}"));
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!("{DECISION_LOG_FILENAME} 路径不是普通文件"));
+            }
+            Some(meta.len())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(format!("检查 {DECISION_LOG_FILENAME} 元数据失败：{err}")),
+    };
+
+    let current_bytes = existing_len.unwrap_or(0);
+    let needs_header = current_bytes == 0;
+    let needs_leading_newline = if current_bytes > 0 {
+        let mut reader = fs::File::open(&log_path)
+            .map_err(|err| format!("读取 {DECISION_LOG_FILENAME} 尾部失败：{err}"))?;
+        reader
+            .seek(SeekFrom::End(-1))
+            .map_err(|err| format!("定位 {DECISION_LOG_FILENAME} 尾部失败：{err}"))?;
+        let mut last = [0_u8; 1];
+        reader
+            .read_exact(&mut last)
+            .map_err(|err| format!("读取 {DECISION_LOG_FILENAME} 尾字节失败：{err}"))?;
+        last[0] != b'\n'
+    } else {
+        false
+    };
+
+    let row = format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\n",
+        entry.ts, entry.phase, entry.decision, entry.why, entry.evidence, entry.result
+    );
+    let mut payload = String::with_capacity(
+        usize::from(needs_header) * DECISION_LOG_HEADER.len()
+            + usize::from(needs_leading_newline)
+            + row.len(),
+    );
+    if needs_header {
+        payload.push_str(DECISION_LOG_HEADER);
+    } else if needs_leading_newline {
+        payload.push('\n');
+    }
+    payload.push_str(&row);
+
+    let next_bytes = current_bytes.saturating_add(payload.len() as u64);
+    if next_bytes > DECISION_LOG_MAX_BYTES {
+        return Err(format!(
+            "{DECISION_LOG_FILENAME} 已达到 {} MiB 仅追加上限（当前 {current_bytes} 字节，追加 {} 字节后将超出），已拒绝写入以保留历史记录",
+            DECISION_LOG_MAX_BYTES / (1024 * 1024),
+            payload.len()
+        ));
+    }
+
+    reject_symlink_file(&log_path, DECISION_LOG_FILENAME)?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&log_path)
+        .map_err(|err| format!("打开 {DECISION_LOG_FILENAME} 失败：{err}"))?;
+    file.write_all(payload.as_bytes())
+        .map_err(|err| format!("追加写入 {DECISION_LOG_FILENAME} 失败：{err}"))?;
+    file.sync_all()
+        .map_err(|err| format!("同步 {DECISION_LOG_FILENAME} 失败：{err}"))?;
+
+    Ok(entry)
+}
+
+pub(crate) fn list_bot_decision_log_in_root(
+    base_dir: &Path,
+    account_scope: &str,
+    bot_id: &str,
+    limit: Option<usize>,
+) -> Result<Vec<BotDecisionLogEntry>, String> {
+    let target_id = validate_bot_id(bot_id)?;
+    let clamped_limit = limit
+        .unwrap_or(DECISION_LOG_DEFAULT_LIMIT)
+        .clamp(DECISION_LOG_MIN_LIMIT, DECISION_LOG_MAX_LIMIT);
+
+    let _guard = registry_lock()
+        .lock()
+        .map_err(|_| "Bot 注册表锁不可用".to_string())?;
+    let Some((bot_dir, _profile)) = find_bot_by_id_locked(base_dir, account_scope, target_id)?
+    else {
+        return Err(format_missing_decision_log_bot_error(target_id));
+    };
+    reject_symlink_dir(&bot_dir, "Bot Home 目录")?;
+    let log_path = bot_dir.join(DECISION_LOG_FILENAME);
+    let Some(raw) = read_safe_text_file(
+        &log_path,
+        DECISION_LOG_MAX_BYTES as usize,
+        DECISION_LOG_FILENAME,
+    )?
+    else {
+        return Ok(Vec::new());
+    };
+
+    let header = DECISION_LOG_HEADER.trim_end_matches('\n');
+    let body = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let mut data_lines = body.lines().filter(|line| !line.trim().is_empty());
+    let first_non_header = match data_lines.next() {
+        Some(first) if first.strip_prefix('\u{feff}').unwrap_or(first) == header => None,
+        other => other,
+    };
+
+    let mut rows = Vec::with_capacity(clamped_limit.min(64));
+    for line in data_lines.rev().chain(first_non_header) {
+        if let Some(entry) = parse_decision_log_row(line) {
+            rows.push(entry);
+            if rows.len() >= clamped_limit {
+                break;
+            }
+        }
+    }
+    Ok(rows)
+}
+
 // ---- Tauri Command Layer (all filesystem I/O offloaded to spawn_blocking) ----
 
 fn app_base_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -2764,6 +3531,52 @@ pub async fn butler_bot_secret_delete(
     })
     .await
     .map_err(|_| "删除 Bot 密钥任务异常终止".to_string())?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn butler_bot_decision_log_append(
+    app: tauri::AppHandle,
+    account_scope: String,
+    bot_id: String,
+    phase: String,
+    decision: String,
+    why: String,
+    evidence: String,
+    result: String,
+    ts: Option<String>,
+) -> Result<BotDecisionLogEntry, String> {
+    let base_dir = app_base_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        append_bot_decision_log_in_root(
+            &base_dir,
+            &account_scope,
+            &bot_id,
+            &phase,
+            &decision,
+            &why,
+            &evidence,
+            &result,
+            ts.as_deref(),
+        )
+    })
+    .await
+    .map_err(|_| "追加 Bot 决策日志任务异常终止".to_string())?
+}
+
+#[tauri::command]
+pub async fn butler_bot_decision_log_list(
+    app: tauri::AppHandle,
+    account_scope: String,
+    bot_id: String,
+    limit: Option<usize>,
+) -> Result<Vec<BotDecisionLogEntry>, String> {
+    let base_dir = app_base_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        list_bot_decision_log_in_root(&base_dir, &account_scope, &bot_id, limit)
+    })
+    .await
+    .map_err(|_| "读取 Bot 决策日志任务异常终止".to_string())?
 }
 
 #[cfg(test)]
@@ -4265,5 +5078,601 @@ mod tests {
         assert!(!delete_bot_secret_in_root(&tmp.0, scope, &bot.id, "slack", "token").unwrap());
         assert!(delete_bot_secret_in_root(&tmp.0, scope, &bot.id, "github", "token").unwrap());
         assert!(!delete_bot_secret_in_root(&tmp.0, scope, &bot.id, "github", "token").unwrap());
+    }
+
+    #[test]
+    fn decision_log_auto_creates_header_appends_and_lists_newest_first_with_limit() {
+        let tmp = TempRoot::new("decision-log-basic");
+        let scope = "decisions@host";
+        let bot = create_minimal_test_bot(&tmp.0, scope, "Decision Bot", "decision-bot");
+        let log_path = PathBuf::from(&bot.home_dir).join(DECISION_LOG_FILENAME);
+
+        assert_eq!(format_utc_iso8601_from_unix_secs(0), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            format_utc_iso8601_from_unix_secs(1_709_251_199),
+            "2024-02-29T23:59:59Z"
+        );
+        assert_eq!(
+            format_utc_iso8601_from_unix_secs(1_796_534_400),
+            "2026-12-06T05:20:00Z"
+        );
+
+        let e1 = append_bot_decision_log_in_root(
+            &tmp.0,
+            scope,
+            &bot.id,
+            "plan",
+            "Use append-only TSV for decision trail",
+            "Matches Poteto show-me-your-work contract",
+            "docs/poteto-phase3.md",
+            "accepted",
+            None,
+        )
+        .unwrap();
+        assert!(is_valid_iso8601_timestamp(&e1.ts));
+        assert!(e1.ts.ends_with('Z'));
+
+        let e2 = append_bot_decision_log_in_root(
+            &tmp.0,
+            scope,
+            &bot.id,
+            "implement",
+            "Reuse BOT_REGISTRY_IO_LOCK mutex",
+            "",
+            "",
+            "",
+            Some("2026-12-06T05:20:00.123Z"),
+        )
+        .unwrap();
+        assert_eq!(e2.ts, "2026-12-06T05:20:00.123Z");
+
+        let e3 = append_bot_decision_log_in_root(
+            &tmp.0,
+            scope,
+            &bot.id,
+            "verify",
+            "Run cargo test bot_registry",
+            "Confirm zero regressions",
+            "cargo test passed",
+            "pass",
+            Some("2026-12-06T13:25:00+08:00"),
+        )
+        .unwrap();
+        assert_eq!(e3.ts, "2026-12-06T13:25:00+08:00");
+
+        // Invalid timestamps are rejected cleanly.
+        for bad_ts in [
+            "not-a-timestamp",
+            "2025-02-29T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-12-06T24:00:00Z",
+            "2026-12-06T05:20:00Z\tinjected",
+            "=2026-12-06T05:20:00Z",
+        ] {
+            assert!(
+                append_bot_decision_log_in_root(
+                    &tmp.0,
+                    scope,
+                    &bot.id,
+                    "plan",
+                    "Should fail",
+                    "",
+                    "",
+                    "",
+                    Some(bad_ts),
+                )
+                .is_err(),
+                "expected invalid ts to be rejected: {bad_ts:?}"
+            );
+        }
+
+        // Exact header line and 6 tab-separated columns per row.
+        let raw = fs::read_to_string(&log_path).unwrap();
+        assert!(raw.starts_with("ts\tphase\tdecision\twhy\tevidence\tresult\n"));
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 4);
+        for line in &lines {
+            assert_eq!(line.split('\t').count(), 6);
+        }
+
+        // Lists newest-first and respects limit clamping (1..=200).
+        let all = list_bot_decision_log_in_root(&tmp.0, scope, &bot.id, None).unwrap();
+        assert_eq!(all, vec![e3.clone(), e2.clone(), e1.clone()]);
+
+        let top_two = list_bot_decision_log_in_root(&tmp.0, scope, &bot.id, Some(2)).unwrap();
+        assert_eq!(top_two, vec![e3.clone(), e2]);
+
+        let clamped_min = list_bot_decision_log_in_root(&tmp.0, scope, &bot.id, Some(0)).unwrap();
+        assert_eq!(clamped_min, vec![e3]);
+
+        // Enforces 4 MiB append-only cap without truncating or deleting history.
+        let near_cap = format!(
+            "{}2026-12-06T05:00:00Z\tseed\t{}\t\t\t\n",
+            DECISION_LOG_HEADER,
+            "x".repeat((DECISION_LOG_MAX_BYTES as usize) - DECISION_LOG_HEADER.len() - 40)
+        );
+        fs::write(&log_path, &near_cap).unwrap();
+        let before_len = fs::metadata(&log_path).unwrap().len();
+        let cap_err = append_bot_decision_log_in_root(
+            &tmp.0,
+            scope,
+            &bot.id,
+            "verify",
+            "This entry pushes past the 4 MiB cap and must fail cleanly",
+            "preserve history",
+            "",
+            "blocked",
+            Some("2026-12-06T05:30:00Z"),
+        )
+        .unwrap_err();
+        assert!(cap_err.contains("4 MiB"));
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), before_len);
+    }
+
+    #[test]
+    fn decision_log_sanitizes_delimiters_controls_and_hardens_formula_injection() {
+        let tmp = TempRoot::new("decision-log-sanitize");
+        let scope = "sanitize@host";
+        let bot = create_minimal_test_bot(&tmp.0, scope, "Sanitize Bot", "sanitize-bot");
+        let log_path = PathBuf::from(&bot.home_dir).join(DECISION_LOG_FILENAME);
+
+        let entry = append_bot_decision_log_in_root(
+            &tmp.0,
+            scope,
+            &bot.id,
+            "\t=PHASE\r\nTEST\0\x07",
+            "  +SUM(A1:A2)\twith\nnewline\r\nand\u{2028}ls\u{2029}ps\x1b\x7f  ",
+            "-2+3\tnegative\nwhy",
+            "@HYPERLINK(\"https://example.com\")",
+            "=cmd|'/C calc'!A0",
+            Some("2026-12-06T05:20:00Z"),
+        )
+        .unwrap();
+
+        assert_eq!(entry.phase, "'=PHASE  TEST");
+        assert_eq!(entry.decision, "'+SUM(A1:A2) with newline  andlsps");
+        assert_eq!(entry.why, "'-2+3 negative why");
+        assert_eq!(entry.evidence, "'@HYPERLINK(\"https://example.com\")");
+        assert_eq!(entry.result, "'=cmd|'/C calc'!A0");
+
+        // Bounds length (including CJK/emoji and formula prefix) cleanly by char count.
+        let long_phase = format!("={}", "策".repeat(80));
+        let long_decision = format!("决策🚀{}", "a".repeat(500));
+        let bounded = append_bot_decision_log_in_root(
+            &tmp.0,
+            scope,
+            &bot.id,
+            &long_phase,
+            &long_decision,
+            &"w".repeat(450),
+            &"e".repeat(450),
+            &"r".repeat(200),
+            Some("   "),
+        )
+        .unwrap();
+        assert!(bounded.phase.starts_with("'="));
+        assert_eq!(bounded.phase.chars().count(), DECISION_LOG_MAX_PHASE_CHARS);
+        assert_eq!(
+            bounded.decision.chars().count(),
+            DECISION_LOG_MAX_DECISION_CHARS
+        );
+        assert_eq!(bounded.why.chars().count(), DECISION_LOG_MAX_WHY_CHARS);
+        assert_eq!(
+            bounded.evidence.chars().count(),
+            DECISION_LOG_MAX_EVIDENCE_CHARS
+        );
+        assert_eq!(
+            bounded.result.chars().count(),
+            DECISION_LOG_MAX_RESULT_CHARS
+        );
+
+        // Required fields reject empty / whitespace / control-only inputs.
+        assert!(append_bot_decision_log_in_root(
+            &tmp.0,
+            scope,
+            &bot.id,
+            " \t\r\n\0\u{2028} ",
+            "valid decision",
+            "",
+            "",
+            "",
+            None,
+        )
+        .is_err());
+        assert!(append_bot_decision_log_in_root(
+            &tmp.0,
+            scope,
+            &bot.id,
+            "plan",
+            " \t\r\n\0\u{2029} ",
+            "",
+            "",
+            "",
+            None,
+        )
+        .is_err());
+
+        // On-disk TSV has exact 1 header + 2 rows, each with 6 columns, and round-trips cleanly.
+        let raw = fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 3);
+        for line in &lines {
+            assert_eq!(line.split('\t').count(), 6);
+        }
+        let listed = list_bot_decision_log_in_root(&tmp.0, scope, &bot.id, None).unwrap();
+        assert_eq!(listed, vec![bounded, entry]);
+    }
+
+    #[test]
+    fn decision_log_refuses_secrets_before_touching_disk() {
+        let tmp = TempRoot::new("decision-log-secrets");
+        let scope = "secret-guard@host";
+        let bot = create_minimal_test_bot(&tmp.0, scope, "Guard Bot", "guard-bot");
+        let log_path = PathBuf::from(&bot.home_dir).join(DECISION_LOG_FILENAME);
+
+        let secret_after_truncation = format!(
+            "{} sk-proj-9999888877776666",
+            "a".repeat(DECISION_LOG_MAX_DECISION_CHARS + 32)
+        );
+        let cases: Vec<(&str, &str, &str, &str, &str, Option<&str>)> = vec![
+            ("sk-live-1234567890", "dec", "", "", "", None),
+            ("plan", "using ghp_1234567890abcdef123456", "", "", "", None),
+            (
+                "plan",
+                "dec",
+                "github_pat_11ABCDEF0123456789_secret",
+                "",
+                "",
+                None,
+            ),
+            ("plan", "dec", "", "AKIAIOSFODNN7EXAMPLE", "", None),
+            ("plan", "dec", "", "", "AIzaSyD-1234567890abcdef", None),
+            ("plan", "xoxb-1234567890-abcdef123456", "", "", "", None),
+            (
+                "plan",
+                "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAK\n-----END RSA PRIVATE KEY-----",
+                "",
+                "",
+                "",
+                None,
+            ),
+            // Caught AFTER sanitization: NUL smuggled inside token & tab normalized to space.
+            ("plan", "s\0k-proj-1234567890abcdef", "", "", "", None),
+            ("plan", "Bearer\tsecretToken987654", "", "", "", None),
+            // Caught BEFORE truncation even when secret lies beyond max_chars.
+            ("plan", secret_after_truncation.as_str(), "", "", "", None),
+            // Secret in ts parameter.
+            ("plan", "dec", "", "", "", Some("sk-proj-1234567890abcdef")),
+        ];
+
+        for (phase, decision, why, evidence, result, ts) in cases {
+            let err = append_bot_decision_log_in_root(
+                &tmp.0, scope, &bot.id, phase, decision, why, evidence, result, ts,
+            )
+            .unwrap_err();
+            assert!(
+                !err.contains("1234567890")
+                    && !err.contains("99998888")
+                    && !err.contains("secretToken"),
+                "error leaked secret material: {err}"
+            );
+        }
+
+        // File must never have been created on disk.
+        assert!(!log_path.exists());
+    }
+
+    #[test]
+    fn decision_log_isolates_account_scopes_refuses_missing_bot_and_symlinks() {
+        let tmp = TempRoot::new("decision-log-iso");
+        let outside = TempRoot::new("decision-log-outside");
+        let scope_a = "alice@corp.example";
+        let scope_b = "bob@corp.example";
+        let missing_id = "bot:does-not-exist";
+
+        // Missing bot fails for both append and list.
+        assert!(append_bot_decision_log_in_root(
+            &tmp.0, scope_a, missing_id, "plan", "noop", "", "", "", None,
+        )
+        .is_err());
+        assert!(list_bot_decision_log_in_root(&tmp.0, scope_a, missing_id, None).is_err());
+
+        // Existing bot without decisions.tsv returns empty without creating the file.
+        let bot_a = create_minimal_test_bot(&tmp.0, scope_a, "Alice Bot", "alice-bot");
+        let bot_a_log = PathBuf::from(&bot_a.home_dir).join(DECISION_LOG_FILENAME);
+        assert!(
+            list_bot_decision_log_in_root(&tmp.0, scope_a, &bot_a.id, None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!bot_a_log.exists());
+
+        // Same builtin bot ID across two scopes remains strictly isolated.
+        let alice_entry = append_bot_decision_log_in_root(
+            &tmp.0,
+            scope_a,
+            BUILTIN_BUTLER_ID,
+            "plan",
+            "Alice private decision",
+            "scope A only",
+            "",
+            "ok",
+            Some("2026-12-06T05:20:00Z"),
+        )
+        .unwrap();
+        assert_eq!(
+            list_bot_decision_log_in_root(&tmp.0, scope_a, BUILTIN_BUTLER_ID, None).unwrap(),
+            vec![alice_entry]
+        );
+        assert!(
+            list_bot_decision_log_in_root(&tmp.0, scope_b, BUILTIN_BUTLER_ID, None)
+                .unwrap()
+                .is_empty()
+        );
+        let scope_b_butler_log = tmp
+            .0
+            .join(BOTS_ROOT_DIR)
+            .join(scope_folder_name(scope_b))
+            .join(BUILTIN_BUTLER_SLUG)
+            .join(DECISION_LOG_FILENAME);
+        assert!(!scope_b_butler_log.exists());
+
+        // Custom bot in scope A cannot be read or appended from scope B.
+        append_bot_decision_log_in_root(
+            &tmp.0,
+            scope_a,
+            &bot_a.id,
+            "plan",
+            "Custom bot decision",
+            "",
+            "",
+            "ok",
+            Some("2026-12-06T05:21:00Z"),
+        )
+        .unwrap();
+        assert!(list_bot_decision_log_in_root(&tmp.0, scope_b, &bot_a.id, None).is_err());
+        assert!(append_bot_decision_log_in_root(
+            &tmp.0,
+            scope_b,
+            &bot_a.id,
+            "plan",
+            "Cross-scope injection attempt",
+            "",
+            "",
+            "",
+            None,
+        )
+        .is_err());
+
+        // Symlink / junction guard on decisions.tsv refuses read and append without touching target.
+        let outside_file = outside.0.join("outside-decisions.tsv");
+        fs::write(&outside_file, "OUTSIDE_DECISION_SENTINEL\n").unwrap();
+        fs::remove_file(&bot_a_log).unwrap();
+        let linked = if create_test_file_link(&outside_file, &bot_a_log) {
+            true
+        } else {
+            create_test_dir_link(&outside.0, &bot_a_log)
+        };
+        assert!(
+            linked,
+            "failed to create test symlink/junction for decisions.tsv"
+        );
+        assert!(list_bot_decision_log_in_root(&tmp.0, scope_a, &bot_a.id, None).is_err());
+        assert!(append_bot_decision_log_in_root(
+            &tmp.0,
+            scope_a,
+            &bot_a.id,
+            "plan",
+            "Should not write through symlink",
+            "",
+            "",
+            "",
+            None,
+        )
+        .is_err());
+        assert_eq!(
+            fs::read_to_string(&outside_file).unwrap(),
+            "OUTSIDE_DECISION_SENTINEL\n"
+        );
+        let _ = fs::remove_file(&bot_a_log).or_else(|_| fs::remove_dir(&bot_a_log));
+    }
+
+    #[test]
+    fn export_bot_package_excludes_decision_log_completely() {
+        let tmp = TempRoot::new("decision-log-export-exclude");
+        let scope = "export@host";
+        let bot = create_minimal_test_bot(&tmp.0, scope, "Trail Bot", "trail-bot");
+
+        append_bot_decision_log_in_root(
+            &tmp.0,
+            scope,
+            &bot.id,
+            "audit_phase_sentinel",
+            "unique_decision_payload_774411",
+            "private_rationale_885522",
+            "internal_evidence_996633",
+            "outcome_sentinel_112233",
+            Some("2026-12-06T05:22:00Z"),
+        )
+        .unwrap();
+
+        let exported = export_bot_package_in_root(&tmp.0, scope, &bot.id).unwrap();
+        let exported_json = serde_json::to_string(&exported).unwrap();
+        for forbidden in [
+            DECISION_LOG_FILENAME,
+            "audit_phase_sentinel",
+            "unique_decision_payload_774411",
+            "private_rationale_885522",
+            "internal_evidence_996633",
+            "outcome_sentinel_112233",
+        ] {
+            assert!(
+                !exported_json.contains(forbidden),
+                "exported BotPackageV1 leaked decisions.tsv content: {forbidden}\n{exported_json}"
+            );
+        }
+
+        // Home snapshot also never reads or exposes decisions.tsv contents.
+        let snapshot = read_bot_home_in_root(&tmp.0, scope, &bot.id).unwrap();
+        let snapshot_json = serde_json::to_string(&snapshot).unwrap();
+        assert!(!snapshot_json.contains("unique_decision_payload_774411"));
+        assert!(!snapshot_json.contains("private_rationale_885522"));
+    }
+
+    #[test]
+    fn decision_log_strips_unicode_format_chars_maps_nel_and_blocks_obfuscated_secrets() {
+        let tmp = TempRoot::new("decision-log-obfuscation");
+        let scope = "hardened@host";
+        let bot = create_minimal_test_bot(&tmp.0, scope, "Hardened Bot", "hardened-bot");
+        let log_path = PathBuf::from(&bot.home_dir).join(DECISION_LOG_FILENAME);
+
+        // P1-4: Obfuscated secrets rejected before touching disk.
+        let obfuscated_cases: Vec<(&str, &str, Option<&str>)> = vec![
+            ("plan", "s\u{200b}k-proj-1234567890abcdef", None),
+            ("plan", "s\u{00ad}k-proj-1234567890abcdef", None),
+            ("plan", "s\u{202e}k-proj-1234567890abcdef", None),
+            ("plan", "s\u{2060}k-proj-1234567890abcdef", None),
+            ("plan", "s\u{feff}k-proj-1234567890abcdef", None),
+            ("plan", "sk-proj-\n1234567890abcdef", None),
+            ("plan", "sk-proj-\r\n  1234567890abcdef", None),
+            ("plan", "sk-proj-\u{0085}1234567890abcdef", None),
+            ("plan", "sk-proj-\u{2028}1234567890abcdef", None),
+            ("plan", "\u{ff53}\u{ff4b}-proj-1234567890abcdef", None),
+            ("plan", "\u{ff53}\u{ff4b}\u{ff0d}1234567890abcdef", None),
+            (
+                "plan",
+                "\u{ff22}\u{ff45}\u{ff41}\u{ff52}\u{ff45}\u{ff52}\u{3000}secretToken987654",
+                None,
+            ),
+            ("plan", r"\u0073k-proj-1234567890abcdef", None),
+            ("plan", r"\\u0073k-proj-1234567890abcdef", None),
+            ("plan", r"\u005cu0073k-proj-1234567890abcdef", None),
+            ("plan", r"\u{73}k-proj-1234567890abcdef", None),
+            ("plan", r"\x73\x6b-proj-1234567890abcdef", None),
+            ("plan", r"sk-proj-\n1234567890abcdef", None),
+            ("plan", r"\u0073\u200bk-proj-1234567890abcdef", None),
+            ("plan", r"\uff53\uff4b-proj-1234567890abcdef", None),
+            ("plan", "\\\u{200b}u0073k-proj-1234567890abcdef", None),
+            ("plan", "%73%6b-proj-1234567890abcdef", None),
+            ("plan", "safe", Some(r"\u0073k-proj-1234567890abcdef")),
+        ];
+        for (phase, decision, ts) in obfuscated_cases {
+            let err = append_bot_decision_log_in_root(
+                &tmp.0, scope, &bot.id, phase, decision, "", "", "", ts,
+            )
+            .unwrap_err();
+            assert!(
+                !err.contains("1234567890") && !err.contains("secretToken"),
+                "error leaked obfuscated secret material: {err}"
+            );
+        }
+        assert!(!log_path.exists());
+
+        // P2-4: Missing-bot errors redact secret-like bot_id values.
+        for secret_bot_id in [
+            "bot:sk-live-1234567890abcdef",
+            r"bot:\u0073k-live-1234567890abcdef",
+        ] {
+            let append_err = append_bot_decision_log_in_root(
+                &tmp.0,
+                scope,
+                secret_bot_id,
+                "plan",
+                "safe decision",
+                "",
+                "",
+                "",
+                None,
+            )
+            .unwrap_err();
+            let list_err =
+                list_bot_decision_log_in_root(&tmp.0, scope, secret_bot_id, None).unwrap_err();
+            for err in [append_err, list_err] {
+                assert!(err.contains(REDACTED_SECRET_PLACEHOLDER), "got: {err}");
+                assert!(!err.contains("1234567890"), "leaked bot_id secret: {err}");
+            }
+        }
+
+        // P1-4 + P2-4: Strip Unicode Cf format chars BEFORE formula prefixing, and map NEL (\u{0085}) to space.
+        let formula_entry = append_bot_decision_log_in_root(
+            &tmp.0,
+            scope,
+            &bot.id,
+            "\u{200b}=cmd|'/C calc'!A0",
+            "\u{feff}=SUM(1,1)\u{0085}next",
+            "\u{00ad}+1+1",
+            "\u{202e}-2+3",
+            "\u{2060}@HYPERLINK(\"https://example.com\")",
+            Some("2026-12-06T06:00:00Z"),
+        )
+        .unwrap();
+        assert_eq!(formula_entry.phase, "'=cmd|'/C calc'!A0");
+        assert_eq!(formula_entry.decision, "'=SUM(1,1) next");
+        assert_eq!(formula_entry.why, "'+1+1");
+        assert_eq!(formula_entry.evidence, "'-2+3");
+        assert_eq!(formula_entry.result, "'@HYPERLINK(\"https://example.com\")");
+
+        // Format-char-only required field is rejected as empty.
+        assert!(append_bot_decision_log_in_root(
+            &tmp.0,
+            scope,
+            &bot.id,
+            "\u{200b}\u{feff}\u{00ad}\u{2060}\u{2066}",
+            "valid",
+            "",
+            "",
+            "",
+            None,
+        )
+        .is_err());
+
+        // Benign Windows paths and percent-encoded URLs do not false-positive.
+        let benign = append_bot_decision_log_in_root(
+            &tmp.0,
+            scope,
+            &bot.id,
+            "verify",
+            r"Checked C:\Users\dev\notes.md",
+            "See https://example.com/path%20with%20space",
+            "",
+            "ok",
+            Some("2026-12-06T06:01:00Z"),
+        )
+        .unwrap();
+        assert_eq!(benign.decision, r"Checked C:\Users\dev\notes.md");
+
+        // P2-4: Whitespace-only leading lines before header are skipped and externally injected secrets are redacted on read.
+        let tampered = concat!(
+            "   \n",
+            "\t  \n",
+            "ts\tphase\tdecision\twhy\tevidence\tresult\n",
+            "2026-12-06T06:02:00Z\tplan\tsafe row\ts\u{200b}k-proj-1234567890abcdef\t\\u0073k-proj-999988887777\t\u{ff53}\u{ff4b}-proj-111122223333\n",
+            "sk-live-555566667777\tverify\tghp_1234567890abcdef123456\tclean why\tclean evidence\tpass\n",
+        );
+        fs::write(&log_path, tampered).unwrap();
+        let listed = list_bot_decision_log_in_root(&tmp.0, scope, &bot.id, None).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(
+            listed[0],
+            BotDecisionLogEntry {
+                ts: REDACTED_SECRET_PLACEHOLDER.to_string(),
+                phase: "verify".to_string(),
+                decision: REDACTED_SECRET_PLACEHOLDER.to_string(),
+                why: "clean why".to_string(),
+                evidence: "clean evidence".to_string(),
+                result: "pass".to_string(),
+            }
+        );
+        assert_eq!(
+            listed[1],
+            BotDecisionLogEntry {
+                ts: "2026-12-06T06:02:00Z".to_string(),
+                phase: "plan".to_string(),
+                decision: "safe row".to_string(),
+                why: REDACTED_SECRET_PLACEHOLDER.to_string(),
+                evidence: REDACTED_SECRET_PLACEHOLDER.to_string(),
+                result: REDACTED_SECRET_PLACEHOLDER.to_string(),
+            }
+        );
     }
 }

@@ -1920,6 +1920,8 @@ fn main() {
             bot_registry::butler_bot_secret_set,
             bot_registry::butler_bot_secret_list,
             bot_registry::butler_bot_secret_delete,
+            bot_registry::butler_bot_decision_log_append,
+            bot_registry::butler_bot_decision_log_list,
             bot_mcp::butler_bot_bridge_config,
             bot_daemon::butler_bot_daemon_status,
             bot_daemon::butler_bot_daemon_set_enabled,

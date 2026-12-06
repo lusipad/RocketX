@@ -34,6 +34,7 @@ import { toast } from '../stores/toast';
 import { useUI } from '../stores/ui';
 import { useVetoFeedback } from '../stores/vetoFeedback';
 import BotStudioDrawer from './BotStudioDrawer';
+import HarnessTrailAndReflectSection from './HarnessTrailAndReflectSection';
 
 export interface HarnessSurfaceProps {
   accountScope?: string;
@@ -166,11 +167,21 @@ export function HarnessSurface({ accountScope }: HarnessSurfaceProps) {
   const feedbackMatchesScope = feedbackScope === normalizedScope;
 
   const visibleBots = profilesMatchesScope ? bots : [];
-  const effectiveBotId = useMemo(() => {
-    if (!profilesMatchesScope) return '';
-    if (activeBotId && bots.some((b) => b.id === activeBotId)) return activeBotId;
-    return bots[0]?.id ?? '';
+  const effectiveBot = useMemo(() => {
+    if (!profilesMatchesScope) return undefined;
+    if (activeBotId) {
+      const matched = bots.find((b) => b.id === activeBotId);
+      if (matched) return matched;
+    }
+    return bots[0];
   }, [profilesMatchesScope, activeBotId, bots]);
+
+  const effectiveBotId = effectiveBot?.id ?? '';
+  const effectiveBotDisplayName = effectiveBot
+    ? effectiveBot.isBuiltin && isDefaultBuiltinBotName(effectiveBot.name)
+      ? t('agent.bots.templates.butlerChief.name')
+      : effectiveBot.name
+    : '';
 
   const activeHome = profilesMatchesScope && effectiveBotId ? homeByBotId[effectiveBotId] : undefined;
 
@@ -583,6 +594,12 @@ export function HarnessSurface({ accountScope }: HarnessSurfaceProps) {
               </table>
             </div>
           </div>
+
+          <HarnessTrailAndReflectSection
+            accountScope={normalizedScope}
+            botId={effectiveBotId}
+            botName={effectiveBotDisplayName}
+          />
 
           {/* Team Trust Ladder (L1-L4) Grid */}
           <div className="rounded-xl border border-line bg-surface-3 p-4 sm:p-5">

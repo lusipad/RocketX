@@ -82,6 +82,7 @@ import { useUI } from '../stores/ui';
 import { useWorkLedger } from '../stores/workLedger';
 import { useWorkPanelView } from '../stores/workPanelView';
 import type { CodexPermissionPreset } from './AppServerController';
+import { recordBotDecisionCheckpoint } from './botHarnessTrailRuntime';
 import {
   buildActiveBotTurnContext,
   resolveBotProfileByRef,
@@ -1349,6 +1350,22 @@ async function triageSingleRadarCandidateForBot(input: {
             const lookStore = useBotLookAround.getState();
             lookStore.recordTriagedRadarKey(scope, decision.dedupeKey, nowMs);
             lookStore.attachVetoToSuggestion(scope, suggestion.id, createdVeto.id, nowMs);
+            if (isScopeFenceValid(scope, epoch, initialAuthScope)) {
+              const safeTitle = safeUntrustedText(suggestion.title, 180);
+              const safeWhy = safeUntrustedText(decision.kind, 48) || 'radar_auto_veto';
+              void recordBotDecisionCheckpoint({
+                accountScope: scope,
+                botId: bot.id,
+                phase: 'look_around',
+                decision:
+                  safeTitle && safeTitle !== '[redacted]'
+                    ? safeTitle
+                    : `Auto-veto ${createdVeto.id}`,
+                why: `auto_veto:${safeWhy}`,
+                evidence: `veto:${createdVeto.id}`,
+                result: 'countdown',
+              }).catch(() => undefined);
+            }
           }
           return {
             addedSuggestion: added[0] ?? null,

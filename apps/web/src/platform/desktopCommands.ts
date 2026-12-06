@@ -2520,6 +2520,50 @@ export async function deleteButlerBotSecret(input: {
   });
 }
 
+export interface BotDecisionLogEntry {
+  ts: string;
+  phase: string;
+  decision: string;
+  why: string;
+  evidence: string;
+  result: string;
+}
+
+export async function appendButlerBotDecisionLog(input: {
+  accountScope: string;
+  botId: string;
+  phase: string;
+  decision: string;
+  why: string;
+  evidence: string;
+  result: string;
+  ts?: string | null;
+}): Promise<BotDecisionLogEntry> {
+  return invoke<BotDecisionLogEntry>('butler_bot_decision_log_append', {
+    accountScope: input.accountScope,
+    botId: input.botId,
+    phase: input.phase,
+    decision: input.decision,
+    why: input.why,
+    evidence: input.evidence,
+    result: input.result,
+    ts: input.ts ?? null,
+  });
+}
+
+export async function listButlerBotDecisionLog(
+  accountScope: string,
+  botId: string,
+  limit?: number | null,
+): Promise<BotDecisionLogEntry[]> {
+  const res = await invoke<BotDecisionLogEntry[] | null>('butler_bot_decision_log_list', {
+    accountScope,
+    botId,
+    limit: limit ?? null,
+  });
+  return Array.isArray(res) ? res : [];
+}
+
 export async function getButlerBotBridgeConfig(
   accountScope: string,
   botId?: string | null,

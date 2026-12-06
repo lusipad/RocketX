@@ -40,6 +40,7 @@ import { useChat } from '../stores/chat';
 import { useCodexWorkspace } from '../stores/codexWorkspace';
 import { useUI } from '../stores/ui';
 import { useVetoFeedback } from '../stores/vetoFeedback';
+import { recordBotDecisionCheckpoint } from './botHarnessTrailRuntime';
 import { executeBotSuggestion } from './botLookAroundRuntime';
 import {
   drainReadyVetoActions,
@@ -230,6 +231,39 @@ function sanitizePromptLine(value: string | null | undefined, maxLen = MAX_PROMP
   if (!cleaned) return '';
   if (containsAnySecret(cleaned)) return '[redacted]';
   return cleaned;
+}
+
+function safeTrailDecisionLabel(raw: string | null | undefined, fallback: string): string {
+  const cleaned = sanitizePromptLine(raw, 180);
+  if (!cleaned || cleaned === '[redacted]') {
+    return fallback;
+  }
+  return cleaned;
+}
+
+function logKetchupTrailCheckpoint(input: {
+  scope: string;
+  botId: string;
+  phase: string;
+  decision: string;
+  why?: string;
+  evidence?: string;
+  result: string;
+}): void {
+  const decision = sanitizePromptLine(input.decision, 200);
+  if (!decision || decision === '[redacted]') return;
+  const why = input.why ? sanitizePromptLine(input.why, 200) : '';
+  const evidence = input.evidence ? sanitizePromptLine(input.evidence, 200) : '';
+  const result = sanitizePromptLine(input.result, 80);
+  void recordBotDecisionCheckpoint({
+    accountScope: input.scope,
+    botId: input.botId,
+    phase: input.phase,
+    decision,
+    ...(why && why !== '[redacted]' ? { why } : {}),
+    ...(evidence && evidence !== '[redacted]' ? { evidence } : {}),
+    ...(result && result !== '[redacted]' ? { result } : {}),
+  }).catch(() => undefined);
 }
 
 function sanitizeOptionalNoteForReason(note: string | null | undefined): string | undefined {
@@ -494,9 +528,27 @@ export async function approveDecisionItem(input: {
 
       if (refreshed?.status === 'executed') {
         markLinkedSuggestionsForVeto(scope, vetoActionId, 'started', item.suggestionId);
+        logKetchupTrailCheckpoint({
+          scope,
+          botId: normalizeSafeBotId(item.botId) || BUILTIN_BUTLER_BOT_ID,
+          phase: 'approve',
+          decision: safeTrailDecisionLabel(item.title, `Approve veto ${vetoActionId}`),
+          why: `source:veto (${item.category})`,
+          evidence: `veto:${vetoActionId}`,
+          result: 'executed',
+        });
         return { ok: true };
       }
       if (refreshed?.status === 'failed') {
+        logKetchupTrailCheckpoint({
+          scope,
+          botId: normalizeSafeBotId(item.botId) || BUILTIN_BUTLER_BOT_ID,
+          phase: 'approve',
+          decision: safeTrailDecisionLabel(item.title, `Approve veto ${vetoActionId}`),
+          why: `source:veto (${item.category})`,
+          evidence: `veto:${vetoActionId}`,
+          result: 'failed',
+        });
         return {
           ok: false,
           error: formatSafeError(refreshed.resolvedReason || 'execution_failed', 'execution_failed'),
@@ -533,6 +585,15 @@ export async function approveDecisionItem(input: {
           return { ok: false, reason: 'account_scope_mismatch' };
         }
         if (res.ok) {
+          logKetchupTrailCheckpoint({
+            scope,
+            botId: normalizeSafeBotId(item.botId) || BUILTIN_BUTLER_BOT_ID,
+            phase: 'approve',
+            decision: safeTrailDecisionLabel(item.title, `Run suggestion ${suggestionId}`),
+            why: 'source:suggestion',
+            evidence: `suggestion:${suggestionId}`,
+            result: 'executed',
+          });
           useUI.getState().openButlerConversation();
           return { ok: true, navigated: true };
         }
@@ -590,6 +651,15 @@ export async function approveDecisionItem(input: {
           return { ok: false, reason: 'account_scope_mismatch' };
         }
         useUI.getState().openButlerConversation();
+        logKetchupTrailCheckpoint({
+          scope,
+          botId,
+          phase: 'approve',
+          decision: safeTrailDecisionLabel(item.title, `Act on insight ${insightId}`),
+          why: rawChoice ? `choice:${rawChoice}` : 'source:insight',
+          evidence: `insight:${insightId}`,
+          result: 'executed',
+        });
         return { ok: true, navigated: true };
       } catch {
         if (!fence.isValid()) {
@@ -597,6 +667,15 @@ export async function approveDecisionItem(input: {
         }
         selectBotIfPresentInScope(scope, botId);
         seedConversationComposerFallback(safePrompt);
+        logKetchupTrailCheckpoint({
+          scope,
+          botId,
+          phase: 'approve',
+          decision: safeTrailDecisionLabel(item.title, `Act on insight ${insightId}`),
+          why: 'source:insight (seeded_fallback)',
+          evidence: `insight:${insightId}`,
+          result: 'pending',
+        });
         return { ok: true, navigated: true, reason: 'seeded_composer_fallback' };
       }
     }
@@ -629,6 +708,15 @@ export async function approveDecisionItem(input: {
         if (!fence.isValid()) {
           return { ok: false, reason: 'account_scope_mismatch' };
         }
+        logKetchupTrailCheckpoint({
+          scope,
+          botId: normalizeSafeBotId(item.botId) || BUILTIN_BUTLER_BOT_ID,
+          phase: 'approve',
+          decision: safeTrailDecisionLabel(item.title, `Answer decision ${followupKey}`),
+          why: `choice:${choice}`,
+          evidence: `followup:${followupKey}`,
+          result: 'executed',
+        });
         return { ok: true };
       }
 
@@ -800,6 +888,28 @@ export async function vetoDecisionItemWithReason(input: {
       vetoActionId: item.vetoActionId,
       suggestionId: item.suggestionId,
     });
+    const safeVetoRef = normalizeOptionalId(item.vetoActionId);
+    const safeSuggestionRef = normalizeOptionalId(item.suggestionId);
+    const safeInsightRef = normalizeOptionalId(item.insightId);
+    const safeFollowupRef = normalizeOptionalId(item.followupKey);
+    const vetoEvidence = safeVetoRef
+      ? `veto:${safeVetoRef}`
+      : safeSuggestionRef
+        ? `suggestion:${safeSuggestionRef}`
+        : safeInsightRef
+          ? `insight:${safeInsightRef}`
+          : safeFollowupRef
+            ? `followup:${safeFollowupRef}`
+            : `source:${item.sourceKind}`;
+    logKetchupTrailCheckpoint({
+      scope,
+      botId,
+      phase: 'veto',
+      decision: safeTrailDecisionLabel(item.title, `Veto ${item.sourceKind}`),
+      why: `reason:${input.reasonTag}`,
+      evidence: vetoEvidence,
+      result: 'vetoed',
+    });
     return {
       ok: true,
       clusterCount: recorded.clusterCount,
@@ -968,6 +1078,15 @@ export async function dispatchPotetoGoal(input: {
       return { ok: false, reason: 'account_scope_mismatch' };
     }
     useUI.getState().openButlerConversation();
+    logKetchupTrailCheckpoint({
+      scope,
+      botId,
+      phase: 'goal',
+      decision: safeTrailDecisionLabel(input.goal, 'Dispatch goal'),
+      why: `mode:${input.mode}`,
+      evidence: input.predicate?.trim() ? 'has_exit_predicate' : 'goal_bar',
+      result: 'started',
+    });
     return { ok: true, navigated: true };
   } catch (error) {
     return { ok: false, error: formatSafeError(error, 'start_bot_session_failed') };
@@ -1048,6 +1167,15 @@ export async function escalateVetoClusterToHardRule(input: {
     const ruleId = `rule-${reasonTag}-${Date.now().toString(36)}`;
     useVetoFeedback.getState().markClusterEscalated(scope, reasonTag, ruleId);
     useUI.getState().openButlerConversation();
+    logKetchupTrailCheckpoint({
+      scope,
+      botId,
+      phase: 'escalate',
+      decision: `Escalate ${reasonTag} to ${layer} hard rule`,
+      why: `cluster_count:${count}`,
+      evidence: `rule:${ruleId}`,
+      result: 'escalated',
+    });
     return { ok: true, navigated: true, ruleId };
   } catch (error) {
     return { ok: false, error: formatSafeError(error, 'escalate_cluster_failed') };
@@ -1141,6 +1269,12 @@ export async function requestShippedRollback(input: {
     || normalizeSafeBotId(item.botId)
     || resolveDefaultBotId(scope);
 
+  const rollbackEvidence = safeVetoId
+    ? `veto:${safeVetoId}`
+    : safeCardId
+      ? `card:${safeCardId}`
+      : `source:${safeSource}`;
+
   try {
     await startBotSession({
       accountScope: scope,
@@ -1151,6 +1285,15 @@ export async function requestShippedRollback(input: {
       return { ok: false, reason: 'account_scope_mismatch' };
     }
     useUI.getState().openButlerConversation();
+    logKetchupTrailCheckpoint({
+      scope,
+      botId,
+      phase: 'rollback',
+      decision: safeTrailDecisionLabel(item.title, 'Request rollback'),
+      why: `source:${safeSource}`,
+      evidence: rollbackEvidence,
+      result: 'rollback_requested',
+    });
     return { ok: true, navigated: true };
   } catch {
     if (!fence.isValid()) {
@@ -1158,6 +1301,15 @@ export async function requestShippedRollback(input: {
     }
     selectBotIfPresentInScope(scope, botId);
     seedConversationComposerFallback(prompt);
+    logKetchupTrailCheckpoint({
+      scope,
+      botId,
+      phase: 'rollback',
+      decision: safeTrailDecisionLabel(item.title, 'Request rollback'),
+      why: `source:${safeSource} (seeded_fallback)`,
+      evidence: rollbackEvidence,
+      result: 'pending',
+    });
     return { ok: true, navigated: true, reason: 'seeded_composer_fallback' };
   }
 }
