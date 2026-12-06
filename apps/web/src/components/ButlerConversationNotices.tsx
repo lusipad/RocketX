@@ -166,12 +166,14 @@ export function ButlerMemoryNotices({
 export interface ButlerProactiveInsightNoticeProps {
   insights: ButlerProactiveInsight[];
   onActOnInsight: (insight: ButlerProactiveInsight) => void;
+  onSendInsightNow?: (insight: ButlerProactiveInsight) => void;
   onDismissInsight: (id: string) => void;
 }
 
 export function ButlerProactiveInsightNotice({
   insights,
   onActOnInsight,
+  onSendInsightNow,
   onDismissInsight,
 }: ButlerProactiveInsightNoticeProps) {
   const t = useT();
@@ -202,13 +204,32 @@ export function ButlerProactiveInsightNotice({
         <span className="truncate font-medium text-ink">{topInsight.title}</span>
       </div>
       <div className="flex shrink-0 items-center gap-1">
-        <button
-          type="button"
-          onClick={() => onActOnInsight(topInsight)}
-          className="rounded bg-primary px-2 py-0.5 text-xs font-medium text-white hover:bg-primary-hover"
-        >
-          {t('butler.cognition.handleInButler')}
-        </button>
+        {onSendInsightNow ? (
+          <>
+            <button
+              type="button"
+              onClick={() => onSendInsightNow(topInsight)}
+              className="rounded bg-primary px-2 py-0.5 text-xs font-medium text-white hover:bg-primary-hover"
+            >
+              {t('butler.cognition.executeNow')}
+            </button>
+            <button
+              type="button"
+              onClick={() => onActOnInsight(topInsight)}
+              className="rounded border border-line bg-surface-4 px-1.5 py-0.5 text-xs text-ink-2 hover:text-ink"
+            >
+              {t('butler.cognition.editDraft')}
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            onClick={() => onActOnInsight(topInsight)}
+            className="rounded bg-primary px-2 py-0.5 text-xs font-medium text-white hover:bg-primary-hover"
+          >
+            {t('butler.cognition.handleInButler')}
+          </button>
+        )}
         <ShareToRoomButton compact payload={topPayload} />
         <button
           type="button"

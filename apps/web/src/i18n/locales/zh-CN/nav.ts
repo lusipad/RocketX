@@ -39,6 +39,8 @@ export const zhNav = {
   'nav.rail.todosOpenOther': '{count} 条待办',
   'nav.rail.workAttentionCount': '{count} 项工作待确认',
   'nav.rail.workActiveCount': '{count} 项进行中工作',
+  'nav.rail.butlerProactiveCount': '{count} 项主动建议与待办',
+  'nav.rail.butlerProactiveWithVeto': '{count} 项待关注（含 {vetos} 项否决倒计时）',
   'nav.rail.shortcuts': '快捷键',
   'nav.rail.settings': '设置',
   'nav.rail.connectRocketChat': '连接 Rocket.Chat',

@@ -56,6 +56,8 @@ export interface CodexCatalog {
 export interface AppServerControllerOptions {
   transportFactory?: (sessionId: string, workspaceRoot: string) => CodexTransport;
   toolProvider?: HostDynamicToolProvider;
+  /** Optional strict allowlist of dynamic tool names exposed and executable on this controller. */
+  allowedDynamicTools?: readonly string[];
   botBridgeContextProvider?: () => { accountScope: string; botId?: string | null } | null;
   onNotification?: (method: string, params: unknown) => void;
   onServerRequest?: (request: ServerRequestContext) => Promise<unknown>;
@@ -137,10 +139,19 @@ export class AppServerController {
   private catalog?: CodexCatalog;
   private approvedScheduleMutationThreads = new Set<string>();
   private readonly transportFactory: NonNullable<AppServerControllerOptions['transportFactory']>;
+  private readonly allowedDynamicToolsSet: ReadonlySet<string> | null;
 
   constructor(private readonly options: AppServerControllerOptions = {}) {
     this.transportFactory = options.transportFactory
       ?? ((sessionId, workspaceRoot) => new TauriPiTransport(sessionId, workspaceRoot));
+    this.allowedDynamicToolsSet = options.allowedDynamicTools !== undefined
+      ? new Set(
+          options.allowedDynamicTools
+            .filter((name): name is string => typeof name === 'string')
+            .map((name) => name.trim())
+            .filter(Boolean),
+        )
+      : null;
   }
 
   get currentCatalog(): CodexCatalog | undefined {
@@ -453,6 +464,9 @@ export class AppServerController {
       : {};
     const tool = typeof params.tool === 'string' ? params.tool : '';
     const threadId = typeof params.threadId === 'string' ? params.threadId : '';
+    if (this.allowedDynamicToolsSet !== null && !this.allowedDynamicToolsSet.has(tool)) {
+      throw new Error(`Dynamic tool "${tool || 'unknown'}" is not allowed in this session.`);
+    }
     if (SCHEDULE_MUTATION_TOOLS.has(tool) && !this.approvedScheduleMutationThreads.has(threadId)) {
       if (!this.options.onServerRequest) throw new Error(t('agent.appServer.scheduleApprovalRequired'));
       const action = tool === 'create_scheduled_task'
@@ -485,9 +499,11 @@ export class AppServerController {
   }
 
   private dynamicTools(): DynamicToolSpec[] {
-    return this.options.toolProvider
+    const tools = this.options.toolProvider
       ? this.options.toolProvider.getTools()
       : getRegisteredDynamicTools();
+    if (this.allowedDynamicToolsSet === null) return tools;
+    return tools.filter((spec) => this.allowedDynamicToolsSet!.has(spec.name));
   }
 
   async stop(): Promise<void> {

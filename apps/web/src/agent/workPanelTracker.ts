@@ -13,6 +13,7 @@ import { useSharedAgent } from '../stores/sharedAgent';
 import { useWorkLedger } from '../stores/workLedger';
 import { useWorkPanelView } from '../stores/workPanelView';
 import { observeWorkArtifacts } from './workArtifacts';
+import { syncRemoteRadarToProactiveLoop } from './botLookAroundRuntime';
 import { createWorkAccountGuard } from './workAccountGuard';
 import { evaluateCardCompletionGate, isFollowedWork } from './workCoordinator';
 import {
@@ -512,6 +513,7 @@ export async function runWorkPanelSyncCycle(options: {
 
       await pollRemoteWorkSources(scope, Boolean(options.forceRemote ?? options.forceGit));
       if (!guard.isCurrent()) return;
+      void syncRemoteRadarToProactiveLoop(scope).catch(() => undefined);
 
       await runWorkIntelligencePipeline({
         force: Boolean(options.forceRemote ?? options.forceGit),

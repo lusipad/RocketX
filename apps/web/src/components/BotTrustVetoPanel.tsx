@@ -45,8 +45,10 @@ import {
   type NarrowPrPipelinePlan,
   type NarrowPrStageId,
 } from '../lib/narrowPrPipeline';
+import { useBotLookAround } from '../stores/botLookAround';
 import { useBotTrust } from '../stores/botTrust';
 import { toast } from '../stores/toast';
+import BotLookAroundSettingsCard from './BotLookAroundSettingsCard';
 
 export interface BotTrustVetoPanelProps {
   accountScope: string;
@@ -136,6 +138,52 @@ function parsePositiveBudgetInt(raw: string, fallback: number): number {
   const parsed = Number.parseInt(raw.trim(), 10);
   if (!Number.isFinite(parsed) || parsed < 1) return fallback;
   return parsed;
+}
+
+function syncLinkedLookAroundSuggestions(
+  accountScope: string,
+  normalizedScope: string,
+  vetoId: string,
+  nextStatus: 'started' | 'vetoed',
+): void {
+  try {
+    const initial = useBotLookAround.getState();
+    if (!initial.hydrated) {
+      initial.hydrate(normalizedScope);
+    }
+    const current = useBotLookAround.getState();
+    if (current.accountScope !== normalizedScope) return;
+    for (const suggestion of current.suggestions) {
+      if (suggestion.status === 'open' && suggestion.vetoActionId === vetoId) {
+        current.markSuggestionStatus(accountScope, suggestion.id, nextStatus, {
+          vetoActionId: vetoId,
+        });
+      }
+    }
+  } catch {
+    // Non-fatal suggestion status sync failure
+  }
+}
+
+function syncSettledVetoSuggestionById(
+  accountScope: string,
+  normalizedScope: string,
+  vetoId: string,
+  refreshedFallback?: readonly BotVetoActionRecord[],
+): void {
+  const trustState = useBotTrust.getState();
+  const latestActions =
+    trustState.accountScope === normalizedScope
+      ? trustState.vetoActions
+      : (refreshedFallback ?? []);
+  const settled = latestActions.find(
+    (rec) => rec.id === vetoId && rec.accountScope === normalizedScope,
+  );
+  if (settled?.status === 'executed') {
+    syncLinkedLookAroundSuggestions(accountScope, normalizedScope, vetoId, 'started');
+  } else if (settled?.status === 'vetoed') {
+    syncLinkedLookAroundSuggestions(accountScope, normalizedScope, vetoId, 'vetoed');
+  }
 }
 
 export function BotTrustVetoPanel({
@@ -403,6 +451,7 @@ export function BotTrustVetoPanel({
     setQueueError(null);
     try {
       await cancelVeto(accountScope, item.id, 'user_vetoed_in_studio');
+      syncLinkedLookAroundSuggestions(accountScope, normalizedScope, item.id, 'vetoed');
       try {
         recordBotOutcome(accountScope, item.botId, 'vetoed');
       } catch {
@@ -431,10 +480,12 @@ export function BotTrustVetoPanel({
       if (mountedRef.current && targetKeyRef.current === expectedKey) {
         toast.success(t('agent.bots.trust.queueApprovedToast', { title: item.title }));
       }
+      let refreshedActions: BotVetoActionRecord[] | undefined;
       try {
         await drainReadyVetoActions(accountScope);
       } finally {
-        await refreshVetoActions(accountScope).catch(() => undefined);
+        refreshedActions = await refreshVetoActions(accountScope).catch(() => undefined);
+        syncSettledVetoSuggestionById(accountScope, normalizedScope, item.id, refreshedActions);
         await refreshDaemonStatus(accountScope).catch(() => undefined);
       }
     } catch (error) {
@@ -455,7 +506,8 @@ export function BotTrustVetoPanel({
     setQueueError(null);
     try {
       const result = await drainReadyVetoActions(accountScope);
-      await refreshVetoActions(accountScope).catch(() => undefined);
+      const refreshedActions = await refreshVetoActions(accountScope).catch(() => undefined);
+      syncSettledVetoSuggestionById(accountScope, normalizedScope, item.id, refreshedActions);
       await refreshDaemonStatus(accountScope).catch(() => undefined);
       if (!mountedRef.current || targetKeyRef.current !== expectedKey) return;
       if (result.errors.length > 0 && result.executedCount === 0) {
@@ -611,6 +663,9 @@ export function BotTrustVetoPanel({
 
   return (
     <div className="space-y-4">
+      {/* 0. Scheduled Proactive Look Around & Auto-Veto Config */}
+      <BotLookAroundSettingsCard accountScope={accountScope} botId={bot.id} />
+
       {/* 1. Background Guard Status Bar */}
       <section className="rounded-2xl border border-line bg-surface-4 p-4 shadow-raise">
         <div className="flex flex-wrap items-center justify-between gap-3">

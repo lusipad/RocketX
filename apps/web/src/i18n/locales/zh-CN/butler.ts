@@ -1278,6 +1278,8 @@ export const zhButler = {
   'butler.cognition.kind.progress': '进展摘要',
   'butler.cognition.kind.draft': '预备草稿',
   'butler.cognition.handleInButler': '交由管家处理',
+  'butler.cognition.executeNow': '直接执行',
+  'butler.cognition.editDraft': '改一下',
   'butler.cognition.acknowledge': '已知悉',
   'butler.cognition.dismissNoise': '少报此类',
   'butler.cognition.status.acknowledged': '已确认',

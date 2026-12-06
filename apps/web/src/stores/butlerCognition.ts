@@ -4,6 +4,7 @@ import {
   type ButlerDreamJournalEntry,
 } from '../agent/butlerDream';
 import { t } from '../i18n';
+import { BOT_QUIET_MARKER, containsAnySecret } from '../lib/botLookAround';
 import { desktopNotify } from '../lib/notify';
 import {
   evaluatePrWatchpointTrigger,
@@ -38,8 +39,11 @@ export type ButlerObservationSource =
   | 'acp'
   | 'work_ledger'
   | 'watchpoint'
+  | 'remote_radar'
   | 'user'
   | 'system';
+
+export type ButlerAmbientWakeOutcome = 'idle' | 'insight' | 'noop' | 'error';
 
 export type ButlerObservationSalience = 'low' | 'normal' | 'high';
 
@@ -174,6 +178,8 @@ interface PersistedCognition {
   lastUserActivityAt: number;
   lastUserChannel: 'chat' | 'butler' | null;
   lastAmbientWakeAt: number;
+  lastWakeOutcome?: ButlerAmbientWakeOutcome;
+  lastOutputPreview?: string | null;
   autoWakeTimestamps: number[];
   lastDreamDate: string | null;
   observations: ButlerObservationEvent[];
@@ -328,6 +334,8 @@ interface ButlerCognitionState extends PersistedCognition {
   ambientRunning: boolean;
   dreamRunning: boolean;
   lastError: string | null;
+  lastWakeOutcome: ButlerAmbientWakeOutcome;
+  lastOutputPreview: string | null;
   hydrate: (force?: boolean) => void;
   setAmbientEnabled: (enabled: boolean) => void;
   setDreamEnabled: (enabled: boolean) => void;
@@ -358,6 +366,8 @@ function snapshotPersisted(state: ButlerCognitionState): PersistedCognition {
     lastUserActivityAt: state.lastUserActivityAt,
     lastUserChannel: state.lastUserChannel,
     lastAmbientWakeAt: state.lastAmbientWakeAt,
+    lastWakeOutcome: state.lastWakeOutcome,
+    lastOutputPreview: state.lastOutputPreview,
     autoWakeTimestamps: state.autoWakeTimestamps,
     lastDreamDate: state.lastDreamDate,
     observations: state.observations,
@@ -367,13 +377,41 @@ function snapshotPersisted(state: ButlerCognitionState): PersistedCognition {
   };
 }
 
+function isAmbientNoopOutput(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  if (/^noop[.!?。！？]?$/i.test(trimmed)) return true;
+  if (trimmed === BOT_QUIET_MARKER) return true;
+  const withoutMarker = trimmed.split(BOT_QUIET_MARKER).join('').trim();
+  return withoutMarker.length === 0 || /^noop[.!?。！？]?$/i.test(withoutMarker);
+}
+
+function normalizeAmbientPreview(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (isAmbientNoopOutput(trimmed)) return null;
+  const cleaned = trimmed
+    .split(BOT_QUIET_MARKER)
+    .join(' ')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return null;
+  if (containsAnySecret(raw) || containsAnySecret(cleaned)) return null;
+  return cleaned.slice(0, 400);
+}
+
+function normalizeWakeOutcome(raw: unknown): ButlerAmbientWakeOutcome {
+  if (raw === 'insight' || raw === 'noop' || raw === 'error') return raw;
+  return 'idle';
+}
+
 function resolveWorkspaceForBackgroundRun(): string {
   const ws = useCodexWorkspace.getState();
   return (
     ws.workspaceRoot?.trim()
     || ws.butlerWorkspaceRoot?.trim()
     || ws.defaultWorkspaceRoot?.trim()
-    || 'd:/Repos/rocketchatx'
+    || ''
   );
 }
 
@@ -385,6 +423,8 @@ export const useButlerCognition = create<ButlerCognitionState>((set, get) => ({
   lastUserActivityAt: 0,
   lastUserChannel: null,
   lastAmbientWakeAt: 0,
+  lastWakeOutcome: 'idle',
+  lastOutputPreview: null,
   autoWakeTimestamps: [],
   lastDreamDate: null,
   observations: [],
@@ -407,6 +447,13 @@ export const useButlerCognition = create<ButlerCognitionState>((set, get) => ({
       lastUserActivityAt: typeof saved.lastUserActivityAt === 'number' ? saved.lastUserActivityAt : 0,
       lastUserChannel: saved.lastUserChannel ?? null,
       lastAmbientWakeAt: typeof saved.lastAmbientWakeAt === 'number' ? saved.lastAmbientWakeAt : 0,
+      lastWakeOutcome: normalizeWakeOutcome(saved.lastWakeOutcome),
+      lastOutputPreview:
+        typeof saved.lastOutputPreview === 'string'
+          && saved.lastOutputPreview.trim()
+          && !containsAnySecret(saved.lastOutputPreview)
+          ? saved.lastOutputPreview.trim().slice(0, 400)
+          : null,
       autoWakeTimestamps: Array.isArray(saved.autoWakeTimestamps) ? saved.autoWakeTimestamps : [],
       lastDreamDate: typeof saved.lastDreamDate === 'string' ? saved.lastDreamDate : null,
       observations: Array.isArray(saved.observations) ? trimObservations(saved.observations) : [],
@@ -640,7 +687,10 @@ export const useButlerCognition = create<ButlerCognitionState>((set, get) => ({
         ? document.hasFocus()
         : false;
       const isViewingButler = useUI.getState().module === 'butler-view';
-      if (shouldFireProactiveDesktopNotification({
+      if (
+        !containsAnySecret(insight.title)
+        && !containsAnySecret(insight.summary)
+        && shouldFireProactiveDesktopNotification({
         desktopNotifications: prefs.desktopNotifications,
         muteFocusedConversations: prefs.muteFocusedConversations,
         isWindowFocused,
@@ -771,6 +821,8 @@ export const useButlerCognition = create<ButlerCognitionState>((set, get) => ({
     });
     writePersisted(get().accountScope, snapshotPersisted(get()));
 
+    const beforeInsightIds = new Set(before.insights.map((item) => item.id));
+
     try {
       const result = await ambientRunner({
         workspaceRoot,
@@ -779,11 +831,48 @@ export const useButlerCognition = create<ButlerCognitionState>((set, get) => ({
           ? t('agent.cognition.ambientRunName')
           : t('agent.cognition.manualRunName'),
       });
-      set({ ambientRunning: false, lastError: null });
-      return { ran: true, output: result.text };
+      const rawText = typeof result?.text === 'string' ? result.text : '';
+      const trimmedText = rawText.trim();
+      const preview = normalizeAmbientPreview(rawText);
+      let addedInsight = get().insights.some((item) => !beforeInsightIds.has(item.id));
+      if (trigger === 'manual' && !addedInsight && trimmedText && !isAmbientNoopOutput(trimmedText)) {
+        const cleanedSummary = trimmedText
+          .split(BOT_QUIET_MARKER)
+          .join('')
+          .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
+          .trim();
+        if (cleanedSummary) {
+          const safeSummary =
+            containsAnySecret(rawText) || containsAnySecret(cleanedSummary)
+              ? '[redacted: secret pattern detected in run output]'
+              : cleanedSummary.slice(0, 1200);
+          get().surfaceInsight({
+            level: 'inbox',
+            kind: 'progress',
+            title: t('agent.cognition.manualRunName'),
+            summary: safeSummary,
+          });
+          addedInsight = true;
+        }
+      }
+      const nextOutcome: ButlerAmbientWakeOutcome = addedInsight ? 'insight' : 'noop';
+      set({
+        ambientRunning: false,
+        lastError: null,
+        lastWakeOutcome: nextOutcome,
+        lastOutputPreview: preview,
+      });
+      writePersisted(get().accountScope, snapshotPersisted(get()));
+      return { ran: true, output: rawText };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      set({ ambientRunning: false, lastError: message });
+      set({
+        ambientRunning: false,
+        lastError: message,
+        lastWakeOutcome: 'error',
+        lastOutputPreview: null,
+      });
+      writePersisted(get().accountScope, snapshotPersisted(get()));
       return { ran: false, output: message };
     }
   },

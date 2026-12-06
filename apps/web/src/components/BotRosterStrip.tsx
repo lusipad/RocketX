@@ -1,8 +1,11 @@
-import { useEffect } from 'react';
-import { Plus, SlidersHorizontal } from 'lucide-react';
-import { useT } from '../i18n';
+import { useEffect, useMemo } from 'react';
+import { Loader2, Plus, SlidersHorizontal } from 'lucide-react';
+import { useT, type TranslateFn } from '../i18n';
+import { startOfLocalDayMs, type BotLookAroundRunRecord } from '../lib/botLookAround';
 import { isDefaultBuiltinBotName } from '../lib/botProfiles';
+import { selectOpenSuggestions, useBotLookAround } from '../stores/botLookAround';
 import { useBotProfiles } from '../stores/botProfiles';
+import { useBotTrust } from '../stores/botTrust';
 
 export interface BotRosterStripProps {
   accountScope: string;
@@ -12,6 +15,29 @@ export interface BotRosterStripProps {
 
 const DEFAULT_AVATAR_COLOR = '#6366f1';
 const DEFAULT_LOCAL_SCOPE = 'local-user@local';
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function pad2(value: number): string {
+  return String(value).padStart(2, '0');
+}
+
+function findLastLookEndedAt(runs?: readonly BotLookAroundRunRecord[]): number | undefined {
+  if (!runs || runs.length === 0) return undefined;
+  for (let i = runs.length - 1; i >= 0; i -= 1) {
+    if (runs[i].endedAt !== undefined) return runs[i].endedAt;
+  }
+  return undefined;
+}
+
+function formatRosterLookTime(timestampMs: number, nowMs: number, t: TranslateFn): string {
+  const date = new Date(timestampMs);
+  if (Number.isNaN(date.getTime())) return '';
+  const hhmm = `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+  const diffDays = Math.round((startOfLocalDayMs(timestampMs) - startOfLocalDayMs(nowMs)) / DAY_MS);
+  if (diffDays === 0) return hhmm;
+  if (diffDays === -1) return t('agent.bots.upNext.yesterdayTime', { time: hhmm });
+  return `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${hhmm}`;
+}
 
 export function BotRosterStrip({
   accountScope,
@@ -26,11 +52,44 @@ export function BotRosterStrip({
   const selectBot = useBotProfiles((s) => s.selectBot);
   const hydrateBots = useBotProfiles((s) => s.hydrateBots);
 
+  const lookScope = useBotLookAround((s) => s.accountScope);
+  const lookSuggestions = useBotLookAround((s) => s.suggestions);
+  const botStatesById = useBotLookAround((s) => s.botStatesById);
+  const runningByBotId = useBotLookAround((s) => s.runningByBotId);
+  const hydrateLookAround = useBotLookAround((s) => s.hydrate);
+
+  const trustScope = useBotTrust((s) => s.accountScope);
+  const vetoActions = useBotTrust((s) => s.vetoActions);
+
   const visibleBots = storeAccountScope === normalizedScope ? bots : [];
+  const lookMatchesScope = lookScope === normalizedScope;
+  const trustMatchesScope = trustScope === normalizedScope;
+
+  const { openSuggestionCountByBot, pendingVetoCountByBot } = useMemo(() => {
+    const liveVetoIds = new Set<string>();
+    const vetoCounts: Record<string, number> = {};
+    if (trustMatchesScope) {
+      for (const item of vetoActions) {
+        if (item.accountScope !== normalizedScope) continue;
+        if (item.status !== 'pending' && item.status !== 'ready_to_execute') continue;
+        liveVetoIds.add(item.id);
+        vetoCounts[item.botId] = (vetoCounts[item.botId] ?? 0) + 1;
+      }
+    }
+    const sugCounts: Record<string, number> = {};
+    if (lookMatchesScope) {
+      for (const item of selectOpenSuggestions(lookSuggestions)) {
+        if (item.vetoActionId && liveVetoIds.has(item.vetoActionId)) continue;
+        sugCounts[item.botId] = (sugCounts[item.botId] ?? 0) + 1;
+      }
+    }
+    return { openSuggestionCountByBot: sugCounts, pendingVetoCountByBot: vetoCounts };
+  }, [lookMatchesScope, lookSuggestions, trustMatchesScope, vetoActions, normalizedScope]);
 
   useEffect(() => {
     void hydrateBots(accountScope).catch(() => undefined);
-  }, [accountScope, hydrateBots]);
+    hydrateLookAround(normalizedScope);
+  }, [accountScope, normalizedScope, hydrateBots, hydrateLookAround]);
 
   return (
     <section
@@ -71,9 +130,24 @@ export function BotRosterStrip({
               bot.isBuiltin && isDefaultBuiltinBotName(bot.name)
                 ? t('agent.bots.templates.butlerChief.name')
                 : bot.name;
-            const pillTitle = bot.paused
+            const isLooking = lookMatchesScope && Boolean(runningByBotId[bot.id]);
+            const openCount = openSuggestionCountByBot[bot.id] ?? 0;
+            const pendingVetoCount = pendingVetoCountByBot[bot.id] ?? 0;
+            const badgeCount = openCount + pendingVetoCount;
+            const lastLookAt = lookMatchesScope
+              ? findLastLookEndedAt(botStatesById[bot.id]?.runs)
+              : undefined;
+            const baseTitle = bot.paused
               ? t('agent.bots.botPillPausedTitle', { name: displayName })
               : t('agent.bots.botPillTitle', { name: displayName });
+            const lookSuffix = isLooking
+              ? t('agent.bots.upNext.rosterRunningSuffix')
+              : lastLookAt !== undefined
+                ? t('agent.bots.upNext.rosterLastLookSuffix', {
+                    time: formatRosterLookTime(lastLookAt, Date.now(), t),
+                  })
+                : '';
+            const pillTitle = `${baseTitle}${lookSuffix}`;
 
             return (
               <div
@@ -95,11 +169,19 @@ export function BotRosterStrip({
                     compact ? 'h-7' : 'h-7'
                   }`}
                 >
-                  <span
-                    className="h-2 w-2 shrink-0 rounded-full"
-                    style={{ backgroundColor: dotColor }}
-                    aria-hidden="true"
-                  />
+                  {isLooking ? (
+                    <Loader2
+                      size={10}
+                      className="shrink-0 animate-spin text-primary motion-reduce:animate-none"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <span
+                      className="h-2 w-2 shrink-0 rounded-full"
+                      style={{ backgroundColor: dotColor }}
+                      aria-hidden="true"
+                    />
+                  )}
                   <span className="shrink-0 text-xs leading-none" aria-hidden="true">
                     {bot.avatarEmoji}
                   </span>
@@ -108,6 +190,19 @@ export function BotRosterStrip({
                   >
                     {displayName}
                   </span>
+                  {badgeCount > 0 ? (
+                    <span
+                      data-testid="bot-roster-proactive-badge"
+                      aria-label={t('agent.bots.upNext.rosterBadgeAria', { count: badgeCount })}
+                      className={`shrink-0 rounded-full px-1.5 py-0.5 text-2xs font-medium tabular-nums ${
+                        pendingVetoCount > 0
+                          ? 'bg-warning/15 text-warning'
+                          : 'bg-primary-light text-primary'
+                      }`}
+                    >
+                      {badgeCount > 99 ? '99+' : badgeCount}
+                    </span>
+                  ) : null}
                   {bot.paused ? (
                     <span className="shrink-0 rounded-full bg-warning/15 px-1.5 py-0.5 text-2xs font-medium text-warning">
                       {t('agent.bots.pausedBadge')}

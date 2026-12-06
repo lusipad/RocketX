@@ -41,6 +41,8 @@ export const enNav = {
   'nav.rail.todosOpenOther': '{count} open to-dos',
   'nav.rail.workAttentionCount': '{count} work items need attention',
   'nav.rail.workActiveCount': '{count} active work items',
+  'nav.rail.butlerProactiveCount': '{count} proactive items waiting',
+  'nav.rail.butlerProactiveWithVeto': '{count} items waiting ({vetos} in veto countdown)',
   'nav.rail.shortcuts': 'Shortcuts',
   'nav.rail.settings': 'Settings',
   'nav.rail.connectRocketChat': 'Connect Rocket.Chat',

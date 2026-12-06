@@ -61,6 +61,7 @@ import {
   useButlerMemory,
 } from '../../apps/web/src/stores/butlerMemory';
 import { useButlerSkills } from '../../apps/web/src/stores/butlerSkills';
+import { useCodexWorkspace } from '../../apps/web/src/stores/codexWorkspace';
 import { useTodos } from '../../apps/web/src/stores/todos';
 import { useWorkbench } from '../../apps/web/src/stores/workbench';
 import { useWorkLedger } from '../../apps/web/src/stores/workLedger';
@@ -778,17 +779,24 @@ test('场景四（短期分拣轨迹向长期偏好与 ButlerDream 沉淀：自�
 
   // 夜间 ButlerDream 睡眠整合：自动纳入工作面板今日分拣轨迹复盘
   let dreamPrompt = '';
-  const journal = await executeButlerDreamCycle({
-    now: now + 5_000,
-    trigger: 'manual',
-    observations: [],
-    insights: [],
-    pruneExpiredWatchpoints: () => 0,
-    runner: async ({ text }) => {
-      dreamPrompt = text;
-      return { text: '- 已复盘今日工作分拣轨迹并巩固 LegacyReport 降噪偏好。' };
-    },
-  });
+  const prevWorkspaceRoot = useCodexWorkspace.getState().workspaceRoot;
+  useCodexWorkspace.setState({ workspaceRoot: 'D:/Repos/test-workspace' });
+  let journal;
+  try {
+    journal = await executeButlerDreamCycle({
+      now: now + 5_000,
+      trigger: 'manual',
+      observations: [],
+      insights: [],
+      pruneExpiredWatchpoints: () => 0,
+      runner: async ({ text }) => {
+        dreamPrompt = text;
+        return { text: '- 已复盘今日工作分拣轨迹并巩固 LegacyReport 降噪偏好。' };
+      },
+    });
+  } finally {
+    useCodexWorkspace.setState({ workspaceRoot: prevWorkspaceRoot });
+  }
 
   assert.ok(journal.episodesReviewed >= 6, 'Dream 日志应统计今日工作面板的分拣决策轨迹数');
   assert.match(dreamPrompt, /Work Panel Triage & Decision Trajectory Today:/);

@@ -1280,6 +1280,8 @@ export const enButler = {
   'butler.cognition.kind.progress': 'Progress',
   'butler.cognition.kind.draft': 'Prepared Draft',
   'butler.cognition.handleInButler': 'Handle in Butler',
+  'butler.cognition.executeNow': 'Run now',
+  'butler.cognition.editDraft': 'Edit first',
   'butler.cognition.acknowledge': 'Acknowledge',
   'butler.cognition.dismissNoise': 'Show Less Like This',
   'butler.cognition.status.acknowledged': 'Acknowledged',

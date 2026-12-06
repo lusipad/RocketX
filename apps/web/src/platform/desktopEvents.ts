@@ -3,6 +3,11 @@ import type { BotVetoReadyEvent, BotWakeupPendingEvent } from '../lib/botTrustLa
 
 export type { BotVetoReadyEvent, BotWakeupPendingEvent };
 
+export interface BotLookAroundTickEvent {
+  tickAt: number;
+  intervalMs: number;
+}
+
 export interface ButlerPtyOutputPayload {
   terminalId: string;
   data: string;
@@ -101,6 +106,14 @@ export function listenBotVetoReady(
   handler: (payload: BotVetoReadyEvent) => void,
 ): Promise<UnlistenFn> {
   return safeListen<BotVetoReadyEvent>('butler-bot-veto-ready', (event) =>
+    handler(event.payload),
+  );
+}
+
+export function listenBotLookAroundTick(
+  handler: (event: BotLookAroundTickEvent) => void,
+): Promise<() => void> {
+  return safeListen<BotLookAroundTickEvent>('butler-bot-lookaround-tick', (event) =>
     handler(event.payload),
   );
 }

@@ -24,6 +24,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { triggerBotOnboardingLookAround } from '../agent/botLookAroundRuntime';
 import { startBotSession } from '../agent/botOrchestrationRuntime';
 import { useT, type MessageKey } from '../i18n';
 import {
@@ -676,6 +677,7 @@ export function BotStudioDrawer({
       setSelectedBotId(created.id);
       setActiveTab('profile');
       toast.success(t('agent.bots.createdToast', { name: resolveDisplayName(created) }));
+      void triggerBotOnboardingLookAround(accountScope, created.id).catch(() => undefined);
     } catch (error) {
       setTemplateError(t('agent.bots.createFailed', { error: errorMessageOf(error) }));
     } finally {
@@ -944,6 +946,7 @@ export function BotStudioDrawer({
       setSelectedBotId(imported.id);
       setActiveTab('profile');
       toast.success(t('agent.bots.pkg.importedToast', { name: imported.name }));
+      void triggerBotOnboardingLookAround(accountScope, imported.id).catch(() => undefined);
     } catch (error) {
       // Preserve import textarea and custom name on error
       setImportError(

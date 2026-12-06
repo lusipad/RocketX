@@ -18,6 +18,7 @@
  */
 
 import type { AttentionItem } from '../lib/agentAttention';
+import { containsAnySecret } from '../lib/botLookAround';
 import {
   parseBridgeActionEnvelope,
   type DispatchMailboxMessageRecord,
@@ -76,6 +77,7 @@ import {
 } from '../lib/dispatchMailbox';
 import { isTauri, isTauriRuntime } from '../lib/http';
 import { isNativeHostSession } from '../lib/nativeWorkOwnership';
+import { desktopNotify } from '../lib/notify';
 import { assertDispatchDepthAllowed } from '../lib/orchestrationFence';
 import { workContextPathKey } from '../lib/workContext';
 import {
@@ -90,9 +92,13 @@ import {
 } from '../platform/desktopCommands';
 import { useAcpAgents } from '../stores/acpAgents';
 import { useAgentAttention } from '../stores/agentAttention';
+import { useBotLookAround } from '../stores/botLookAround';
 import { useBotProfiles } from '../stores/botProfiles';
 import { useBotTrust } from '../stores/botTrust';
+import { shouldFireProactiveDesktopNotification } from '../stores/butlerCognition';
 import { useCodexWorkspace } from '../stores/codexWorkspace';
+import { usePrefs } from '../stores/prefs';
+import { useUI } from '../stores/ui';
 import { useWorkLedger } from '../stores/workLedger';
 import { capDelegationAutonomy, type WorkAutonomyMode } from './chiefOfStaff';
 import { agentDeviceId } from './device';
@@ -2087,6 +2093,64 @@ async function fetchCandidateMailboxMessages(): Promise<MailboxMessageRecord[]> 
   );
 }
 
+function emitBackgroundBotDesktopNotification(opts: {
+  title: string;
+  body: string;
+  tag: string;
+  botId?: string;
+  openAttentionDrawer?: boolean;
+}): void {
+  try {
+    if (!activeDrivers.isDesktop()) return;
+    const title = opts.title.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 120);
+    const body = opts.body.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 180);
+    if (!title || !body) return;
+    if (
+      containsAnySecret(opts.title)
+      || containsAnySecret(opts.body)
+      || containsAnySecret(title)
+      || containsAnySecret(body)
+    ) {
+      return;
+    }
+    const prefs = usePrefs.getState().prefs;
+    const isWindowFocused =
+      typeof document !== 'undefined' && typeof document.hasFocus === 'function'
+        ? document.hasFocus()
+        : false;
+    const isViewingButler = useUI.getState().module === 'butler-view';
+    if (
+      !shouldFireProactiveDesktopNotification({
+        desktopNotifications: prefs.desktopNotifications,
+        muteFocusedConversations: prefs.muteFocusedConversations,
+        isWindowFocused,
+        isViewingButler,
+      })
+    ) {
+      return;
+    }
+    void desktopNotify({
+      title,
+      body,
+      tag: opts.tag,
+      onClick: () => {
+        if (typeof window !== 'undefined' && typeof window.focus === 'function') {
+          window.focus();
+        }
+        if (opts.botId) {
+          useBotProfiles.getState().selectBot(opts.botId);
+        }
+        useUI.getState().setModule('butler-view');
+        if (opts.openAttentionDrawer) {
+          useAgentAttention.getState().setDrawerOpen(true);
+        }
+      },
+    }).catch(() => undefined);
+  } catch {
+    // Background desktop notifications must never disrupt wakeup routing or veto draining.
+  }
+}
+
 async function deliverWakeupDirective(
   scope: string,
   directive: BotWakeupDirective,
@@ -2603,6 +2667,18 @@ export async function pollAndDispatchBotWakeups(
         markProcessed(directive.messageId);
         failureAttempts.delete(directive.messageId);
         wokenCount += 1;
+        if (directive.kind === 'worker_done' || directive.kind === 'escalation') {
+          emitBackgroundBotDesktopNotification({
+            title:
+              directive.kind === 'escalation'
+                ? `${directive.botName}: escalation received`
+                : `${directive.botName}: worker completed`,
+            body: directive.summary || `Background ${directive.kind} delivered.`,
+            tag: `bot-wakeup:${scope}:${directive.messageId}`,
+            botId: directive.botId,
+            openAttentionDrawer: directive.kind === 'escalation',
+          });
+        }
         if (useBotProfiles.getState().accountScope !== scope) {
           break;
         }
@@ -2989,6 +3065,57 @@ export function assertSafeWorkspaceRoot(raw: unknown, context = 'Workspace'): st
     throw new Error(`${context}: workspaceRoot must not contain ".." path traversal segments.`);
   }
   return trimmed;
+}
+
+const STRICT_WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/;
+const STRICT_URI_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
+const ZERO_WIDTH_WORKSPACE_CHAR_RE = /[\u200b-\u200f\u2028-\u202f\u2060\ufeff]/;
+
+/**
+ * Strictly validates a local, absolute, non-UNC, non-device, non-drive-root
+ * workspace path. Rejects `\\host\share`, `//host/share`, `\\?\...`, `\\.\...`,
+ * drive-relative `\foo` / `C:foo`, relative paths, `~`, URI schemes (`local://`,
+ * `file:/...`), bare drive roots (`C:\`, `/`), `..` traversal, control /
+ * zero-width characters, NTFS ADS colons, and secret patterns.
+ */
+export function sanitizeStrictLocalWorkspaceRoot(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  if (WORKSPACE_ROOT_CONTROL_CHAR_RE.test(raw) || ZERO_WIDTH_WORKSPACE_CHAR_RE.test(raw)) {
+    return null;
+  }
+  let safe: string;
+  try {
+    safe = assertSafeWorkspaceRoot(raw, 'Workspace');
+  } catch {
+    return null;
+  }
+  if (safe.length > 512) return null;
+  if (safe === '~' || safe.startsWith('~/') || safe.startsWith('~\\')) {
+    return null;
+  }
+  if (safe.startsWith('\\\\') || safe.startsWith('//') || safe.startsWith('\\')) {
+    return null;
+  }
+  if (STRICT_WINDOWS_DRIVE_RE.test(safe)) {
+    if (safe.indexOf(':', 2) >= 0) return null;
+    const remainder = safe.slice(2).replace(/[\\/]+$/g, '');
+    const segments = remainder.split(/[\\/]+/).filter(Boolean);
+    if (segments.length === 0 || segments.every((seg) => seg === '.')) {
+      return null;
+    }
+  } else if (safe.startsWith('/')) {
+    const segments = safe.split('/').filter(Boolean);
+    if (segments.length === 0 || segments.every((seg) => seg === '.')) {
+      return null;
+    }
+  } else {
+    if (STRICT_URI_SCHEME_RE.test(safe)) return null;
+    return null;
+  }
+  if (containsAnySecret(raw) || containsAnySecret(safe)) {
+    return null;
+  }
+  return safe;
 }
 
 function utf8ByteLength(value: string): number {
@@ -3595,6 +3722,46 @@ export async function executeReadyVetoAction(
   }
 }
 
+function syncSettledVetosToLookAroundSuggestions(
+  scope: string,
+  settled: readonly { id: string; status: 'executed' | 'vetoed' }[],
+  nowMs: number,
+): void {
+  if (settled.length === 0) return;
+  try {
+    const lookBefore = useBotLookAround.getState();
+    if (!lookBefore.hydrated && useBotProfiles.getState().accountScope === scope) {
+      lookBefore.hydrate(scope);
+    }
+    const look = useBotLookAround.getState();
+    if (!look.hydrated || look.accountScope !== scope) return;
+
+    const statusByVetoId = new Map<string, 'started' | 'vetoed'>();
+    for (const entry of settled) {
+      if (!entry.id) continue;
+      statusByVetoId.set(entry.id, entry.status === 'executed' ? 'started' : 'vetoed');
+    }
+    if (statusByVetoId.size === 0) return;
+
+    const openMatches = look.suggestions.filter(
+      (item) =>
+        item.status === 'open'
+        && typeof item.vetoActionId === 'string'
+        && statusByVetoId.has(item.vetoActionId),
+    );
+    for (const suggestion of openMatches) {
+      const nextStatus = statusByVetoId.get(suggestion.vetoActionId!);
+      if (!nextStatus) continue;
+      useBotLookAround.getState().markSuggestionStatus(scope, suggestion.id, nextStatus, {
+        vetoActionId: suggestion.vetoActionId,
+        nowMs,
+      });
+    }
+  } catch {
+    // Syncing proactive suggestion cards must never fail durable veto drain.
+  }
+}
+
 async function runSingleVetoDrainPass(
   scope: string,
   epoch: number,
@@ -3632,6 +3799,8 @@ async function runSingleVetoDrainPass(
     return { executedCount, failedCount, errors };
   }
 
+  const settledForLookAround: Array<{ id: string; status: 'executed' | 'vetoed' }> = [];
+
   for (const record of readyRecords) {
     if (!isPollStillCurrentForScope(epoch, scope)) {
       break;
@@ -3639,6 +3808,7 @@ async function runSingleVetoDrainPass(
     const outcome = await executeReadyVetoAction(scope, record);
     if (outcome.executed) {
       executedCount += 1;
+      settledForLookAround.push({ id: record.id, status: 'executed' });
     } else if (!outcome.skipped && outcome.error) {
       failedCount += 1;
       errors.push(`Veto "${record.id}" (${record.kind}): ${outcome.error}`);
@@ -3652,7 +3822,31 @@ async function runSingleVetoDrainPass(
     (hadNonReadyInStore || readyRecords.length > 0)
     && isPollStillCurrentForScope(epoch, scope)
   ) {
-    await useBotTrust.getState().refreshVetoActions(scope).catch(() => undefined);
+    const refreshed = await useBotTrust
+      .getState()
+      .refreshVetoActions(scope)
+      .catch(() => [] as BotVetoActionRecord[]);
+    for (const item of refreshed) {
+      if (item.status === 'executed' || item.status === 'vetoed') {
+        settledForLookAround.push({ id: item.id, status: item.status });
+      }
+    }
+  }
+
+  if (settledForLookAround.length > 0 && isPollStillCurrentForScope(epoch, scope)) {
+    syncSettledVetosToLookAroundSuggestions(scope, settledForLookAround, activeDrivers.now());
+  }
+
+  if (executedCount > 0 || failedCount > 0) {
+    const parts: string[] = [];
+    if (executedCount > 0) parts.push(`${executedCount} executed`);
+    if (failedCount > 0) parts.push(`${failedCount} failed`);
+    emitBackgroundBotDesktopNotification({
+      title: failedCount > 0 ? 'Bot auto-veto completed with failures' : 'Bot auto-veto executed',
+      body: `Auto-veto queue: ${parts.join(', ')}.`,
+      tag: `bot-veto-drain:${scope}`,
+      openAttentionDrawer: true,
+    });
   }
 
   return { executedCount, failedCount, errors };

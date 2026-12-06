@@ -9,6 +9,7 @@ import { useButlerRoomBindings } from '../stores/butlerRoomBindings';
 import { useChat } from '../stores/chat';
 import { useCodexWorkspace } from '../stores/codexWorkspace';
 import { useWorkLedger } from '../stores/workLedger';
+import { installMultiEngineAmbientRunner } from './botLookAroundRuntime';
 
 interface AcpSessionWatermark {
   status: string;
@@ -362,6 +363,7 @@ export function resetProactiveLifecycleWatermarksForTests(): void {
 }
 
 export function startProactiveLifecycle(): () => void {
+  const restoreAmbientRunner = installMultiEngineAmbientRunner();
   syncProactiveSignalsSnapshot();
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   const onStoreSignal = () => {
@@ -410,5 +412,6 @@ export function startProactiveLifecycle(): () => void {
     unsubLedger();
     unsubChat();
     unsubCodex();
+    restoreAmbientRunner();
   };
 }

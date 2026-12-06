@@ -266,6 +266,7 @@ test('新任务先启用原生 Memory，再更新设置和开始 Turn', async ()
       'bot_schedule_veto_action',
       'bot_narrow_pr_plan',
       'bot_escalate_recurrent_rule',
+      'bot_suggest_next_step',
     ],
   );
 

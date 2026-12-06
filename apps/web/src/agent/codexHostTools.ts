@@ -7,8 +7,21 @@ import { useAuth } from '../stores/auth';
 import { useButlerCognition } from '../stores/butlerCognition';
 import { resolveButlerAccountScope, useButlerMemory } from '../stores/butlerMemory';
 import { useButlerSkills } from '../stores/butlerSkills';
+import { useBotLookAround } from '../stores/botLookAround';
 import { useBotProfiles } from '../stores/botProfiles';
 import { useCodexWorkspace } from '../stores/codexWorkspace';
+import {
+  containsAnySecret,
+  isBotSuggestionKind,
+  isBotSuggestionSeverity,
+  isBotSuggestionSource,
+  isSafeSuggestionLinkUrl,
+  normalizeSuggestionTitleKey,
+  SUGGESTION_LIMITS,
+  type BotSuggestionKind,
+  type BotSuggestionSeverity,
+  type BotSuggestionSource,
+} from '../lib/botLookAround';
 import {
   BUILTIN_BUTLER_BOT_ID,
   BUILTIN_BUTLER_SLUG,
@@ -37,11 +50,14 @@ import {
   planAndStartNarrowPrPipeline,
   promoteRecurrentCorrectionToWorker,
   resolveBotProfileByRef,
+  sanitizeStrictLocalWorkspaceRoot,
   scheduleVetoedBotAction,
   sendBotToBotMessage,
   startLightweightBotWorker,
   type BotWorkerRuntime,
 } from './botOrchestrationRuntime';
+import { workContextPathKey } from '../lib/workContext';
+import { useWorkPanelView } from '../stores/workPanelView';
 import { eventsForDate, isEventDone, useCalendar } from '../stores/calendar';
 import { permalinkOf, useChat } from '../stores/chat';
 import { useTodos } from '../stores/todos';
@@ -1014,6 +1030,47 @@ export const ROCKETX_DYNAMIC_TOOLS: DynamicToolSpec[] = [
         botId: { type: 'string' },
       },
       required: ['workspaceRoot'],
+      additionalProperties: false,
+    },
+  },
+  {
+    type: 'function',
+    name: 'bot_suggest_next_step',
+    get description() { return t('agent.hostTools.tool.bot_suggest_next_step'); },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', maxLength: SUGGESTION_LIMITS.title },
+        why: { type: 'string', maxLength: SUGGESTION_LIMITS.why },
+        ask: { type: 'string', maxLength: SUGGESTION_LIMITS.ask },
+        kind: {
+          type: 'string',
+          enum: [
+            'ci_failed',
+            'changes_requested',
+            'review_needed',
+            'overdue',
+            'unowned_worktree',
+            'room_followup',
+            'work_blocked',
+            'ready_to_close',
+            'next_step',
+          ],
+        },
+        severity: {
+          type: 'string',
+          enum: ['high', 'medium', 'info'],
+        },
+        source: {
+          type: 'string',
+          enum: ['github', 'ado', 'git', 'chat', 'worktree', 'acp', 'look_around'],
+        },
+        dedupeKey: { type: 'string', maxLength: 300 },
+        linkUrl: { type: 'string', maxLength: 2048 },
+        workspaceRoot: { type: 'string', maxLength: 512 },
+        botId: { type: 'string' },
+      },
+      required: ['title', 'why', 'ask'],
       additionalProperties: false,
     },
   },
@@ -2846,6 +2903,188 @@ export async function executeRocketxDynamicTool(params: unknown): Promise<Dynami
         selectedCandidate,
         mode: promoted.mode,
         refId: promoted.refId,
+      });
+    }
+    if (tool === 'bot_suggest_next_step') {
+      const accountScope = resolveButlerAccountScope();
+      let botState = useBotProfiles.getState();
+      if (botState.bots.length === 0 || botState.accountScope !== accountScope) {
+        await botState.hydrateBots(accountScope);
+        botState = useBotProfiles.getState();
+      }
+      const botRef = optionalString(args, 'botId') ?? (botState.activeBotId || BUILTIN_BUTLER_BOT_ID);
+      const bot = resolveBotProfileByRef(botState.bots, botRef);
+      if (!bot) {
+        throw new Error(`Bot not found: "${botRef}".`);
+      }
+      if (bot.paused) {
+        throw new Error(`Bot "${bot.name}" (${bot.id}) is paused and cannot record suggestions.`);
+      }
+
+      const title = requiredString(args, 'title');
+      const why = requiredString(args, 'why');
+      const ask = requiredString(args, 'ask');
+      const rawDedupeKey = optionalString(args, 'dedupeKey');
+      const rawLinkUrl = optionalString(args, 'linkUrl');
+      const rawWorkspaceRoot = optionalString(args, 'workspaceRoot');
+
+      if (title.length > SUGGESTION_LIMITS.title) {
+        throw new Error(t('agent.hostTools.invalidValue', { key: 'title' }));
+      }
+      if (why.length > SUGGESTION_LIMITS.why) {
+        throw new Error(t('agent.hostTools.invalidValue', { key: 'why' }));
+      }
+      if (ask.length > SUGGESTION_LIMITS.ask) {
+        throw new Error(t('agent.hostTools.invalidValue', { key: 'ask' }));
+      }
+      if (rawDedupeKey && rawDedupeKey.length > 300) {
+        throw new Error(t('agent.hostTools.invalidValue', { key: 'dedupeKey' }));
+      }
+
+      const stripInvisible = (value: string, multiline: boolean): string =>
+        (multiline
+          ? value
+              .replace(/\r\n?/g, '\n')
+              .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
+          : value
+              .replace(/[\r\n\t]+/g, ' ')
+              .replace(/[\u0000-\u001f\u007f]/g, '')
+              .replace(/\s+/g, ' '))
+          .replace(/[\u200b-\u200f\u2028-\u202f\u2060\ufeff]/g, '')
+          .trim();
+
+      const cleanTitle = stripInvisible(title, false).slice(0, SUGGESTION_LIMITS.title);
+      const cleanWhy = stripInvisible(why, false).slice(0, SUGGESTION_LIMITS.why);
+      const cleanAsk = stripInvisible(ask, true).slice(0, SUGGESTION_LIMITS.ask);
+      const cleanDedupeKey =
+        rawDedupeKey !== undefined ? stripInvisible(rawDedupeKey, false).slice(0, 300) : undefined;
+
+      if (!cleanTitle) {
+        throw new Error(t('agent.hostTools.invalidValue', { key: 'title' }));
+      }
+      if (!cleanWhy) {
+        throw new Error(t('agent.hostTools.invalidValue', { key: 'why' }));
+      }
+      if (!cleanAsk) {
+        throw new Error(t('agent.hostTools.invalidValue', { key: 'ask' }));
+      }
+      if (rawDedupeKey !== undefined && !cleanDedupeKey) {
+        throw new Error(t('agent.hostTools.invalidValue', { key: 'dedupeKey' }));
+      }
+
+      // Check secrets BOTH before and after control/zero-width stripping so split secrets cannot reassemble.
+      if (
+        containsAnySecret(title)
+        || containsAnySecret(why)
+        || containsAnySecret(ask)
+        || containsAnySecret(cleanTitle)
+        || containsAnySecret(cleanWhy)
+        || containsAnySecret(cleanAsk)
+        || (rawDedupeKey !== undefined && (containsAnySecret(rawDedupeKey) || containsAnySecret(cleanDedupeKey!)))
+        || (rawLinkUrl !== undefined && containsAnySecret(rawLinkUrl))
+        || (rawWorkspaceRoot !== undefined && containsAnySecret(rawWorkspaceRoot))
+      ) {
+        throw new Error('Suggestion rejected: secret or credential pattern detected.');
+      }
+
+      const rawKind = optionalString(args, 'kind');
+      let kind: BotSuggestionKind = 'next_step';
+      if (rawKind !== undefined) {
+        if (!isBotSuggestionKind(rawKind)) {
+          throw new Error(t('agent.hostTools.invalidValue', { key: 'kind' }));
+        }
+        kind = rawKind;
+      }
+
+      const rawSeverity = optionalString(args, 'severity');
+      let severity: BotSuggestionSeverity = 'info';
+      if (rawSeverity !== undefined) {
+        if (!isBotSuggestionSeverity(rawSeverity)) {
+          throw new Error(t('agent.hostTools.invalidValue', { key: 'severity' }));
+        }
+        severity = rawSeverity;
+      }
+
+      const rawSource = optionalString(args, 'source');
+      let source: BotSuggestionSource = 'look_around';
+      if (rawSource !== undefined) {
+        if (!isBotSuggestionSource(rawSource)) {
+          throw new Error(t('agent.hostTools.invalidValue', { key: 'source' }));
+        }
+        source = rawSource;
+      }
+
+      let linkUrl: string | undefined;
+      if (rawLinkUrl !== undefined) {
+        if (!isSafeSuggestionLinkUrl(rawLinkUrl)) {
+          throw new Error(t('agent.hostTools.invalidValue', { key: 'linkUrl' }));
+        }
+        linkUrl = rawLinkUrl;
+      }
+
+      let workspaceRoot: string | undefined;
+      if (rawWorkspaceRoot !== undefined) {
+        const safeRoot = sanitizeStrictLocalWorkspaceRoot(args.workspaceRoot);
+        if (!safeRoot) {
+          throw new Error(t('agent.hostTools.invalidValue', { key: 'workspaceRoot' }));
+        }
+        const knownKeys = new Set<string>();
+        const addKnown = (candidate?: string | null) => {
+          const clean = sanitizeStrictLocalWorkspaceRoot(candidate);
+          if (clean) knownKeys.add(workContextPathKey(clean));
+        };
+        addKnown(bot.homeDir);
+        for (const root of bot.linkedWorkspaces) addKnown(root);
+        const ws = useCodexWorkspace.getState();
+        addKnown(ws.workspaceRoot);
+        addKnown(ws.butlerWorkspaceRoot);
+        addKnown(ws.defaultWorkspaceRoot);
+        for (const root of ws.workspaceRoots) addKnown(root);
+        for (const brief of Object.values(useWorkPanelView.getState().gitBriefs)) {
+          addKnown(brief.workspaceRoot);
+        }
+        const ledger = useWorkLedger.getState();
+        for (const sess of ledger.sessions) {
+          if (sess.accountScope && sess.accountScope !== accountScope) continue;
+          addKnown(sess.workspaceRoot);
+        }
+        for (const link of ledger.links) {
+          if (link.kind === 'kanban_card' && link.stateSnapshot === 'workspace') {
+            addKnown(link.repo);
+          }
+        }
+        if (!knownKeys.has(workContextPathKey(safeRoot))) {
+          throw new Error(t('agent.hostTools.invalidValue', { key: 'workspaceRoot' }));
+        }
+        workspaceRoot = safeRoot;
+      }
+
+      const dedupeKey =
+        cleanDedupeKey ?? `tool:${bot.id}:${normalizeSuggestionTitleKey(cleanTitle) || 'next-step'}`;
+
+      const lookStore = useBotLookAround.getState();
+      lookStore.hydrate(accountScope);
+      const upserted = lookStore.upsertSuggestions(accountScope, bot.id, [
+        {
+          dedupeKey,
+          source,
+          kind,
+          severity,
+          title: cleanTitle,
+          why: cleanWhy,
+          ask: cleanAsk,
+          ...(linkUrl !== undefined ? { linkUrl } : {}),
+          ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
+        },
+      ]);
+
+      return response({
+        ok: true,
+        accountScope,
+        botId: bot.id,
+        upserted: upserted.length > 0,
+        dismissedOrSkipped: upserted.length === 0,
+        suggestion: upserted[0] ?? null,
       });
     }
     throw new Error(t('agent.hostTools.unsupportedTool', { tool: tool || 'unknown' }));

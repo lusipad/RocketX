@@ -456,33 +456,35 @@ export async function executeButlerDreamCycle(
     ws.workspaceRoot?.trim()
     || ws.butlerWorkspaceRoot?.trim()
     || ws.defaultWorkspaceRoot?.trim()
-    || 'd:/Repos/rocketchatx';
+    || '';
 
   const dateStr = formatLocalDateKey(now);
   let llmReflection = '';
-  try {
-    const prompt = buildDreamReflectionPrompt({
-      now,
-      episodes: recentEpisodes,
-      dismissedTitles,
-      acceptedTitles,
-      existingMemoryTitles: useButlerMemory
-        .getState()
-        .memories.filter(isMemoryCurrent)
-        .map((m) => m.title),
-      existingSkillSlugs: useButlerSkills.getState().skills.map((s) => s.slug),
-      activeCardsSummary,
-      acpErrorsSummary,
-      workDecisionsSummary,
-    });
-    const res = await options.runner({
-      workspaceRoot,
-      text: prompt,
-      name: t('agent.dream.runName', { dateKey: dateStr }),
-    });
-    llmReflection = res.text.trim();
-  } catch {
-    // Offline or web-mode: deterministic consolidation above still completes cleanly.
+  if (workspaceRoot) {
+    try {
+      const prompt = buildDreamReflectionPrompt({
+        now,
+        episodes: recentEpisodes,
+        dismissedTitles,
+        acceptedTitles,
+        existingMemoryTitles: useButlerMemory
+          .getState()
+          .memories.filter(isMemoryCurrent)
+          .map((m) => m.title),
+        existingSkillSlugs: useButlerSkills.getState().skills.map((s) => s.slug),
+        activeCardsSummary,
+        acpErrorsSummary,
+        workDecisionsSummary,
+      });
+      const res = await options.runner({
+        workspaceRoot,
+        text: prompt,
+        name: t('agent.dream.runName', { dateKey: dateStr }),
+      });
+      llmReflection = res.text.trim();
+    } catch {
+      // Offline or web-mode: deterministic consolidation above still completes cleanly.
+    }
   }
 
   // Post-cycle safety guard: restore any protected owner rule or excess retirements above TIDY_UP_OPS_MAX_LOSS.

@@ -19,6 +19,8 @@ export interface CodexAutomationOptions {
   model?: string;
   effort?: string | null;
   permissionPreset?: CodexPermissionPreset;
+  /** Optional strict dynamic-tool allowlist; forces an isolated controller so it never leaks to normal turns. */
+  allowedDynamicTools?: readonly string[];
   skillName?: string;
   targetThreadId?: string;
   signal?: AbortSignal;
@@ -200,7 +202,7 @@ export async function runCodexAutomation(options: CodexAutomationOptions): Promi
   if (!workspaceRoot) throw new Error(t('agent.codexAutomation.noWorkspace'));
   if (!text) throw new Error(t('agent.codexAutomation.emptyPrompt'));
   if (options.signal?.aborted) throw options.signal.reason ?? new Error(t('agent.codexAutomation.canceled'));
-  if (options.targetThreadId) {
+  if (options.targetThreadId && options.allowedDynamicTools === undefined) {
     const wsState = useCodexWorkspace.getState();
     const ownsLiveGuiThread =
       wsState.workspaceRoot.trim() === workspaceRoot
@@ -232,10 +234,17 @@ export async function runCodexAutomation(options: CodexAutomationOptions): Promi
   });
 
   const handleServerRequest = buildUnattendedServerRequestHandler(options.permissionPreset);
-  const useIsolatedController = hasCustomAutomationControllerFactory();
+  const useIsolatedController =
+    hasCustomAutomationControllerFactory() || options.allowedDynamicTools !== undefined;
 
   if (useIsolatedController) {
     const controller = controllerFactory({
+      ...(sharedTransportFactory && !hasCustomAutomationControllerFactory()
+        ? { transportFactory: sharedTransportFactory }
+        : {}),
+      ...(options.allowedDynamicTools !== undefined
+        ? { allowedDynamicTools: options.allowedDynamicTools }
+        : {}),
       onNotification: (method, value) => {
         const params = record(value);
         if (threadId && params.threadId !== threadId) return;

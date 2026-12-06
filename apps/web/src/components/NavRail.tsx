@@ -34,6 +34,10 @@ import { useCalendar, eventsForDate, isEventDone } from '../stores/calendar';
 import { useUI } from '../stores/ui';
 import { useFocus } from '../stores/focus';
 import { useWorkLedger } from '../stores/workLedger';
+import { useBotLookAround } from '../stores/botLookAround';
+import { useBotTrust } from '../stores/botTrust';
+import { useButlerCognition } from '../stores/butlerCognition';
+import { resolveButlerAccountScope } from '../stores/butlerMemory';
 import { countsTowardUnread, totalUnread } from '../lib/unread';
 import { kernelRegistry, useKernelContributions } from '../kernel/registry';
 import Avatar from './Avatar';
@@ -193,6 +197,67 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
   const workCards = useWorkLedger((s) => s.cards);
   const workSessions = useWorkLedger((s) => s.sessions);
   const workActions = useWorkLedger((s) => s.actions);
+  const butlerAccountScope = useAuth(() => resolveButlerAccountScope());
+  const lookScope = useBotLookAround((s) => s.accountScope);
+  const lookSuggestions = useBotLookAround((s) => s.suggestions);
+  const hydrateLookAround = useBotLookAround((s) => s.hydrate);
+  const trustScope = useBotTrust((s) => s.accountScope);
+  const vetoActions = useBotTrust((s) => s.vetoActions);
+  const cognitionScope = useButlerCognition((s) => s.accountScope);
+  const cognitionInsights = useButlerCognition((s) => s.insights);
+
+  useEffect(() => {
+    hydrateLookAround(butlerAccountScope);
+  }, [butlerAccountScope, hydrateLookAround]);
+
+  const { butlerProactiveCount, butlerPendingVetoCount } = useMemo(() => {
+    const liveVetoIds = new Set<string>();
+    if (trustScope === butlerAccountScope) {
+      for (const item of vetoActions) {
+        if (
+          item.accountScope === butlerAccountScope &&
+          (item.status === 'pending' || item.status === 'ready_to_execute')
+        ) {
+          liveVetoIds.add(item.id);
+        }
+      }
+    }
+    const pendingOrReadyVetos = liveVetoIds.size;
+    let unseenSuggestions = 0;
+    if (lookScope === butlerAccountScope) {
+      for (const item of lookSuggestions) {
+        if (item.status !== 'open' || item.seenAt !== undefined) continue;
+        if (item.vetoActionId && liveVetoIds.has(item.vetoActionId)) continue;
+        unseenSuggestions += 1;
+      }
+    }
+    const unreadNonSilentInsights =
+      cognitionScope === butlerAccountScope
+        ? cognitionInsights.filter(
+            (item) => item.status === 'unread' && item.level !== 'silent_log',
+          ).length
+        : 0;
+    return {
+      butlerProactiveCount: unseenSuggestions + pendingOrReadyVetos + unreadNonSilentInsights,
+      butlerPendingVetoCount: pendingOrReadyVetos,
+    };
+  }, [
+    butlerAccountScope,
+    cognitionInsights,
+    cognitionScope,
+    lookScope,
+    lookSuggestions,
+    trustScope,
+    vetoActions,
+  ]);
+  const butlerProactiveTitle = butlerProactiveCount > 0
+    ? butlerPendingVetoCount > 0
+      ? t('nav.rail.butlerProactiveWithVeto', {
+          count: butlerProactiveCount,
+          vetos: butlerPendingVetoCount,
+        })
+      : t('nav.rail.butlerProactiveCount', { count: butlerProactiveCount })
+    : '';
   const { workAttentionCount, workActiveCount } = useMemo(() => {
     let attention = 0;
     let activeWork = 0;
@@ -457,7 +522,11 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
               const hasBadge = (key === 'messages' && (unreadTotal > 0 || hasAlert))
                 || (key === 'calendar' && todayEventCount > 0)
                 || (key === 'todos' && todoOpen > 0)
-                || (key === 'work-panel' && workAttentionCount > 0);
+                || (key === 'work-panel' && workAttentionCount > 0)
+                || (key === 'butler-view' && butlerProactiveCount > 0);
+              const buttonTitle = key === 'butler-view' && butlerProactiveCount > 0
+                ? `${label} · ${butlerProactiveTitle}`
+                : label;
 
               return (
                 <button
@@ -480,7 +549,8 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
                       messagesDragTimerRef.current = null;
                     }
                   }}
-                  title={label}
+                  title={buttonTitle}
+                  aria-label={key === 'butler-view' && butlerProactiveCount > 0 ? buttonTitle : undefined}
                   className={isCollapsed
                     ? `relative mx-auto flex h-9 w-9 items-center justify-center rounded-xl transition-colors ${
                         isActive
@@ -558,9 +628,29 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
                     </span>
                   )}
 
+                  {!isCollapsed && key === 'butler-view' && butlerProactiveCount > 0 && (
+                    <span
+                      data-testid="nav-butler-proactive-badge"
+                      className={`ml-auto flex h-4.5 min-w-4.5 items-center justify-center rounded-full px-1.5 text-2xs font-medium tabular-nums ${
+                        butlerPendingVetoCount > 0 ? 'bg-warning text-white' : 'bg-primary text-white'
+                      }`}
+                      title={butlerProactiveTitle}
+                    >
+                      {butlerProactiveCount > 99 ? '99+' : butlerProactiveCount}
+                    </span>
+                  )}
+
                   {/* 折叠态：右上角微型红点或角标 */}
                   {isCollapsed && hasBadge && (
-                    <span className="absolute top-1.5 right-1.5 flex h-2 w-2 rounded-full bg-danger" />
+                    <span
+                      className={`absolute top-1.5 right-1.5 flex h-2 w-2 rounded-full ${
+                        key === 'butler-view'
+                          ? butlerPendingVetoCount > 0
+                            ? 'bg-warning'
+                            : 'bg-primary'
+                          : 'bg-danger'
+                      }`}
+                    />
                   )}
                 </button>
               );

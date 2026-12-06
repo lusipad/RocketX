@@ -22,6 +22,8 @@ pub const DEFAULT_VETO_DELAY_SECONDS: i64 = 3_600;
 pub const MIN_VETO_DELAY_SECONDS: i64 = 30;
 pub const MAX_VETO_DELAY_SECONDS: i64 = 86_400;
 pub const DEFAULT_DAEMON_POLL_INTERVAL_MS: u64 = 3_000;
+pub const DEFAULT_LOOKAROUND_TICK_INTERVAL_MS: i64 = 60_000;
+const STARTUP_LOOKAROUND_GRACE_MS: i64 = 15_000;
 const WAKEUP_REEMIT_INTERVAL_MS: i64 = 30_000;
 
 const MAX_ACCOUNT_SCOPE_CHARS: usize = 256;
@@ -37,6 +39,7 @@ const MAX_LIST_LIMIT: usize = 200;
 
 pub const EVENT_BOT_VETO_READY: &str = "butler-bot-veto-ready";
 pub const EVENT_BOT_WAKEUP_PENDING: &str = "butler-bot-wakeup-pending";
+pub const EVENT_BOT_LOOKAROUND_TICK: &str = "butler-bot-lookaround-tick";
 
 const VETO_ACTION_COLUMNS: &str = "id, account_scope, bot_id, kind, title, summary, payload_json, evidence_json, delay_seconds, status, created_at, expires_at, resolved_at, resolved_reason, updated_at";
 
@@ -164,6 +167,74 @@ pub struct BotWakeupPendingEvent {
     pub timestamp_ms: i64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BotLookAroundTickEvent {
+    pub tick_at: i64,
+    pub interval_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DaemonTickSchedule {
+    poll_interval: Duration,
+    lookaround_interval_ms: i64,
+    lookaround_startup_grace_ms: i64,
+}
+
+impl Default for DaemonTickSchedule {
+    fn default() -> Self {
+        Self::with_poll(Duration::from_millis(DEFAULT_DAEMON_POLL_INTERVAL_MS))
+    }
+}
+
+impl DaemonTickSchedule {
+    fn with_poll(poll_interval: Duration) -> Self {
+        Self {
+            poll_interval,
+            lookaround_interval_ms: DEFAULT_LOOKAROUND_TICK_INTERVAL_MS,
+            lookaround_startup_grace_ms: STARTUP_LOOKAROUND_GRACE_MS,
+        }
+    }
+}
+
+pub fn should_emit_lookaround_tick(last_emitted_ms: i64, now_ms: i64, interval_ms: i64) -> bool {
+    if interval_ms <= 0 || now_ms < last_emitted_ms {
+        return false;
+    }
+    now_ms.saturating_sub(last_emitted_ms) >= interval_ms
+}
+
+fn initial_lookaround_anchor_ms(now_ms: i64, interval_ms: i64, startup_grace_ms: i64) -> i64 {
+    let interval = interval_ms.max(0);
+    let grace = startup_grace_ms.clamp(0, interval);
+    now_ms.saturating_sub(interval.saturating_sub(grace))
+}
+
+fn next_lookaround_tick_event(
+    last_emitted_ms: &mut i64,
+    enabled: bool,
+    now_ms: i64,
+    interval_ms: i64,
+) -> Option<BotLookAroundTickEvent> {
+    if !enabled || interval_ms <= 0 {
+        return None;
+    }
+    if now_ms < *last_emitted_ms {
+        // Re-anchor on backward clock skew so future ticks recover after interval_ms.
+        *last_emitted_ms = now_ms;
+        return None;
+    }
+    if should_emit_lookaround_tick(*last_emitted_ms, now_ms, interval_ms) {
+        *last_emitted_ms = now_ms;
+        Some(BotLookAroundTickEvent {
+            tick_at: now_ms,
+            interval_ms,
+        })
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MailboxProbeSummary {
     pending_count: u64,
@@ -286,20 +357,24 @@ impl BotDaemonState {
         Arc::clone(&self.inner)
     }
 
-    fn start_with_callbacks<FV, FW>(
+    fn start_with_callbacks<FV, FW, FL>(
         &self,
         app_data_dir: PathBuf,
-        poll_interval: Duration,
+        schedule: DaemonTickSchedule,
         mut emit_veto_ready: FV,
         mut emit_wakeup_pending: FW,
+        mut emit_lookaround_tick: FL,
     ) -> Result<(), String>
     where
         FV: FnMut(BotVetoReadyEvent) + Send + 'static,
         FW: FnMut(BotWakeupPendingEvent) + Send + 'static,
+        FL: FnMut(BotLookAroundTickEvent) + Send + 'static,
     {
         let clean_dir = guard_app_data_dir(&app_data_dir, false)?;
-        let poll_interval = poll_interval.max(Duration::from_millis(1));
+        let poll_interval = schedule.poll_interval.max(Duration::from_millis(1));
         let poll_interval_ms = poll_interval.as_millis().min(u128::from(u64::MAX)) as u64;
+        let lookaround_interval_ms = schedule.lookaround_interval_ms;
+        let lookaround_startup_grace_ms = schedule.lookaround_startup_grace_ms;
 
         let mut worker_slot = self
             .worker
@@ -332,6 +407,11 @@ impl BotDaemonState {
             .name("rocketx-bot-daemon".to_string())
             .spawn(move || {
                 let _running_guard = RunningFlagGuard(Arc::clone(&thread_inner));
+                let mut last_lookaround_tick_ms = initial_lookaround_anchor_ms(
+                    now_epoch_ms(),
+                    lookaround_interval_ms,
+                    lookaround_startup_grace_ms,
+                );
                 loop {
                     if thread_inner.stop_requested.load(Ordering::SeqCst) {
                         break;
@@ -352,14 +432,24 @@ impl BotDaemonState {
                         continue;
                     }
 
+                    let tick_now_ms = now_epoch_ms();
                     let (ready_events, wakeup_event) =
-                        run_single_tick(&thread_inner, &clean_dir, now_epoch_ms());
+                        run_single_tick(&thread_inner, &clean_dir, tick_now_ms);
+                    let lookaround_event = next_lookaround_tick_event(
+                        &mut last_lookaround_tick_ms,
+                        thread_inner.enabled.load(Ordering::SeqCst),
+                        tick_now_ms,
+                        lookaround_interval_ms,
+                    );
 
                     for event in ready_events {
                         emit_veto_ready(event);
                     }
                     if let Some(event) = wakeup_event {
                         emit_wakeup_pending(event);
+                    }
+                    if let Some(event) = lookaround_event {
+                        emit_lookaround_tick(event);
                     }
 
                     let deadline = Instant::now() + poll_interval;
@@ -425,14 +515,18 @@ pub fn ensure_started(app: &tauri::AppHandle) -> Result<(), String> {
     let state = app.state::<BotDaemonState>();
     let veto_app = app.clone();
     let wakeup_app = app.clone();
+    let lookaround_app = app.clone();
     state.start_with_callbacks(
         app_data_dir,
-        Duration::from_millis(DEFAULT_DAEMON_POLL_INTERVAL_MS),
+        DaemonTickSchedule::default(),
         move |event| {
             let _ = veto_app.emit(EVENT_BOT_VETO_READY, event);
         },
         move |event| {
             let _ = wakeup_app.emit(EVENT_BOT_WAKEUP_PENDING, event);
+        },
+        move |event| {
+            let _ = lookaround_app.emit(EVENT_BOT_LOOKAROUND_TICK, event);
         },
     )
 }
@@ -2263,9 +2357,10 @@ mod tests {
         state
             .start_with_callbacks(
                 tmp.path().to_path_buf(),
-                Duration::from_millis(25),
+                DaemonTickSchedule::with_poll(Duration::from_millis(25)),
                 move |evt| veto_sink.lock().unwrap().push(evt),
                 move |evt| wakeup_sink.lock().unwrap().push(evt),
+                |_| {},
             )
             .unwrap();
 
@@ -2273,7 +2368,8 @@ mod tests {
         state
             .start_with_callbacks(
                 tmp.path().to_path_buf(),
-                Duration::from_millis(25),
+                DaemonTickSchedule::with_poll(Duration::from_millis(25)),
+                |_| {},
                 |_| {},
                 |_| {},
             )
@@ -2350,7 +2446,8 @@ mod tests {
         long_state
             .start_with_callbacks(
                 empty_tmp.path().to_path_buf(),
-                Duration::from_secs(60),
+                DaemonTickSchedule::with_poll(Duration::from_secs(60)),
+                |_| {},
                 |_| {},
                 |_| {},
             )
@@ -2438,7 +2535,8 @@ mod tests {
         assert!(daemon
             .start_with_callbacks(
                 PathBuf::from(format!("{linked_str}/")),
-                Duration::from_millis(50),
+                DaemonTickSchedule::with_poll(Duration::from_millis(50)),
+                |_| {},
                 |_| {},
                 |_| {},
             )
@@ -2488,5 +2586,182 @@ mod tests {
             .is_err());
             let _ = fs::remove_file(&linked_wal);
         }
+    }
+
+    #[test]
+    fn lookaround_tick_respects_interval_boundary_startup_grace_and_clock_skew() {
+        assert_eq!(EVENT_BOT_LOOKAROUND_TICK, "butler-bot-lookaround-tick");
+        assert_eq!(DEFAULT_LOOKAROUND_TICK_INTERVAL_MS, 60_000);
+
+        let interval = DEFAULT_LOOKAROUND_TICK_INTERVAL_MS;
+        let base = 1_700_000_000_000_i64;
+
+        // Exact interval boundary checks
+        assert!(!should_emit_lookaround_tick(base, base, interval));
+        assert!(!should_emit_lookaround_tick(
+            base,
+            base + interval - 1,
+            interval
+        ));
+        assert!(should_emit_lookaround_tick(base, base + interval, interval));
+        assert!(should_emit_lookaround_tick(
+            base,
+            base + interval + 1,
+            interval
+        ));
+
+        // Backward clock skew and invalid interval suppression (overflow-safe)
+        assert!(!should_emit_lookaround_tick(base, base - 1, interval));
+        assert!(!should_emit_lookaround_tick(base, base - 300_000, interval));
+        assert!(!should_emit_lookaround_tick(base, base + interval, 0));
+        assert!(!should_emit_lookaround_tick(base, base + interval, -1_000));
+        assert!(should_emit_lookaround_tick(i64::MIN, 100, interval));
+        assert!(!should_emit_lookaround_tick(i64::MAX, i64::MIN, interval));
+
+        // Startup grace emits once after STARTUP_LOOKAROUND_GRACE_MS, then every interval_ms
+        let mut last = initial_lookaround_anchor_ms(base, interval, STARTUP_LOOKAROUND_GRACE_MS);
+        assert_eq!(
+            next_lookaround_tick_event(&mut last, true, base, interval),
+            None
+        );
+        assert_eq!(
+            next_lookaround_tick_event(
+                &mut last,
+                true,
+                base + STARTUP_LOOKAROUND_GRACE_MS - 1,
+                interval
+            ),
+            None
+        );
+        let first_at = base + STARTUP_LOOKAROUND_GRACE_MS;
+        assert_eq!(
+            next_lookaround_tick_event(&mut last, true, first_at, interval),
+            Some(BotLookAroundTickEvent {
+                tick_at: first_at,
+                interval_ms: interval,
+            })
+        );
+        assert_eq!(
+            next_lookaround_tick_event(&mut last, true, first_at + interval - 1, interval),
+            None
+        );
+        let second_at = first_at + interval;
+        assert_eq!(
+            next_lookaround_tick_event(&mut last, true, second_at, interval),
+            Some(BotLookAroundTickEvent {
+                tick_at: second_at,
+                interval_ms: interval,
+            })
+        );
+
+        // Backward clock jump suppresses emission and re-anchors so future ticks recover
+        let skewed_at = second_at - 120_000;
+        assert_eq!(
+            next_lookaround_tick_event(&mut last, true, skewed_at, interval),
+            None
+        );
+        assert_eq!(last, skewed_at);
+        assert_eq!(
+            next_lookaround_tick_event(&mut last, true, skewed_at + interval - 1, interval),
+            None
+        );
+        assert_eq!(
+            next_lookaround_tick_event(&mut last, true, skewed_at + interval, interval),
+            Some(BotLookAroundTickEvent {
+                tick_at: skewed_at + interval,
+                interval_ms: interval,
+            })
+        );
+    }
+
+    #[test]
+    fn lookaround_tick_serializes_camel_case_and_suppresses_when_disabled() {
+        let payload = BotLookAroundTickEvent {
+            tick_at: 1_700_000_015_000,
+            interval_ms: DEFAULT_LOOKAROUND_TICK_INTERVAL_MS,
+        };
+        let json = serde_json::to_value(&payload).unwrap();
+        assert_eq!(json["tickAt"], 1_700_000_015_000_i64);
+        assert_eq!(json["intervalMs"], 60_000_i64);
+        assert!(json.get("tick_at").is_none());
+        assert!(json.get("interval_ms").is_none());
+        let decoded: BotLookAroundTickEvent = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded, payload);
+
+        // Helper suppresses emission without advancing anchor when disabled
+        let mut last = 1_000_i64;
+        assert_eq!(
+            next_lookaround_tick_event(&mut last, false, 100_000, 60_000),
+            None
+        );
+        assert_eq!(last, 1_000);
+        assert_eq!(
+            next_lookaround_tick_event(&mut last, true, 100_000, 60_000),
+            Some(BotLookAroundTickEvent {
+                tick_at: 100_000,
+                interval_ms: 60_000,
+            })
+        );
+        assert_eq!(last, 100_000);
+
+        // Background thread emits periodically while enabled and stays silent while paused
+        let tmp = TempDaemonDir::new("lookaround-pulse");
+        let ticks = Arc::new(Mutex::new(Vec::<BotLookAroundTickEvent>::new()));
+        let tick_sink = Arc::clone(&ticks);
+        let state = BotDaemonState::new();
+        state
+            .start_with_callbacks(
+                tmp.path().to_path_buf(),
+                DaemonTickSchedule {
+                    poll_interval: Duration::from_millis(10),
+                    lookaround_interval_ms: 40,
+                    lookaround_startup_grace_ms: 20,
+                },
+                |_| {},
+                |_| {},
+                move |evt| tick_sink.lock().unwrap().push(evt),
+            )
+            .unwrap();
+
+        let first_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < first_deadline {
+            if !ticks.lock().unwrap().is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        {
+            let captured = ticks.lock().unwrap();
+            assert!(
+                !captured.is_empty(),
+                "expected at least one look-around tick while enabled"
+            );
+            assert_eq!(captured[0].interval_ms, 40);
+            assert!(captured[0].tick_at > 0);
+        }
+
+        state.inner.set_enabled(false);
+        thread::sleep(Duration::from_millis(50));
+        let paused_count = ticks.lock().unwrap().len();
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            ticks.lock().unwrap().len(),
+            paused_count,
+            "daemon must not emit look-around ticks while disabled"
+        );
+
+        state.inner.set_enabled(true);
+        let resume_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < resume_deadline {
+            if ticks.lock().unwrap().len() > paused_count {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            ticks.lock().unwrap().len() > paused_count,
+            "daemon should resume look-around ticks after re-enable"
+        );
+        state.shutdown();
     }
 }

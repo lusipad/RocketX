@@ -22,6 +22,7 @@ import ConversationList from '../components/ConversationList';
 import ChatArea from '../components/ChatArea';
 import QuickSwitcher from '../components/QuickSwitcher';
 import FocusDigestCard from '../components/FocusDigestCard';
+import BotWakeupBridge from '../components/BotWakeupBridge';
 import SettingsPage from './SettingsPage';
 import LoginPage from './LoginPage';
 import { StartDMDialog } from '../components/NewChatDialogs';
@@ -40,6 +41,7 @@ import {
 import ShortcutHelpDialog from '../components/ShortcutHelpDialog';
 import CommandDialogs from '../components/CommandDialogs';
 import { useAuth } from '../stores/auth';
+import { resolveButlerAccountScope } from '../stores/butlerMemory';
 import { useNotificationAggregation } from '../stores/notificationAggregation';
 import { desktopNotify } from '../lib/notify';
 import { playNotificationSound } from '../lib/notificationSound';
@@ -81,6 +83,7 @@ export default function MainPage() {
   const userId = useAuth((s) => s.user?._id);
   const localMode = useAuth((s) => s.localMode);
   const needsReauth = useAuth((s) => s.needsReauth);
+  const butlerAccountScope = useAuth(() => resolveButlerAccountScope());
 
   const unreadAlert = usePrefs((s) => s.prefs.unreadAlert);
   const switcherTab = useRef<'messages' | undefined>(undefined);
@@ -474,6 +477,7 @@ export default function MainPage() {
       {shortcutsOpen && <ShortcutHelpDialog onClose={() => setShortcutsOpen(false)} />}
       <CommandDialogs />
       <FocusDigestCard />
+      <BotWakeupBridge accountScope={butlerAccountScope} />
     </div>
   );
 }

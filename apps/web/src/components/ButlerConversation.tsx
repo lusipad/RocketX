@@ -68,8 +68,11 @@ import {
 } from '../lib/butlerChatBridge';
 import { useWorkLedger } from '../stores/workLedger';
 import { buildSkillExecutionPrompt, useButlerSkills } from '../stores/butlerSkills';
+import { useAuth } from '../stores/auth';
+import { useBotProfiles } from '../stores/botProfiles';
 import { useButlerCognition } from '../stores/butlerCognition';
-import { useButlerMemory, type ButlerMemoryEntry } from '../stores/butlerMemory';
+import { resolveButlerAccountScope, useButlerMemory, type ButlerMemoryEntry } from '../stores/butlerMemory';
+import BotUpNextStrip from './BotUpNextStrip';
 import { parseDelegationEvent, type ParsedDelegationEvent } from '../agent/chiefOfStaff';
 import {
   extractMemoryCandidates,
@@ -331,34 +334,14 @@ interface ComposerChoiceDescriptor {
 }
 
 const PERMISSION_CHOICE_DESCRIPTORS: readonly ComposerChoiceDescriptor[] = [
-  {
-    id: 'ask',
-    labelKey: 'butler.conversation.permission.askLabel',
-    descriptionKey: 'butler.conversation.permission.askDesc',
-  },
-  {
-    id: 'auto',
-    labelKey: 'butler.conversation.permission.autoLabel',
-    descriptionKey: 'butler.conversation.permission.autoDesc',
-  },
-  {
-    id: 'full',
-    labelKey: 'butler.conversation.permission.fullLabel',
-    descriptionKey: 'butler.conversation.permission.fullDesc',
-  },
+  { id: 'ask', labelKey: 'butler.conversation.permission.askLabel', descriptionKey: 'butler.conversation.permission.askDesc' },
+  { id: 'auto', labelKey: 'butler.conversation.permission.autoLabel', descriptionKey: 'butler.conversation.permission.autoDesc' },
+  { id: 'full', labelKey: 'butler.conversation.permission.fullLabel', descriptionKey: 'butler.conversation.permission.fullDesc' },
 ];
 
 const FOLLOW_UP_CHOICE_DESCRIPTORS: readonly ComposerChoiceDescriptor[] = [
-  {
-    id: 'steer',
-    labelKey: 'butler.conversation.followUp.steerLabel',
-    descriptionKey: 'butler.conversation.followUp.steerDesc',
-  },
-  {
-    id: 'queue',
-    labelKey: 'butler.conversation.followUp.queueLabel',
-    descriptionKey: 'butler.conversation.followUp.queueDesc',
-  },
+  { id: 'steer', labelKey: 'butler.conversation.followUp.steerLabel', descriptionKey: 'butler.conversation.followUp.steerDesc' },
+  { id: 'queue', labelKey: 'butler.conversation.followUp.queueLabel', descriptionKey: 'butler.conversation.followUp.queueDesc' },
 ];
 
 const EFFORT_LABEL_KEYS: Record<string, MessageKey> = {
@@ -490,6 +473,8 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
   const [externalWriterLocked, setExternalWriterLocked] = useState(false);
   const [planMode, setPlanMode] = useState(false);
   const memoryPaused = useButlerMemory((state) => state.memoryPaused);
+  const botAccountScope = useAuth(() => resolveButlerAccountScope());
+  const activeBotId = useBotProfiles((state) => state.activeBotId);
   const cognitionInsights = useButlerCognition((state) => state.insights);
   const markInsightFeedback = useButlerCognition((state) => state.markInsightFeedback);
   const unreadProactiveInsights = useMemo(
@@ -1299,6 +1284,7 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
         </header>
 
         {workBrief}
+        <BotUpNextStrip accountScope={botAccountScope} botId={activeBotId} compact={messages.length > 0} onDraftPrompt={(prompt) => { setInput(prompt); requestAnimationFrame(() => textareaRef.current?.focus()); }} />
         <main ref={scrollRef} onScroll={onScroll} className="codex-native-transcript">
           {messages.length === 0 && !running ? (
             <div className="px-4 pt-3">
@@ -1532,10 +1518,19 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
             {unreadProactiveInsights.length > 0 ? (
               <ButlerProactiveInsightNotice
                 insights={unreadProactiveInsights}
+                onSendInsightNow={(insight) => {
+                  const actionPrompt = insight.suggestedActions?.[0]?.prompt ?? `${insight.title}\n\n${insight.summary}`;
+                  if (!canCompose) {
+                    useAgentComposerDrafts.getState().edit(composerKey, { text: actionPrompt });
+                    textareaRef.current?.focus();
+                    return;
+                  }
+                  markInsightFeedback(insight.id, 'acted');
+                  void submit(actionPrompt);
+                }}
                 onActOnInsight={(insight) => {
                   markInsightFeedback(insight.id, 'acted');
-                  const actionPrompt = insight.suggestedActions?.[0]?.prompt
-                    ?? `${insight.title}\n\n${insight.summary}`;
+                  const actionPrompt = insight.suggestedActions?.[0]?.prompt ?? `${insight.title}\n\n${insight.summary}`;
                   useAgentComposerDrafts.getState().edit(composerKey, { text: actionPrompt });
                   textareaRef.current?.focus();
                 }}
