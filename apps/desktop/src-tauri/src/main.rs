@@ -2113,6 +2113,20 @@ fn main() {
                 bot_webhook::shutdown_webhook_server(app);
                 butler_db::shutdown_native_work_runtime(app);
                 app.state::<native::host::NativeHost>().shutdown(app);
+                // tao 0.35.3 在收到 Windows Restart Manager 的 WM_ENDSESSION 后只触发
+                // LoopDestroyed / RunEvent::Exit 而不退出 GetMessageW 循环（tao#1157）。
+                // 投递 WM_QUIT 让事件循环在 Tauri cleanup_before_exit 之后立刻结束，
+                // 避免 MSI / Tauri 2.12+ NSIS 安装卸载时 RmShutdown 空等超时。
+                #[cfg(windows)]
+                {
+                    #[link(name = "user32")]
+                    extern "system" {
+                        fn PostQuitMessage(n_exit_code: i32);
+                    }
+                    unsafe {
+                        PostQuitMessage(0);
+                    }
+                }
             }
         });
 }
