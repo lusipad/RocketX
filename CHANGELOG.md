@@ -1,5 +1,18 @@
 # 更新日志
 
+## v0.58.1 - 2026-12-09
+
+### Windows 安装与卸载卡顿修复
+
+- 重写 NSIS slim / full 安装与卸载钩子（`slim-installer-hooks.nsh`、`full-installer-hooks.nsh`）：以原生 Win32 `System::Call`（`CreateToolhelp32Snapshot` / `Process32FirstW` / `QueryFullProcessImageNameW` / `CompareStringOrdinal` / `TerminateProcess` / `WaitForSingleObject`，内置 10 秒总超时并显式排除安装/卸载器自身及非 `rocketx.exe` 父进程）替代原失效且易卡死的 `nsExec` + 32 位 `powershell.exe` / `Get-CimInstance` 进程清扫（彻底修复 `$'` 非法转义导致的 46 栈泄漏、WMI/管道挂起及 `_?=$INSTDIR` 原地卸载自杀隐患），覆盖 `$INSTDIR`、`$LOCALAPPDATA\RocketX\resources` 与 `$LOCALAPPDATA\com.lusipad.rocketx\pi-runtime`。
+- 优化 full 安装包后置资源激活（`NSIS_HOOK_POSTINSTALL`）：同卷优先 O(1) `Rename` 瞬间迁入，跨卷回退带 300 秒上限与 `< NUL` 重定向的 `xcopy`，并补充进度日志与失败清理。
+- 修复桌面主进程退出事件循环滞留（`main.rs`）：在 Windows `RunEvent::Exit` 中投递 `PostQuitMessage(0)`，绕过 `tao 0.35.3` 收到 Restart Manager `WM_ENDSESSION` 后不退出 `GetMessageW` 的缺陷（`tao#1157`），消除安装/卸载阶段 `RmShutdown` 空等超时。
+
+### 实时消息可靠性与漏收修复
+
+- 加固 DDP WebSocket 客户端（`packages/rc-client/src/realtime.ts`）：首次建连与每次重连均先完成 `login` 再对外置 `connected` 并下发全部订阅；严格区分明确认证失效（401/403/`error-invalid-token` 等才停止重连并上报 `onAuthFailure`）与瞬时断开/超时/5xx（改走退避重连，防止休眠唤醒或切网被误踢停连）；完善 `close()` 全量清理旧 token、订阅与定时器，并新增建连握手超时、主动 DDP `ping` 保活、半开 TCP 立即摘除重连、`probeLiveness()` 网络/前台唤醒探活与核心流 `nosub` 自动恢复。
+- 修复会话初始化与断线补拉（`apps/web/src/stores/chat.ts`、`apps/web/src/lib/roomStreams.ts`）：在 `init()` 中先重置活动房间流缓存并提前注册全部流处理器与核心订阅，再异步建连，解决离线/弱网启动超时后永久丢失实时订阅的问题；断线重连、离线恢复及窗口/网络唤醒时去重执行补拉，并失效其他非活动房间的 `historyLoaded`，配合 `rooms-changed` / `notification` 消息兜底投影与 `openRoom()` 未读/新活动强制刷新，消除切回会话后消息空洞。
+
 ## v0.58.0 - 2026-12-06
 
 ### 多引擎主动环顾（Look-Around）与高信号自动否决闭环
