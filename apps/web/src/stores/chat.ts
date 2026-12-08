@@ -155,6 +155,8 @@ export type RightPanel =
 const HISTORY_PAGE = 50;
 const INACTIVE_ROOM_MESSAGE_LIMIT = 60;
 const RECENT_INACTIVE_ROOM_LIMIT = 8;
+const INITIAL_CONNECT_WAIT_MS = 4_000;
+const WAKE_RESYNC_MIN_INTERVAL_MS = 30_000;
 const DRAFTS_KEY = 'rcx-drafts';
 
 /** 进行中的上传批次 → 取消句柄（issue #385：toast 上的「取消」按钮走这里） */
@@ -601,6 +603,33 @@ const subscribeRoomStreams = createActiveRoomStreams(
   (stream, key) => realtime.subscribe(stream, key),
   (stream, key) => realtime.unsubscribe(stream, key),
 );
+/** 每次 init 递增：防止并发/过期的 init 回调、重连补拉与网络唤醒监听覆盖新会话 */
+let chatInitGeneration = 0;
+let cleanupRealtimeLifecycle: (() => void) | null = null;
+let lastChatSyncAt = 0;
+
+/** 合并服务端房间快照时，若本地已收到更新的实时消息，不让稍晚返回的旧快照把 lastMessage/lm 回滚。 */
+function mergeRoomSnapshot(existing: RcRoom | undefined, incoming: RcRoom): RcRoom {
+  if (!existing) return incoming;
+  const existingTs = existing.lastMessage
+    ? messageTime(existing.lastMessage)
+    : existing.lm
+      ? tsMs(existing.lm)
+      : 0;
+  const incomingTs = incoming.lastMessage
+    ? messageTime(incoming.lastMessage)
+    : incoming.lm
+      ? tsMs(incoming.lm)
+      : 0;
+  if (existingTs > incomingTs) {
+    return {
+      ...incoming,
+      ...(existing.lastMessage ? { lastMessage: existing.lastMessage } : {}),
+      ...(existing.lm ? { lm: existing.lm } : {}),
+    };
+  }
+  return incoming;
+}
 /**
  * 按房间各记各的。共用一个 timer 的话，600ms 内切走就会把上一个房间的
  * 已读请求连根取消，而且永不补发——服务端那边的未读标记就再也下不去了。
@@ -1222,13 +1251,21 @@ export const useChat = create<ChatState>((set, get) => ({
   },
 
   init: async () => {
+    const generation = ++chatInitGeneration;
+    cleanupRealtimeLifecycle?.();
+    cleanupRealtimeLifecycle = null;
+
     if (useAuth.getState().localMode) {
+      subscribeRoomStreams.reset();
       realtime.clearStreamHandlers();
       realtime.close();
+      lastChatSyncAt = 0;
       set({
         subscriptions: {},
         rooms: {},
         messages: {},
+        historyLoaded: {},
+        hasMore: {},
         activeRid: null,
         ready: true,
         connection: 'idle',
@@ -1237,14 +1274,29 @@ export const useChat = create<ChatState>((set, get) => ({
     }
     const auth = loadStoredAuth();
     if (!auth || useAuth.getState().needsReauth) {
+      subscribeRoomStreams.reset();
       realtime.clearStreamHandlers();
       realtime.close();
+      lastChatSyncAt = 0;
       set({
         ready: true,
         connection: 'idle',
       });
       return;
     }
+
+    // 重新初始化（如失效后重新登录 / StrictMode / HMR）前彻底重置旧连接、旧 token 与活动房间订阅缓存，
+    // 防止旧 token 或缓存的 activeRid 阻止新会话重订房间流。
+    subscribeRoomStreams.reset();
+    realtime.clearStreamHandlers();
+    realtime.close();
+    const sessionStartedAt = Date.now();
+    const isCurrentSession = () =>
+      generation === chatInitGeneration &&
+      !useAuth.getState().localMode &&
+      !useAuth.getState().needsReauth &&
+      loadStoredAuth()?.authToken === auth.authToken;
+
     scheduleAttachmentArchiveCleanup();
     // 重新登录/切换服务器后不能复用上一个会话尚未完成的成员请求。
     resetMemberRequestState();
@@ -1260,7 +1312,9 @@ export const useChat = create<ChatState>((set, get) => ({
     // 命令表：拉不到就当没有命令，输入框退回纯文本，不该拖住整个初始化
     void rest
       .listCommands()
-      .then((slashCommands) => set({ slashCommands }))
+      .then((slashCommands) => {
+        if (isCurrentSession()) set({ slashCommands });
+      })
       .catch(() => {});
 
     let subs: RcSubscription[] = [];
@@ -1274,6 +1328,7 @@ export const useChat = create<ChatState>((set, get) => ({
       toast.error(err, t('chat.store.loadConversationsFailed'));
       console.error('[rcx] 初始化失败', err);
     }
+    if (!isCurrentSession()) return;
 
     if (initialFetchFailed) {
       set({ ready: true, connection: 'reconnecting' });
@@ -1282,82 +1337,105 @@ export const useChat = create<ChatState>((set, get) => ({
       for (const s of subs) subMap[s.rid] = s;
       const roomMap: Record<string, RcRoom> = {};
       for (const r of rooms) roomMap[r._id] = r;
-      set({ subscriptions: subMap, rooms: roomMap, ready: true });
+      lastChatSyncAt = Date.now();
+      set({ subscriptions: subMap, rooms: roomMap, historyLoaded: {}, ready: true });
+      mergeServerDrafts(subs, set, get);
     }
 
-    // 防止重复注册（StrictMode 双执行 / 开发时 HMR 重建 store）
-    realtime.clearStreamHandlers();
-    // 重连成功后补数据：DDP 的 stream 是纯 live 推送、服务端不回放，只重订阅收不到
-    // 断线期间产生的消息（P0-2）。这里刷新会话列表/未读，并补拉当前房间的新消息。
+    let needsBackfillOnConnect = initialFetchFailed || Boolean(get().activeRid);
+    let recoveredFromOfflineBoot = initialFetchFailed;
+    let backfillInFlight: Promise<void> | null = null;
+    // 重连/唤醒/离线恢复后补数据：DDP 的 stream 是纯 live 推送、服务端不回放，只重订阅收不到
+    // 断线期间产生的消息（P0-2）。除刷新会话列表、未读与当前房间最新一页外，还必须让其他已加载房间的
+    // historyLoaded 失效，避免用户切回其他房间时永久跳过拉取而漏看断线期间的消息。
     const backfillAfterReconnect = async () => {
-      try {
-        const [subs2, rooms2] = await Promise.all([rest.getSubscriptions(), rest.getRooms()]);
-        const subMap2: Record<string, RcSubscription> = {};
-        for (const s of subs2) subMap2[s.rid] = s;
-        const roomMap2: Record<string, RcRoom> = {};
-        for (const r of rooms2) roomMap2[r._id] = r;
-        set({ subscriptions: subMap2, rooms: roomMap2 });
+      if (!isCurrentSession()) return;
+      if (backfillInFlight) return backfillInFlight;
+      backfillInFlight = (async () => {
+        try {
+          const [subs2, rooms2] = await Promise.all([rest.getSubscriptions(), rest.getRooms()]);
+          if (!isCurrentSession()) return;
+          const prevState = get();
+          const subMap2: Record<string, RcSubscription> = {};
+          for (const s of subs2) subMap2[s.rid] = s;
+          const roomMap2: Record<string, RcRoom> = {};
+          for (const r of rooms2) roomMap2[r._id] = mergeRoomSnapshot(prevState.rooms[r._id], r);
+          const activeRid = prevState.activeRid;
+          const nextHistoryLoaded: Record<string, boolean> = {};
+          if (activeRid && prevState.historyLoaded[activeRid]) {
+            nextHistoryLoaded[activeRid] = true;
+          }
+          needsBackfillOnConnect = false;
+          lastChatSyncAt = Date.now();
+          set({
+            subscriptions: subMap2,
+            rooms: roomMap2,
+            historyLoaded: nextHistoryLoaded,
+          });
+          mergeServerDrafts(subs2, set, get);
 
-        const rid = get().activeRid;
-        if (rid && get().historyLoaded[rid]) {
-          const type = get().subscriptions[rid]?.t ?? get().rooms[rid]?.t ?? 'c';
-          const latest = await rest.getHistory(rid, type, HISTORY_PAGE);
-          const snapshot = get();
-          enqueueAttachmentArchives(
-            latest,
-            snapshot.subscriptions[rid]?.fname || snapshot.subscriptions[rid]?.name ||
-              snapshot.rooms[rid]?.fname || snapshot.rooms[rid]?.name || t('chat.common.conversation'),
-          );
-          let merged = [...(get().messages[rid] ?? [])];
-          for (const m of latest) merged = upsertMessage(merged, m);
-          merged.sort((a, b) => messageTime(a) - messageTime(b));
-          set({ messages: { ...get().messages, [rid]: merged } });
+          if (recoveredFromOfflineBoot) {
+            recoveredFromOfflineBoot = false;
+            void useAuth.getState().refreshUser().catch(() => {});
+          }
+          if (Object.keys(get().userStatus).length === 0) {
+            void rest
+              .getPresences()
+              .then((users) => {
+                if (isCurrentSession()) get().seedUserStatus(users);
+              })
+              .catch(() => {});
+          }
+
+          const rid = get().activeRid;
+          if (rid && (subMap2[rid] || roomMap2[rid])) {
+            const wasLoaded = Boolean(get().historyLoaded[rid]);
+            const type = subMap2[rid]?.t ?? roomMap2[rid]?.t ?? 'c';
+            const latest = (await rest.getHistory(rid, type, HISTORY_PAGE)).filter(
+              (message) => !isLanControlMessage(message.msg),
+            );
+            if (!isCurrentSession()) return;
+            const snapshot = get();
+            enqueueAttachmentArchives(
+              latest,
+              snapshot.subscriptions[rid]?.fname || snapshot.subscriptions[rid]?.name ||
+                snapshot.rooms[rid]?.fname || snapshot.rooms[rid]?.name || t('chat.common.conversation'),
+            );
+            let merged = (snapshot.messages[rid] ?? []).filter(
+              (message) => !isLanControlMessage(message.msg),
+            );
+            for (const m of latest) merged = upsertMessage(merged, m);
+            merged.sort((a, b) => messageTime(a) - messageTime(b));
+            set({
+              messages: { ...get().messages, [rid]: merged },
+              historyLoaded: { ...get().historyLoaded, [rid]: true },
+              ...(wasLoaded ? {} : { hasMore: { ...get().hasMore, [rid]: latest.length >= HISTORY_PAGE } }),
+            });
+          }
+        } catch {
+          /* 补拉失败：下次重连、唤醒或用户手动切房间时再补 */
+        } finally {
+          backfillInFlight = null;
         }
-      } catch {
-        /* 补拉失败：下次重连或用户手动切房间时再补 */
-      }
+      })();
+      return backfillInFlight;
     };
 
-    // 断线/恢复给出可见提示（顶部横幅 + toast 各司其职：横幅表状态，toast 表变化）
-    let offlineToastId: string | null = null;
-    realtime.onStatus = (s) => {
-      const prev = get().connection;
-      set({ connection: s });
-      if (s === 'reconnecting' && prev === 'connected') {
-        offlineToastId = toast.show({
-          kind: 'error',
-          message: t('chat.store.reconnecting'),
-          duration: 0,
-        });
-      } else if (s === 'connected' && offlineToastId) {
-        toast.update(offlineToastId, { kind: 'success', message: t('chat.store.reconnected') });
-        offlineToastId = null;
-      }
-      // 从重连态恢复 → 补断线期间漏掉的数据
-      if (s === 'connected' && prev === 'reconnecting') {
-        void backfillAfterReconnect();
-      }
-    };
-    try {
-      await realtime.connect();
-      await realtime.login(auth.authToken);
-    } catch {
-      set({ connection: 'reconnecting' });
-    }
-
-    // 事件名可能是房间 id（房间订阅）或 '__my_messages__'（全局订阅），
-    // 一律以消息自带的 rid 为准
-    realtime.onStream('stream-room-messages', (_eventName, args) => {
-      const msg = args[0] as RcMessage | undefined;
-      if (!msg?._id || !msg.rid) return;
+    const projectIncomingMessage = (
+      msg: RcMessage,
+      rid: string,
+      options: { notify: boolean },
+    ): void => {
+      if (!isCurrentSession() || !msg?._id || !rid) return;
       // LAN 控制消息仅用于兼容旧版本遗留数据，不能作为聊天内容显示。
       if (isLanControlMessage(msg.msg)) return;
-      const rid = msg.rid;
       const state = get();
       // 定位片段里旧消息的更新不应作为一条新消息追加到最近历史。
       const transaction = state.messageScrollTransaction;
-      if ((transaction?.rid === rid && transaction.context?.some((message) => message._id === msg._id)) ||
-          (state.rightPanel?.kind === 'thread' && state.rightPanel.root?._id === msg._id)) {
+      if (
+        (transaction?.rid === rid && transaction.context?.some((message) => message._id === msg._id)) ||
+        (state.rightPanel?.kind === 'thread' && state.rightPanel.root?._id === msg._id)
+      ) {
         set(updateLoadedMessage(state, rid, msg._id, () => msg));
         return;
       }
@@ -1366,24 +1444,39 @@ export const useChat = create<ChatState>((set, get) => ({
         state.subscriptions[rid]?.fname || state.subscriptions[rid]?.name ||
           state.rooms[rid]?.fname || state.rooms[rid]?.name || t('chat.common.conversation'),
       );
-      const alreadyKnown = (state.messages[rid] ?? []).some((message) => message._id === msg._id);
-      let nextList = upsertMessage(state.messages[rid] ?? [], msg);
+      const prevList = state.messages[rid] ?? [];
+      const alreadyKnown = prevList.some((message) => message._id === msg._id);
+      let nextList = upsertMessage(prevList, msg);
+      if (
+        !alreadyKnown &&
+        prevList.length > 0 &&
+        messageTime(msg) < messageTime(prevList[prevList.length - 1])
+      ) {
+        nextList = nextList.slice().sort((a, b) => messageTime(a) - messageTime(b));
+      }
       // 还没打开过的会话只留个尾巴当预览：全局流会给所有房间推消息，
       // 不截断的话长时间挂机后台房间会无限积累；打开时反正要拉历史再合并
       if (!state.historyLoaded[rid] && nextList.length > INACTIVE_ROOM_MESSAGE_LIMIT) {
         nextList = nextList.slice(-INACTIVE_ROOM_MESSAGE_LIMIT);
       }
       set({ messages: { ...state.messages, [rid]: nextList } });
-      const room = state.rooms[rid];
+      const room = get().rooms[rid];
       if (room && !msg.tmid) {
-        set({ rooms: { ...get().rooms, [rid]: { ...room, lastMessage: msg, lm: msg.ts } } });
+        const currentLastTs = room.lastMessage
+          ? messageTime(room.lastMessage)
+          : room.lm
+            ? tsMs(room.lm)
+            : 0;
+        if (!room.lastMessage || room.lastMessage._id === msg._id || messageTime(msg) >= currentLastTs) {
+          set({ rooms: { ...get().rooms, [rid]: { ...room, lastMessage: msg, lm: msg.ts } } });
+        }
       }
       // 置顶/取消置顶不推送消息更新，但会产生一条系统消息——以它为信号
       // 同步一次本房间的 pinned 标志（issue #19-5）
       if ((msg.t === 'message_pinned' || msg.t === 'message_unpinned') && state.historyLoaded[rid]) {
         void get().reconcilePinned(rid).catch(() => {});
       }
-      if (!alreadyKnown) void notifyIfNeeded(msg, rid, state);
+      if (options.notify && !alreadyKnown) void notifyIfNeeded(msg, rid, get());
       const activeRid = get().activeRid;
       // read 是按房间整体确认。离开后有新消息时，取消之前为已看消息排队的确认。
       const pendingRead = markReadTimers.get(rid);
@@ -1399,15 +1492,58 @@ export const useChat = create<ChatState>((set, get) => ({
       }
       // 对方发出消息即视为停止输入
       const typingOfRoom = get().typing[rid];
-      if (typingOfRoom?.[msg.u.username]) {
+      if (msg.u?.username && typingOfRoom?.[msg.u.username]) {
         const next = { ...typingOfRoom };
         delete next[msg.u.username];
         set({ typing: { ...get().typing, [rid]: next } });
       }
+    };
+
+    // 断线/恢复给出可见提示（顶部横幅 + toast 各司其职：横幅表状态，toast 表变化）
+    let offlineToastId: string | null = null;
+    let hadConnectedOnce = false;
+    realtime.onStatus = (s) => {
+      if (!isCurrentSession()) return;
+      const prev = get().connection;
+      const uiStatus: RealtimeStatus =
+        initialFetchFailed && !hadConnectedOnce && s === 'connecting' ? 'reconnecting' : s;
+      set({ connection: uiStatus });
+      if (s === 'reconnecting') {
+        needsBackfillOnConnect = true;
+        if (prev === 'connected') {
+          offlineToastId = toast.show({
+            kind: 'error',
+            message: t('chat.store.reconnecting'),
+            duration: 0,
+          });
+        }
+      } else if (s === 'connected') {
+        const shouldBackfill = needsBackfillOnConnect || hadConnectedOnce || prev === 'reconnecting';
+        hadConnectedOnce = true;
+        if (offlineToastId) {
+          toast.update(offlineToastId, { kind: 'success', message: t('chat.store.reconnected') });
+          offlineToastId = null;
+        }
+        // 从重连态或离线启动恢复 → 补断线期间漏掉的数据
+        if (shouldBackfill) {
+          void backfillAfterReconnect();
+        }
+      }
+    };
+
+    // 所有流处理器与订阅必须在建连前注册：即使离线启动或连接慢于启动超时，
+    // 后续网络恢复、重连完成 login 后仍会自动下发订阅、收到实时消息并补拉历史。
+    // 事件名可能是房间 id（房间订阅）或 '__my_messages__'（全局订阅），
+    // 一律以消息自带的 rid 为准
+    realtime.onStream('stream-room-messages', (_eventName, args) => {
+      const msg = args[0] as RcMessage | undefined;
+      if (!msg?._id || !msg.rid) return;
+      projectIncomingMessage(msg, msg.rid, { notify: true });
     });
 
     // 房间级通知：消息删除 / 正在输入
     realtime.onStream('stream-notify-room', (eventName, args) => {
+      if (!isCurrentSession()) return;
       const [rid, kind] = eventName.split('/');
       if (kind === 'deleteMessage') {
         const deleted = args[0] as { _id: string } | undefined;
@@ -1422,6 +1558,7 @@ export const useChat = create<ChatState>((set, get) => ({
           room[username] = Date.now() + 8000;
           // 到期自动清理（顺带触发一次重渲染）
           setTimeout(() => {
+            if (!isCurrentSession()) return;
             const cur = get().typing[rid];
             if (cur?.[username] && cur[username] <= Date.now()) {
               const next = { ...cur };
@@ -1437,6 +1574,7 @@ export const useChat = create<ChatState>((set, get) => ({
     });
 
     const notifyFromUserStream = async (rid: string, mid: string) => {
+      if (!isCurrentSession()) return;
       const state = get();
       const lastMessage = state.rooms[rid]?.lastMessage;
       const cached = lastMessage?._id === mid ? lastMessage : state.messages[rid]?.find((item) => item._id === mid);
@@ -1445,15 +1583,21 @@ export const useChat = create<ChatState>((set, get) => ({
         cached ?? rest.getMessage(mid),
         state.subscriptions[rid] ?? rest.getSubscription(rid),
       ]);
-      if (loadStoredAuth()?.authToken !== auth.authToken || message?._id !== mid || message.rid !== rid ||
+      if (!isCurrentSession() || message?._id !== mid || message.rid !== rid ||
         !subscription || subscription.rid !== rid || isLanControlMessage(message.msg)) return;
       const current = get();
       if (state.subscriptions[rid] && !current.subscriptions[rid]) return;
-      await notifyIfNeeded(message, rid, current.subscriptions[rid] ? current : {
-        ...current, subscriptions: { ...current.subscriptions, [rid]: subscription },
-      });
+      if (!current.subscriptions[rid]) {
+        set({ subscriptions: { ...current.subscriptions, [rid]: subscription } });
+      }
+      // __my_messages__ 在部分服务器/新会话上可能漏推；个人通知捞回的完整消息一并写入本地列表。
+      if (!(get().messages[rid] ?? []).some((item) => item._id === message._id)) {
+        projectIncomingMessage(message, rid, { notify: false });
+      }
+      await notifyIfNeeded(message, rid, get());
     };
     realtime.onStream('stream-notify-user', (eventName, args) => {
+      if (!isCurrentSession()) return;
       if (eventName === `${auth.userId}/notification`) {
         const payload = (args[0] as { payload?: { _id?: unknown; rid?: unknown } } | null)?.payload;
         const target = notificationTarget({ mid: payload?._id, rid: payload?.rid });
@@ -1464,7 +1608,25 @@ export const useChat = create<ChatState>((set, get) => ({
       if (!payload) return;
       if (eventName.endsWith('/rooms-changed')) {
         if (action === 'removed') return;
-        set({ rooms: { ...get().rooms, [payload._id]: payload as RcRoom } });
+        const incomingRoom = payload as RcRoom;
+        const prevRoom = get().rooms[incomingRoom._id];
+        const mergedRoom = mergeRoomSnapshot(prevRoom, incomingRoom);
+        set({ rooms: { ...get().rooms, [incomingRoom._id]: mergedRoom } });
+        const lastMsg = incomingRoom.lastMessage;
+        if (
+          lastMsg?._id &&
+          !isLanControlMessage(lastMsg.msg) &&
+          lastMsg._id !== prevRoom?.lastMessage?._id &&
+          !(get().messages[incomingRoom._id] ?? []).some((item) => item._id === lastMsg._id)
+        ) {
+          const isRecent = messageTime(lastMsg) >= sessionStartedAt - 10_000;
+          const normalizedLastMsg = lastMsg.rid ? lastMsg : { ...lastMsg, rid: incomingRoom._id };
+          projectIncomingMessage(normalizedLastMsg, incomingRoom._id, { notify: isRecent });
+          // 新会话首条消息的 rooms-changed 可能早于 subscriptions-changed 到达；补拉一次订阅确保不漏通知。
+          if (isRecent && !get().subscriptions[incomingRoom._id]) {
+            void notifyFromUserStream(incomingRoom._id, lastMsg._id).catch(() => {});
+          }
+        }
       } else if (eventName.endsWith('/subscriptions-changed')) {
         const subs2 = { ...get().subscriptions };
         if (action === 'removed') delete subs2[payload.rid];
@@ -1488,7 +1650,7 @@ export const useChat = create<ChatState>((set, get) => ({
     // 按 username 存：消息(u.username)、会话列表(avatarUsername)、成员都拿得到用户名，
     // 而 DM 的房间 id 在 RC 8.6.1 是普通房间 id、推不出对端 userId。
     realtime.onStream('stream-notify-logged', (eventName, args) => {
-      if (eventName !== 'user-status') return;
+      if (!isCurrentSession() || eventName !== 'user-status') return;
       // args 可能是单个元组，也可能是一批元组，统一成数组处理
       const tuples = (Array.isArray(args[0]) ? args : [args]) as unknown[][];
       const cur = get().userStatus;
@@ -1506,11 +1668,73 @@ export const useChat = create<ChatState>((set, get) => ({
       if (changed) set({ userStatus: next });
     });
     realtime.subscribe('stream-notify-logged', 'user-status');
+    const currentActiveRid = get().activeRid;
+    if (currentActiveRid) {
+      subscribeRoomStreams(currentActiveRid);
+    }
+
+    // 切回前台 / 休眠唤醒 / 网络恢复时主动探活并按需补拉，避免半开 TCP 连接静默丢消息。
+    const handleWakeOrOnline = (source: 'online' | 'foreground') => {
+      if (!isCurrentSession()) return;
+      if (source === 'foreground' && typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
+      realtime.probeLiveness(
+        source === 'online' ? { forceIfConnecting: true, immediatePing: true } : undefined,
+      );
+      if (
+        realtime.status === 'connected' &&
+        (source === 'online' ||
+          needsBackfillOnConnect ||
+          Date.now() - lastChatSyncAt >= WAKE_RESYNC_MIN_INTERVAL_MS)
+      ) {
+        void backfillAfterReconnect();
+      }
+    };
+    const onOnline = () => handleWakeOrOnline('online');
+    const onFocus = () => handleWakeOrOnline('foreground');
+    const onVisibilityChange = () => handleWakeOrOnline('foreground');
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('online', onOnline);
+      window.addEventListener('focus', onFocus);
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+    cleanupRealtimeLifecycle = () => {
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('online', onOnline);
+        window.removeEventListener('focus', onFocus);
+      }
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+    };
+
+    const connectPromise = realtime.connect(auth.authToken).catch(() => {
+      if (isCurrentSession() && realtime.status !== 'connected' && realtime.status !== 'closed') {
+        set({ connection: 'reconnecting' });
+      }
+    });
+    if (!initialFetchFailed) {
+      let connectWaitTimer: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        connectPromise,
+        new Promise<void>((resolve) => {
+          connectWaitTimer = setTimeout(resolve, INITIAL_CONNECT_WAIT_MS);
+        }),
+      ]).finally(() => {
+        if (connectWaitTimer !== null) clearTimeout(connectWaitTimer);
+      });
+    }
+
     // 启动播种全量在线状态：实时流只推「变化」，不播种的话刚打开软件时
     // 会话列表/消息头像一个状态点都没有，要等别人恰好切状态才亮
     void rest
       .getPresences()
-      .then((users) => get().seedUserStatus(users))
+      .then((users) => {
+        if (isCurrentSession()) get().seedUserStatus(users);
+      })
       .catch(() => {});
     void startLanRuntime(undefined, acceptLanFile).catch((error) => {
       console.warn('[rcx] LAN 服务启动失败', error);
@@ -1579,49 +1803,79 @@ export const useChat = create<ChatState>((set, get) => ({
       .then((ms) => get().seedUserStatus(ms))
       .catch(() => {});
 
-    if (!historyLoaded[rid]) {
-      const type = subscriptions[rid]?.t ?? rooms[rid]?.t ?? 'c';
-      const history = await rest.getHistory(rid, type, HISTORY_PAGE);
-      enqueueAttachmentArchives(
-        history,
-        subscriptions[rid]?.fname || subscriptions[rid]?.name ||
-          rooms[rid]?.fname || rooms[rid]?.name || t('chat.common.conversation'),
-      );
-      // 用户快速切过很多房间时，旧请求可能在该房间已被淘汰后才返回。
-      // 不再保留的房间由下次打开重新加载，避免迟到响应绕过内存上限。
-      if (
-        !canApplyRetainedRoomResult(
-          requestGeneration,
-          retainedRoomGeneration,
-          retainedRoomOrder,
-          rid,
-        )
-      ) {
-        return;
+    const wasHistoryLoaded = Boolean(historyLoaded[rid]);
+    const roomMeta = rooms[rid];
+    const subMeta = subscriptions[rid];
+    const loadedMessages = get().messages[rid] ?? [];
+    const latestLoadedTs =
+      loadedMessages.length > 0 ? messageTime(loadedMessages[loadedMessages.length - 1]) : 0;
+    const roomLastMsg = roomMeta?.lastMessage;
+    const roomLastMsgVisibleInMain =
+      !!roomLastMsg?._id &&
+      !isLanControlMessage(roomLastMsg.msg) &&
+      (!roomLastMsg.tmid || Boolean(roomLastMsg.tshow));
+    const hasNewerRoomActivity =
+      wasHistoryLoaded &&
+      (Boolean(subMeta && (subMeta.unread > 0 || subMeta.alert)) ||
+        Boolean(roomMeta?.lm && tsMs(roomMeta.lm) > latestLoadedTs) ||
+        (roomLastMsgVisibleInMain &&
+          !loadedMessages.some((message) => message._id === roomLastMsg._id)));
+
+    if (!wasHistoryLoaded || hasNewerRoomActivity) {
+      const type = subMeta?.t ?? roomMeta?.t ?? 'c';
+      let history: RcMessage[];
+      try {
+        history = await rest.getHistory(rid, type, HISTORY_PAGE);
+      } catch (err) {
+        if (!wasHistoryLoaded) throw err;
+        history = [];
       }
-      const existing = (get().messages[rid] ?? []).filter(
-        (message) => !isLanControlMessage(message.msg),
-      );
-      // 历史中可能包含旧版本发送的 LAN 控制消息；先过滤，再合并本地已知消息。
-      let merged = history.filter((message) => !isLanControlMessage(message.msg));
-      for (const m of existing) merged = upsertMessage(merged, m);
-      merged.sort((a, b) => messageTime(a) - messageTime(b));
-      set({
-        messages: { ...get().messages, [rid]: merged },
-        historyLoaded: { ...get().historyLoaded, [rid]: true },
-        hasMore: { ...get().hasMore, [rid]: history.length >= HISTORY_PAGE },
-      });
-      recordMessageScrollDiagnostic({
-        rid,
-        generation: transaction.generation,
-        entry: transaction.entry,
-        phase: 'history',
-        historyLoaded: true,
-        messageCount: merged.length,
-        stickToBottom: transaction.entry === 'latest',
-        userIntent: false,
-        jumpVisible: false,
-      });
+      if (history.length > 0 || !wasHistoryLoaded) {
+        enqueueAttachmentArchives(
+          history,
+          subMeta?.fname || subMeta?.name ||
+            roomMeta?.fname || roomMeta?.name || t('chat.common.conversation'),
+        );
+        // 用户快速切过很多房间时，旧请求可能在该房间已被淘汰后才返回。
+        // 不再保留的房间由下次打开重新加载，避免迟到响应绕过内存上限。
+        if (
+          !canApplyRetainedRoomResult(
+            requestGeneration,
+            retainedRoomGeneration,
+            retainedRoomOrder,
+            rid,
+          )
+        ) {
+          return;
+        }
+        const existing = (get().messages[rid] ?? []).filter(
+          (message) => !isLanControlMessage(message.msg),
+        );
+        // 历史中可能包含旧版本发送的 LAN 控制消息；先过滤，再将服务端最新一页覆盖合并到本地列表，
+        // 既保留此前上翻加载的更早历史与刚收到的实时消息，又能补齐断线/漏推期间的新消息与编辑。
+        const freshHistory = history.filter((message) => !isLanControlMessage(message.msg));
+        let merged = existing.slice();
+        for (const m of freshHistory) merged = upsertMessage(merged, m);
+        merged.sort((a, b) => messageTime(a) - messageTime(b));
+        set({
+          messages: { ...get().messages, [rid]: merged },
+          historyLoaded: { ...get().historyLoaded, [rid]: true },
+          ...(wasHistoryLoaded
+            ? {}
+            : { hasMore: { ...get().hasMore, [rid]: history.length >= HISTORY_PAGE } }),
+        });
+        recordMessageScrollDiagnostic({
+          rid,
+          generation: transaction.generation,
+          entry: transaction.entry,
+          phase: 'history',
+          historyLoaded: true,
+          messageCount: merged.length,
+          stickToBottom: transaction.entry === 'latest',
+          userIntent: false,
+          jumpVisible: false,
+        });
+      }
     }
     if (get().subscriptions[rid]) scheduleMarkRead(rid);
     scheduleReceiptRefresh(rid);
