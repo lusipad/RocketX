@@ -1,5 +1,23 @@
 # 更新日志
 
+## v0.59.0 - 2026-12-11
+
+### 桌面总管家随包内置 `pstack` 工作方法与验证接续
+
+- 随桌面端只读内置完整上游 [`pstack` `0.15.51`](https://github.com/cursor/plugins/tree/98e32c3e777d25ace5e11f97a2760ec77aad4a1b/pstack)（锁定提交 `98e32c3e777d25ace5e11f97a2760ec77aad4a1b`，配套 `resources/.gitattributes` 原字节保留、`THIRD_PARTY_NOTICES.md` 开源声明与全量文件 SHA-256 回归锁 `pstack-upstream.test.ts`），并将 `pstack/skills` 纳入 Pi 与 Codex 托管技能根目录。
+- 新增 Rust `resolve_bundled_pstack_entry` 与前端技能开关同步（`pi.rs`、`proc.rs`、`AppServerController.ts`、`botProfiles.ts`、`codexWorkspace.ts`、`acpButlerWiring.ts`、`acpAgents.ts`）：对总管家 Pi 与 ACP 会话自动按需注入 `<rocketx_butler_pstack>` 方法策略（含 `steer` 追问及单技能禁用透传），日常问题直接回答、工程调查或开发任务按需读取随包手册并严格遵守当前授权与权限边界；同时在历史回放、会话列表、预览摘要与本地扫描（`local_sessions.rs`、`pi_app_server.mjs`、`workspaceProjection.ts`、`AcpWorkspaceSurface.tsx`）中剥离内部策略包装，仅保留用户原文。
+- 新增 `continue_work_verification` 宿主动态工具（`codexHostTools.ts`）：当用户明确将已关联工作卡从调查推进到真实核验时，按当前版本 CAS 补充可观测验收条件并将阶段推进至 `verifying`，严格受暂停/取消态与只读绑定约束。
+
+### 工作巡检事实核对、原会话待决提取与工作区状态
+
+- 新增绑定原会话与巡检事实引擎（`workPatrolFacts.ts`、`workConversationQuestions.ts`）：严格按绑定身份解析在办工作卡的原会话实时状态或历史记录（拒绝同名猜测，并在账号切换、换绑、推进轮次或需求版本变更时丢弃过期回执），优先提取未答权限请求或最新助手回复中明确交由人拍板的问题与停工原因（自动过滤代码块、引用、示例、自查、自答与敏感信息），并按当前版本逐项汇总有效通过与较新失败验证证据。
+- 升级主动环顾与巡检编排（`botLookAroundRuntime.ts`、`botLookAround.ts`、`workSupervisor.ts`）：支持对在办工作卡执行事实巡检、待决桌面提醒带入工作标题、`ready_to_close` 结合验收事实核验、经核验雷达建议筛选（`selectVerifiedRadarSuggestions`）及账本不可用熔断保护；`acp_inspect_session` 统一复用 `readBoundWorkConversation`（默认读取 12 条）。
+- 升级导入外部会话工作详情页（`WorkCardPortal.tsx`、`WorkCardConversationDecision.tsx`、`WorkCardPortalWorkspaceGit.tsx`）：在简报首屏直接呈现实时权限请求或原对话末轮提取的待决问题并一键直达原执行器，折叠展示工作区 Git 分支、未提交变更计数、前 3 条脏文件与 Diff 抽屉入口，去重与标题同名的占位目标/摘要；修复后台 `syncLiveSessionsIntoLedger` / `syncAcpSessionToLedger` 同步活跃 ACP 会话时将外部导入会话的 `origin` 覆写为 `rocketx_managed` 导致待决与工作区区块消失的竞态缺陷。
+
+### 可复用工作方法试用实证门禁
+
+- 强化可复用工作方法从「试用」到「授权为例行」的闭环门槛（`workMethods.ts`、`WorkMethodReuse.tsx`、`stores/routines.ts`、`work-method-verification.spec.ts`）：将原仅计建卡次数的 `trialRunsCompleted` 替换为绑定实际试用卡片的 `appliedWorkIds` 与 `hasVerifiedWorkMethodTrial` 实证校验，仅在至少一张关联试用卡凭自身有效验证证据完成结项后才允许授权为例行；对旧版缺少关联试用卡记录的已授权模板在加载时自动降级回试用态复验，并在工作卡方法复用面板中补充 `roomId` 作用域过滤。
+
 ## v0.58.1 - 2026-12-09
 
 ### Windows 安装与卸载卡顿修复
