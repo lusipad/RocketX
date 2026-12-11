@@ -1157,11 +1157,18 @@ fn enabled_bundled_pstack_entry(
     if !entry.is_file() || entry.canonicalize().map_err(|e| e.to_string())? != entry {
         return Ok(None);
     }
-    let disabled: HashSet<String> = match std::fs::read(disabled_file) {
+    let raw_disabled: HashSet<String> = match std::fs::read(disabled_file) {
         Ok(raw) => serde_json::from_slice(&raw).map_err(|e| e.to_string())?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
         Err(e) => return Err(e.to_string()),
     };
+    let mut disabled = HashSet::with_capacity(raw_disabled.len());
+    for item in raw_disabled {
+        if let Ok(canonical) = std::fs::canonicalize(&item) {
+            disabled.insert(pi_skill_key(&canonical));
+        }
+        disabled.insert(pi_skill_key(Path::new(&item)));
+    }
     if disabled.contains(&pi_skill_key(&entry)) {
         return Ok(None);
     }
