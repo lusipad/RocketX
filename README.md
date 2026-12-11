@@ -42,6 +42,7 @@ RocketX 不改 Rocket.Chat 服务端，只通过公开 API 通信。你可以在
 - **GTD 工作区**：收件箱、待办、日历、通讯录，以及可直连 Azure DevOps Server 2022 的工作台。
 - **AI 多角色圆桌与 GitHub Issue 闭环交付**：在群聊或讨论组创建多角色圆桌讨论（产品设计 / 架构工程 / 挑刺官 / 主理人 + `@` 角色追问），支持一键拍板落地改码跑测试、挑刺官独立验收并记入证据账本，以及直接导入 GitHub Issue、创建 `fix/issue-N` 分支、提交推送、创建关联 PR 并回写 Issue 评论（支持普通群拖拽/凝练决策交接）。
 - **高阶 AI 管家（Grok Bot + T3 Code 能力级）**：
+  - **pstack 工作方法**。直接向桌面总管家提问即可。日常问题直接答，调查或开发任务按需读取随包手册、核对实际结果。管家沿用当前会话的工具和授权范围。
   - **Pi / ACP 多执行器协同**：内置统一 Pi Agent 主运行时与 Claude Code / Codex / Antigravity ACP 子执行器，支持实时模型切换、Steer/Queue、幕僚长按角色并发委派与 Delegation Tree 视图。
   - **结构化技能与主动助理**：Skills 工坊（Markdown 导入导出、内置模板、`/` 快速触发与「存为技能」）、事件触发与静默/免打扰规则驱动的自动化例程（含试运行预演）、可点击简报与主动哨兵、长记忆自动召回与内联治理。
   - **编码工作区工具链**：Unified/Split Diff 查看、零污染回合检查点与安全回滚、Git Worktree 4 层防爆炸生命周期管理、Commit/Push/PR、集成终端抽屉（`Ctrl+J`）、统一 `@file` / `/` / Plan / 拖拽附件输入框，以及项目策略护栏（`.rocketx/policy.json`）、自定义 MCP 注册表、GitHub 连接器和防 SSRF 本地浏览器只读检查器。

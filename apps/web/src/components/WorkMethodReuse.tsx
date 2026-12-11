@@ -4,6 +4,7 @@ import {
   applyWorkMethodChoice,
   authorizeWorkMethodAsRoutine,
   createWorkFromSavedMethod,
+  hasVerifiedWorkMethodTrial,
   pauseWorkMethodRoutine,
   proposeWorkMethodFromCorrection,
   revokeWorkMethodRoutine,
@@ -23,7 +24,9 @@ export default function WorkMethodReuse({ workId, projectKey, workspaceRoot, onS
   const routines = useRoutines((s) => s.routines);
   const card = cards.find((c) => c.id === workId);
   const canSave = Boolean(card?.done && card.state.acceptance.length && evaluateCardCompletionGate(card, evidences).canMarkDone);
-  const methods = routines.filter((r) => r.workTemplate?.accountScope === resolveButlerAccountScope() && (!r.workTemplate.projectKey || r.workTemplate.projectKey === projectKey));
+  const methods = routines.filter((r) => r.workTemplate?.accountScope === resolveButlerAccountScope()
+    && (!r.workTemplate.projectKey || r.workTemplate.projectKey === projectKey)
+    && (!r.workTemplate.roomId || r.workTemplate.roomId === card?.rid));
   const activeMethods = methods.filter((m) => m.workTemplate?.lifecycleState !== 'revoked' && m.workTemplate?.lifecycleState !== 'paused');
   const proposal = useMemo(
     () => (canSave && card ? proposeWorkMethodFromCorrection({ card, evidences }) : null),
@@ -57,7 +60,7 @@ export default function WorkMethodReuse({ workId, projectKey, workspaceRoot, onS
         });
         toast.success(t('agent.methodReuse.savedSuccess'));
       } else {
-        const created = await createWorkFromSavedMethod(methodId, name, inputs, { projectKey, workspaceRoot });
+        const created = await createWorkFromSavedMethod(methodId, name, inputs, { projectKey, workspaceRoot, roomId: card?.rid });
         onSelectWork?.(created.id);
         toast.success(t('agent.methodReuse.createdSuccess'));
       }
@@ -93,7 +96,7 @@ export default function WorkMethodReuse({ workId, projectKey, workspaceRoot, onS
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          {state === 'trial' && (tpl.trialRunsCompleted ?? 0) >= 1 && (
+          {state === 'trial' && hasVerifiedWorkMethodTrial(tpl, cards, evidences) && (
             <button type="button" onClick={() => {
               try {
                 authorizeWorkMethodAsRoutine(method.id, { trigger: { kind: 'event', eventType: 'work_card_blocked' } });

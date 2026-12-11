@@ -1132,6 +1132,15 @@ fn summarize_claude_transcript(
     })
 }
 
+fn visible_pi_user_text(text: &str) -> &str {
+    match text.strip_prefix("<rocketx_butler_pstack>") {
+        Some(body) => body
+            .split_once("</rocketx_butler_pstack>")
+            .map_or("", |(_, user_text)| user_text.trim_start()),
+        None => text,
+    }
+}
+
 fn collect_pi_sessions(app_local_data_dir: Option<&Path>) -> Vec<DiscoveredLocalSession> {
     let Some(data_dir) = app_local_data_dir else {
         return Vec::new();
@@ -1169,8 +1178,9 @@ fn collect_pi_sessions(app_local_data_dir: Option<&Path>) -> Vec<DiscoveredLocal
         if id.is_empty() || cwd.is_empty() {
             continue;
         }
-        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        let preview_raw = item.get("preview").and_then(|v| v.as_str()).unwrap_or("");
+        let name = visible_pi_user_text(item.get("name").and_then(|v| v.as_str()).unwrap_or(""));
+        let preview_raw =
+            visible_pi_user_text(item.get("preview").and_then(|v| v.as_str()).unwrap_or(""));
         let title = clean_session_title(
             if name.trim().is_empty() {
                 preview_raw
@@ -1509,7 +1519,12 @@ pub(crate) fn parse_pi_messages(path: &Path, limit: usize) -> Vec<LocalSessionMe
             continue;
         }
         let text = extract_claude_content_text(val.pointer("/message/content"));
-        let trimmed = text.trim();
+        let trimmed = if role == "user" {
+            visible_pi_user_text(&text)
+        } else {
+            &text
+        }
+        .trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -2080,7 +2095,7 @@ mod tests {
         fs::create_dir_all(&pi_agent).expect("create pi agent dir");
         fs::write(
             pi_agent.join("rocketx-thread-index.json"),
-            r#"{"threads":{"pi-1":{"id":"pi-1","cwd":"D:\\Repos\\rocketchatx","name":"晨间简报","preview":"晨间简报生成","createdAt":1794600000,"updatedAt":1794600600,"archived":false}}}"#,
+            r#"{"threads":{"pi-1":{"id":"pi-1","cwd":"D:\\Repos\\rocketchatx","name":"<rocketx_butler_pstack>internal policy</rocketx_butler_pstack>\n晨间简报","preview":"<rocketx_butler_pstack>internal policy</rocketx_butler_pstack>\n晨间简报生成","createdAt":1794600000,"updatedAt":1794600600,"archived":false}}}"#,
         )
         .expect("write pi thread index");
 
@@ -2095,9 +2110,22 @@ mod tests {
         assert!(discovered
             .iter()
             .any(|s| s.provider == "claude" && s.native_session_id == "claude-1"));
-        assert!(discovered
+        let pi = discovered
             .iter()
-            .any(|s| s.provider == "pi" && s.native_session_id == "pi-1"));
+            .find(|s| s.provider == "pi" && s.native_session_id == "pi-1")
+            .unwrap();
+        assert_eq!(pi.title, "晨间简报");
+        assert_eq!(pi.preview.as_deref(), Some("晨间简报生成"));
+        let transcript = pi_agent.join("sample.jsonl");
+        std::fs::write(&transcript, concat!(
+            r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"<rocketx_butler_pstack>internal</rocketx_butler_pstack>\n核查新产物"}]}}"#, "\n",
+            r#"{"type":"message","message":{"role":"user","content":"<rocketx_butler_pstack>truncated internal"}}"#, "\n",
+            r#"{"type":"message","message":{"role":"assistant","content":"原样输出 <rocketx_butler_pstack>"}}"#
+        )).unwrap();
+        let messages = parse_pi_messages(&transcript, 4);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].text, "核查新产物");
+        assert_eq!(messages[1].text, "原样输出 <rocketx_butler_pstack>");
 
         let agy_msgs = read_local_session_messages_sync(
             "antigravity",

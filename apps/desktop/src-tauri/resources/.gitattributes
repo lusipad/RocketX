@@ -1,0 +1,2 @@
+# Preserve the upstream pstack release bytes, including script line endings.
+pstack/** -text

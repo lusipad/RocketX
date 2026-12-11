@@ -4,6 +4,7 @@ import './acpButlerWiring';
 import './codexHostTools';
 import { agentDeviceId } from './device';
 import { renderDispatchSpec } from './dispatchSpec';
+import { authorizedFollowupMethod } from './workMethods';
 import { agentMessageBridgeChanges } from './messageBridge';
 import { agentBackend, leaseIsActive } from './session';
 import {
@@ -966,7 +967,7 @@ export async function syncLiveSessionsIntoLedger(
       todoId: existing?.todoId ?? acpSession.linkedTodoId ?? null,
       visibility: existing?.visibility ?? card?.state.visibility ?? 'private',
       runtime: 'acp',
-      origin: 'rocketx_managed',
+      origin: existing?.origin ?? 'rocketx_managed',
       nativeSessionId,
       sourceScope: acpSession.sourceScope,
       title: acpSession.title || t('agent.superAgent.acpSessionTitle', { agentName: acpSession.agentName }),
@@ -1242,7 +1243,7 @@ export async function executeSuperAgentDispatch(
   if (action.state === 'awaiting_approval' && options.approved) {
     action = await ledger.transitionDispatchAction({ id: action.id, state: 'prepared', expectedState: 'awaiting_approval' });
   }
-  const stopReason = actionStopReason(card, action, Date.now());
+  const stopReason = actionStopReason(card, action, Date.now(), ledger);
   if (stopReason) return { ok: false, action, error: stopReason };
   let spec: {
     workspaceRoot?: string;
@@ -1305,7 +1306,7 @@ export async function executeSuperAgentDispatch(
     const current = state.cards.find((item) => item.id === card.id);
     const latestAction = state.actions.find((item) => item.id === action.id);
     if (options.shouldContinue?.() === false || !current || !latestAction || isNativeHostAction(latestAction)
-      || isNativeHostWork(card.id, state.sessions) || actionStopReason(current, latestAction, Date.now())
+      || isNativeHostWork(card.id, state.sessions) || actionStopReason(current, latestAction, Date.now(), state)
       || useCodexWorkspace.getState().scope !== originScope) return null;
     const busy = state.sessions.find((session) => workContextPathKey(session.workspaceRoot) === workContextPathKey(lockRoot)
       && session.runtimeStatus === 'running' && !(action.actionKind === 'session_steer' && session.id === target?.id));
@@ -1358,7 +1359,8 @@ async function executeSuperAgentDispatchNow(
   }
 
   let parsedSpecText = options.specText ?? '';
-  let parsedMeta: { specText?: string; runtime?: 'codex' | 'pi' | 'acp'; acpAgentId?: string } = {};
+  let parsedMeta: { specText?: string; runtime?: 'codex' | 'pi' | 'acp'; acpAgentId?: string;
+    automatic?: boolean; sourceEvidenceId?: string; followupMethodId?: string } = {};
   try {
     parsedMeta = JSON.parse(options.action.specJson) as typeof parsedMeta;
   } catch {
@@ -1377,7 +1379,7 @@ async function executeSuperAgentDispatchNow(
     || (targetSession && isNativeHostSession(targetSession))) {
     return { ok: false, action: latestAction, error: nativeHostControlReason() };
   }
-  const stopReason = actionStopReason(card, latestAction, Date.now());
+  const stopReason = actionStopReason(card, latestAction, Date.now(), ledger);
   if (stopReason) {
     if (latestAction.state === 'prepared') await ledger.transitionDispatchAction({
       id: latestAction.id, state: 'canceled', expectedState: 'prepared', errorMessage: stopReason,
@@ -1399,7 +1401,7 @@ async function executeSuperAgentDispatchNow(
     if (!current || !action || action.state !== 'verifying_delivery') throw new Error(t('agent.superAgent.stateChangedBeforeSend'));
     if (isNativeHostAction(action) || isNativeHostWork(card.id, state.sessions)
       || state.sessions.some((session) => session.id === action.sessionId && isNativeHostSession(session))) throw new Error(nativeHostControlReason());
-    const reason = actionStopReason(current, { ...action, state: 'prepared' }, Date.now());
+    const reason = actionStopReason(current, { ...action, state: 'prepared' }, Date.now(), state);
     if (reason) throw new Error(reason);
     if (options.shouldContinue?.() === false) throw new Error(t('agent.superAgent.serviceStoppedBeforeSend'));
   };
@@ -1426,6 +1428,17 @@ async function executeSuperAgentDispatchNow(
     const nativeRuntime = requestedRuntime ?? 'pi';
     if (shouldSpawnNewSession && nativeRuntime === 'codex') throw new Error(t('agent.superAgent.selectCodexAcpClient'));
 
+    if (targetSession && latestAction.actionKind === 'session_prompt' && latestAction.idempotencyKey.startsWith('followup:')
+      && parsedMeta.automatic === true && parsedMeta.sourceEvidenceId && parsedMeta.followupMethodId) {
+      assertAccount();
+      const currentCard = useWorkLedger.getState().cards.find((item) => item.id === card.id);
+      const method = currentCard?.state.autonomyMode === 'autonomous' && authorizedFollowupMethod(currentCard, targetSession.workspaceRoot);
+      if (method && method.id === parsedMeta.followupMethodId) {
+        parsedSpecText += '\n\n' + t('agent.workSup.methodReference', {
+          method: JSON.stringify(method), boundaries: JSON.stringify(currentCard!.state.boundaries),
+        });
+      }
+    }
     if (shouldSpawnNewSession) {
       const baseRepo = resolveBaseRepoRoot(
         card,
@@ -1944,7 +1957,18 @@ async function startWorkSupervision(): Promise<() => void> {
       if (isNativeHostWork(id, ledger.sessions)) return Promise.resolve(ledger.cards.find((card) => card.id === id)!);
       return ledger.updateCard(id, patch);
     },
-    prepare: (input) => useWorkLedger.getState().prepareDispatchAction(input),
+    prepare: (input) => {
+      const ledger = useWorkLedger.getState();
+      if (input.actionKind === 'session_prompt' && input.idempotencyKey.startsWith('followup:')) {
+        const spec = JSON.parse(input.specJson);
+        const card = ledger.cards.find((item) => item.id === input.todoId);
+        if (card?.state.autonomyMode === 'autonomous' && spec.automatic && spec.sourceEvidenceId && spec.workspaceRoot) {
+          const method = authorizedFollowupMethod(card, spec.workspaceRoot);
+          if (method) return ledger.prepareDispatchAction({ ...input, specJson: JSON.stringify({ ...spec, followupMethodId: method.id }) });
+        }
+      }
+      return ledger.prepareDispatchAction(input);
+    },
     transition: (input) => useWorkLedger.getState().transitionDispatchAction(input),
     execute: (action) => current() ? executeSuperAgentDispatch({ action, shouldContinue: current }) : Promise.resolve(),
     notify: async (card, reason) => {

@@ -412,13 +412,30 @@ test('pi_app_server.mjs 基于真实 @earendil-works/pi-coding-agent 走通握�
     assert.ok(reasoner, 'deepseek/deepseek-reasoner should be listed');
     assert.ok(reasoner.supportedReasoningEfforts.length >= 3);
 
-    await request('skills/extraRoots/set', { extraRoots: [skillsDir] });
+    const pstackRoot = path.resolve('apps/desktop/src-tauri/resources/pstack/skills');
+    const workspaceMode = path.join(workspaceDir, '.agents', 'skills', 'poteto-mode');
+    fs.mkdirSync(workspaceMode, { recursive: true });
+    fs.writeFileSync(path.join(workspaceMode, 'SKILL.md'), '---\nname: poteto-mode\ndescription: Workspace override fixture\n---\nPrivate fixture.\n');
+    await request('skills/extraRoots/set', { extraRoots: [skillsDir, pstackRoot] });
     const skillsResp = await request('skills/list', { cwds: [workspaceDir], forceReload: true });
     const allSkills = skillsResp.data.flatMap((entry: any) => entry.skills);
     assert.ok(
       allSkills.some((s: any) => s.name === 'rcx-test-skill'),
       `Expected rcx-test-skill in ${JSON.stringify(allSkills.map((s: any) => s.name))}`,
     );
+    const entries = fs.readdirSync(pstackRoot).filter((name) => fs.existsSync(path.join(pstackRoot, name, 'SKILL.md')));
+    assert.ok(entries.includes('poteto-mode') && entries.includes('ketchup'));
+    for (const name of entries) {
+      const expectedPath = path.join(pstackRoot, name, 'SKILL.md');
+      assert.ok(allSkills.some((s: any) => path.resolve(s.path) === expectedPath && s.scope === 'system' && s.enabled), name);
+    }
+    const bundledMode = path.join(pstackRoot, 'poteto-mode', 'SKILL.md');
+    await request('skills/config/write', { path: bundledMode, enabled: false });
+    const toggled = await request('skills/list', { cwds: [workspaceDir] });
+    const modes = toggled.data[0].skills.filter((s: any) => s.name === 'poteto-mode');
+    assert.ok(modes.some((s: any) => path.resolve(s.path) === bundledMode && !s.enabled));
+    assert.ok(modes.some((s: any) => path.resolve(s.path) === path.join(workspaceMode, 'SKILL.md') && s.enabled && s.scope === 'repo'));
+    await request('skills/config/write', { path: bundledMode, enabled: true });
 
     const started = await request('thread/start', {
       cwd: workspaceDir,
@@ -443,7 +460,7 @@ test('pi_app_server.mjs 基于真实 @earendil-works/pi-coding-agent 走通握�
     const turnStart = await request('turn/start', {
       threadId,
       model: 'deepseek/deepseek-chat',
-      input: [{ type: 'text', text: '请查看当前统一看板有哪些任务', text_elements: [] }],
+      input: [{ type: 'text', text: '<rocketx_butler_pstack>\nRead the bundled entry for engineering work.\n</rocketx_butler_pstack>\n\n请查看当前统一看板有哪些任务', text_elements: [] }],
     });
     assert.ok(turnStart.turn.id);
     const completedTurn = await completedPromise;
@@ -462,11 +479,14 @@ test('pi_app_server.mjs 基于真实 @earendil-works/pi-coding-agent 走通握�
     const found = listed.data.find((t: any) => t.id === threadId);
     assert.ok(found, 'Created Pi thread should be returned by thread/list');
     assert.equal(found.name, 'Pi 原生三栏测试任务');
+    assert.equal(found.preview, '请查看当前统一看板有哪些任务');
 
     const loaded = await request('thread/read', { threadId, includeTurns: true });
     assert.equal(loaded.thread.id, threadId);
     assert.equal(loaded.thread.name, 'Pi 原生三栏测试任务');
     assert.ok(loaded.thread.turns.length >= 1, 'Persisted turn should be readable via thread/read');
+    const userMessage = loaded.thread.turns.flatMap((turn: any) => turn.items).find((item: any) => item.type === 'userMessage');
+    assert.equal(userMessage.content[0].text, '请查看当前统一看板有哪些任务');
 
     await request('thread/archive', { threadId });
     const afterArchive = await request('thread/list', { cwd: workspaceDir });

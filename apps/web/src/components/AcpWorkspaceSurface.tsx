@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { visibleButlerPrompt } from '../lib/botProfiles';
 import {
   AlertTriangle,
   Bot,
@@ -1444,7 +1445,7 @@ export default function AcpWorkspaceSurface() {
                             <div className="space-y-1">
                               {activeSession.queuedPrompts.map((q) => (
                                 <div key={q.id} className="flex items-center justify-between gap-2 text-ink-3">
-                                  <span className="truncate">{q.text}</span>
+                                  <span className="truncate">{visibleButlerPrompt(q.text)}</span>
                                   <button
                                     type="button"
                                     onClick={() => removeQueuedPrompt(activeSession.sessionKey, q.id)}

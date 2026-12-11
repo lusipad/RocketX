@@ -22,6 +22,7 @@ export interface AcpSessionLedgerSyncInput {
 
 export interface AcpHostBridge {
   resolveAccountScope: () => string;
+  butlerMethodForSession?: (sessionKey: string, accountScope: string) => Promise<string | undefined> | undefined;
   syncSessionToLedger: (session: AcpSessionLedgerSyncInput) => Promise<void>;
   findOriginalWorkTodoId: (input: {
     nativeSessionId: string;

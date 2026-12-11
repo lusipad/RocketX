@@ -748,6 +748,13 @@ function listSkillsForCwds(cwds) {
   });
 }
 
+function visibleButlerUserText(text) {
+  if (!text?.startsWith('<rocketx_butler_pstack>')) return text;
+  const end = '</rocketx_butler_pstack>';
+  const index = text.indexOf(end);
+  return index < 0 ? '' : text.slice(index + end.length).trimStart();
+}
+
 function extractTextFromContent(content) {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
@@ -797,7 +804,7 @@ function projectSessionEntriesToTurns(sessionManager, dynamicToolNames = new Set
       flushTurn();
       turnCounter += 1;
       const userInputs = [];
-      const text = extractTextFromContent(msg.content);
+      const text = visibleButlerUserText(extractTextFromContent(msg.content));
       if (text) userInputs.push({ type: 'text', text, text_elements: [] });
       for (const imageUrl of extractImagesFromContent(msg.content)) {
         userInputs.push({ type: 'image', url: imageUrl });
@@ -1018,7 +1025,7 @@ async function hydrateStoredThreadsForCwds(cwds) {
           id: info.id,
           cwd,
           name: info.name || existingMeta.name || null,
-          preview: info.firstMessage || existingMeta.preview || info.name || 'Pi 任务',
+          preview: visibleButlerUserText(info.firstMessage) || visibleButlerUserText(existingMeta.preview) || info.name || 'Pi 任务',
           sessionFile: info.path,
           sessionManager: null,
           agentSession: null,
@@ -1049,7 +1056,7 @@ async function hydrateStoredThreadsForCwds(cwds) {
         id,
         cwd: meta.cwd || cliOptions.workspaceRoot,
         name: meta.name || null,
-        preview: meta.preview || meta.name || 'Pi 任务',
+        preview: visibleButlerUserText(meta.preview) || meta.name || 'Pi 任务',
         sessionFile: meta.sessionFile,
         sessionManager: null,
         agentSession: null,
@@ -2315,7 +2322,7 @@ async function handleRpcRequest(method, params = {}) {
         throw new Error('输入内容不能为空');
       }
       if (!record.preview || record.preview === '新对话') {
-        record.preview = promptText.slice(0, 120);
+        record.preview = visibleButlerUserText(promptText).slice(0, 120);
       }
 
       const turnId = `turn-${crypto.randomUUID()}`;

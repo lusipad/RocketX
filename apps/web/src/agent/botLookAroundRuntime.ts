@@ -28,8 +28,7 @@ import {
   isSafeSuggestionLinkUrl,
   isWithinQuietHours,
   LOOK_FAILURES_TO_PAUSE,
-  normalizeSuggestionTitleKey,
-  parseLookAroundSuggestionsFromText,
+  selectVerifiedRadarSuggestions,
   SUGGESTION_LIMITS,
   type BotLookAroundRunOutcome,
   type BotLookAroundSetting,
@@ -92,6 +91,7 @@ import {
 } from './botOrchestrationRuntime';
 import { runCodexAutomation } from './codexAutomation';
 import { readCurrentRemoteRadarSummary } from './workRemoteRadar';
+import { readWorkPatrolFacts } from './workPatrolFacts';
 
 const DEFAULT_LOCAL_SCOPE = 'local-user@local';
 export const LOOK_RUN_LIMIT_MS = 10 * 60 * 1000;
@@ -129,7 +129,6 @@ export const LOOK_AROUND_ALLOWED_DYNAMIC_TOOLS: readonly string[] = [
   'acp_inspect_session',
   'dispatch_mailbox_list',
   'bot_list',
-  'bot_suggest_next_step',
 ];
 
 const NARROW_PR_VETO_FOOTER =
@@ -162,7 +161,7 @@ export interface RunBotLookAroundInput {
 
 export interface RunBotLookAroundResult {
   ran: boolean;
-  refused?: 'missing_bot' | 'paused' | 'already_running' | 'disabled';
+  refused?: 'missing_bot' | 'paused' | 'already_running' | 'disabled' | 'ledger_unavailable';
   runId?: string;
   outcome?: BotLookAroundRunOutcome;
   suggestionsAdded: number;
@@ -193,6 +192,7 @@ export interface BotLookAroundRuntimeDrivers {
   isDesktop: () => boolean;
   now: () => number;
   readRemoteRadar: () => RemoteRadarSummary;
+  readWorkPatrolFacts: (todoId: string, scope: string) => ReturnType<typeof readWorkPatrolFacts>;
   fetchGithubPrFailedChecks: (input: {
     owner: string;
     repo: string;
@@ -244,6 +244,7 @@ interface PreScanContext {
   suggestionsAdded: number;
   highSeverityAdded: number;
   firstHighSuggestionTitle: string | null;
+  newDecisions: BotProactiveSuggestion[];
   vetosEnqueued: number;
   firstVetoTitle: string | null;
   firstVetoDelaySeconds: number | null;
@@ -260,6 +261,7 @@ class EngineUnavailableError extends Error {
 
 const inFlightLookAroundRuns = new Map<string, Promise<RunBotLookAroundResult>>();
 const inFlightTriagedRadarKeys = new Set<string>();
+const lastPatrolledCard = new Map<string, string>();
 let customDrivers: Partial<BotLookAroundRuntimeDrivers> | null = null;
 let runtimeEpoch = 0;
 
@@ -510,6 +512,7 @@ const DEFAULT_DRIVERS: BotLookAroundRuntimeDrivers = {
   isDesktop: () => isTauri || isTauriRuntime(),
   now: () => Date.now(),
   readRemoteRadar: () => readCurrentRemoteRadarSummary(),
+  readWorkPatrolFacts,
   fetchGithubPrFailedChecks: (input) => butlerGithubGetPrFailedChecks(input),
   fetchGithubPrDiff: (input) => butlerGithubGetPrDiff(input),
   scheduleVeto: (input) => scheduleVetoedBotAction(input),
@@ -584,6 +587,7 @@ export function resetBotLookAroundRuntimeForTests(): void {
   runtimeEpoch += 1;
   inFlightLookAroundRuns.clear();
   inFlightTriagedRadarKeys.clear();
+  lastPatrolledCard.clear();
   customDrivers = null;
 }
 
@@ -689,16 +693,17 @@ function fireHighSeveritySuggestionToast(
     bot: BotProfileRecord;
     count: number;
     firstTitle: string;
+    workTitle?: string;
     nowMs: number;
   },
 ): void {
   if (!canFireProactiveDesktopToast(drivers, input.nowMs)) {
     return;
   }
-  const rawTitle =
+  const rawTitle = input.workTitle || (
     input.count > 1
       ? `${input.bot.name}: ${input.count} priority items need attention`
-      : `${input.bot.name}: priority item detected`;
+      : `${input.bot.name}: priority item detected`);
   const rawBody =
     input.count > 1
       ? `${input.firstTitle} (+${input.count - 1} more)`
@@ -1204,6 +1209,23 @@ async function triageSingleRadarCandidateForBot(input: {
     return { addedSuggestion: null, vetoEnqueued: false, vetoTitle: null, abortedByScopeSwitch: true };
   }
 
+  if (decision.kind === 'ready_to_close' && candidate.linkedCardId) {
+    const facts = await drivers.readWorkPatrolFacts(candidate.linkedCardId, scope);
+    if (!isScopeFenceValid(scope, epoch, initialAuthScope)) {
+      return { addedSuggestion: null, vetoEnqueued: false, vetoTitle: null, abortedByScopeSwitch: true };
+    }
+    const card = useWorkLedger.getState().cards.find((c) => c.id === candidate.linkedCardId);
+    const linkedSession = useWorkLedger.getState().sessions.some((s) => s.todoId === candidate.linkedCardId);
+    if (!card || card.done || card.state.stage === 'done' || card.state.waitState !== 'none' || facts?.decision
+      || (linkedSession && facts?.historyStatus !== 'read')
+      || !facts?.acceptance.length || facts.acceptance.some((item) => item.status !== 'passed')) {
+      const store = useBotLookAround.getState();
+      const old = store.suggestions.find((s) => s.botId === bot.id && s.dedupeKey === decision.dedupeKey && s.status === 'open');
+      if (old) store.markSuggestionStatus(scope, old.id, 'expired', { nowMs });
+      return { addedSuggestion: null, vetoEnqueued: false, vetoTitle: null, abortedByScopeSwitch: false };
+    }
+  }
+
   if (isRadarCandidateResolvedInScope(scope, bot.id, decision.dedupeKey)) {
     return { addedSuggestion: null, vetoEnqueued: false, vetoTitle: null, abortedByScopeSwitch: false };
   }
@@ -1589,51 +1611,11 @@ function collectLocalDeterministicSignals(
     }
   }
 
-  // 4. Unresolved blocked / waiting WorkLedger cards
-  const blockedCards = ledger.cards
-    .filter((card) => {
-      if (card.done || card.state?.stage === 'done') return false;
-      const wait = card.state?.waitState;
-      return wait === 'blocked' || wait === 'waiting_approval' || wait === 'waiting_input';
-    })
-    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
-
-  for (let i = 0; i < blockedCards.length && i < 12; i += 1) {
-    const card = blockedCards[i];
-    const waitState = card.state.waitState;
-    const cardTitle = safeUntrustedText(card.title, 80) || card.id;
-    const reason = safeUntrustedText(card.state.waitReason || card.state.nextStep, 160);
-    blockedCardLines.push(`[${waitState}] ${cardTitle}${reason ? ` — ${reason}` : ''}`);
-
-    if (i < MAX_DETERMINISTIC_LEDGER_ITEMS) {
-      drafts.push({
-        dedupeKey: `ledger:wait:${card.id}:${waitState}:${card.updatedAt ?? 0}`,
-        source: 'look_around',
-        kind: 'work_blocked',
-        severity: waitState === 'blocked' || waitState === 'waiting_approval' ? 'high' : 'medium',
-        title: sanitizeLine(`Blocked work: ${cardTitle}`, SUGGESTION_LIMITS.title),
-        why: sanitizeLine(
-          reason
-            ? `Card is ${waitState}: ${reason}`
-            : `Card is currently ${waitState} and waiting for action.`,
-          SUGGESTION_LIMITS.why,
-        ),
-        ask: [
-          `Review work card "${cardTitle}" (id=${card.id}, waitState=${waitState}).`,
-          reason ? `Current note: ${reason}` : '',
-          'Explain what is blocking progress and recommend the concrete next step to unblock it.',
-        ]
-          .filter(Boolean)
-          .join('\n'),
-        ref: { todoId: card.id, ...(card.rid ? { rid: card.rid } : {}) },
-      });
-    }
-  }
 
   return { gitLines, unownedWorktreeLines, chatLines, blockedCardLines, drafts };
 }
 
-async function runDeterministicPreScan(input: {
+interface PreScanInput {
   scope: string;
   initialAuthScope: string;
   bot: BotProfileRecord;
@@ -1642,7 +1624,77 @@ async function runDeterministicPreScan(input: {
   nowMs: number;
   drivers: BotLookAroundRuntimeDrivers;
   epoch: number;
-}): Promise<PreScanContext> {
+}
+
+async function decisionKey(todoId: string, question: string) {
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify([todoId, question.trim()])));
+  return 'ledger:decision:' + Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function inspectWaitingWork(input: PreScanInput): Promise<BotSuggestionDraft[]> {
+  const { scope, initialAuthScope, epoch, bot, allBots, nowMs, drivers } = input;
+  const current = () => isScopeFenceValid(scope, epoch, initialAuthScope) && canReadActiveChatAndLedger(scope, initialAuthScope);
+  if (!current()) return [];
+  const ledger = useWorkLedger.getState();
+  const live = Object.values(useAcpAgents.getState().sessions);
+  const chief = allBots.find((b) => b.id === BUILTIN_BUTLER_BOT_ID || b.isBuiltin) ?? allBots[0];
+  const cards = ledger.cards.filter((card) => {
+    if (card.done || card.state.stage === 'done' || ['paused', 'canceled'].includes(card.state.waitState)) return false;
+    if (!['waiting_approval', 'waiting_input', 'blocked'].includes(card.state.waitState)
+      && !['in_progress', 'verifying'].includes(card.state.stage)) return false;
+    const assigned = allBots.find((b) =>
+      (b.activeChatThreadId && ledger.sessions.some((s) => s.todoId === card.id && s.runtime === 'pi' && s.nativeSessionId === b.activeChatThreadId
+        && (!s.accountScope || s.accountScope === scope)))
+      || (b.activeAcpSessionKey && live.some((s) => s.linkedTodoId === card.id && s.sessionKey === b.activeAcpSessionKey
+        && (!s.accountScope || s.accountScope === scope))));
+    return (assigned ?? chief)?.id === bot.id;
+  }).sort((a, b) => Number(b.state.waitState === 'waiting_approval') - Number(a.state.waitState === 'waiting_approval') || a.id.localeCompare(b.id));
+
+  const store = useBotLookAround.getState();
+  const open = store.suggestions.filter((s) => s.botId === bot.id && s.status === 'open');
+  const eligible = new Set(cards.map((card) => card.id));
+  for (const old of open) {
+    if (old.dedupeKey.startsWith('ledger:wait:') || (old.dedupeKey.startsWith('look:') && ['work_blocked', 'ready_to_close'].includes(old.kind))
+      || (old.dedupeKey.startsWith('ledger:decision:') && !eligible.has(old.ref?.todoId ?? ''))) {
+      store.markSuggestionStatus(scope, old.id, 'expired', { nowMs });
+    }
+  }
+  const cursorKey = JSON.stringify([scope, bot.id]);
+  const start = cards.findIndex((card) => card.id === lastPatrolledCard.get(cursorKey)) + 1;
+  const drafts: BotSuggestionDraft[] = [];
+  for (let i = 0; i < Math.min(12, cards.length) && drafts.length < MAX_DETERMINISTIC_LEDGER_ITEMS; i += 1) {
+    if (!current()) return [];
+    const card = cards[(start + i) % cards.length];
+    lastPatrolledCard.set(cursorKey, card.id);
+    const facts = await drivers.readWorkPatrolFacts(card.id, scope).catch(() => null);
+    if (!current()) return [];
+    const verified = !!facts?.acceptance.length && facts.acceptance.every((criterion) => criterion.status === 'passed');
+    const decision = verified && card.state.waitState === 'none' ? null : facts?.decision;
+    const question = decision && !containsAnySecret(decision.question) ? sanitizeLine(decision.question, SUGGESTION_LIMITS.why) : '';
+    const reason = decision?.reason && !containsAnySecret(decision.reason) ? safeUntrustedText(decision.reason, 100) : '';
+    const body = question ? sanitizeLine([question, reason].filter(Boolean).join(' '), SUGGESTION_LIMITS.why) : '';
+    let key: string | null = null;
+    if (question && decision) {
+      key = await decisionKey(card.id, decision.question);
+      if (!current()) return [];
+    }
+    for (const old of open) {
+      if ((facts?.historyStatus === 'read' || verified) && old.dedupeKey.startsWith('ledger:decision:')
+        && old.ref?.todoId === card.id && old.dedupeKey !== key) {
+        store.markSuggestionStatus(scope, old.id, 'expired', { nowMs });
+      }
+    }
+    if (key && decision) drafts.push({
+      dedupeKey: key, source: 'look_around', kind: 'work_blocked', severity: 'high',
+      title: sanitizeLine(question, SUGGESTION_LIMITS.title), why: body,
+      ask: t('agent.bots.upNext.reviewPatrolDecision', { title: safeUntrustedText(card.title, 80), question }),
+      ref: { todoId: card.id, sessionKey: decision.sessionId },
+    });
+  }
+  return drafts;
+}
+
+async function runDeterministicPreScan(input: PreScanInput): Promise<PreScanContext> {
   const { scope, initialAuthScope, bot, allBots, setting, nowMs, drivers, epoch } = input;
   const ctx: PreScanContext = {
     radarLines: [],
@@ -1653,6 +1705,7 @@ async function runDeterministicPreScan(input: {
     suggestionsAdded: 0,
     highSeverityAdded: 0,
     firstHighSuggestionTitle: null,
+    newDecisions: [],
     vetosEnqueued: 0,
     firstVetoTitle: null,
     firstVetoDelaySeconds: null,
@@ -1680,11 +1733,12 @@ async function runDeterministicPreScan(input: {
       const tag = candidate.provider === 'ado' ? 'ADO' : 'GitHub';
       const statusPart = candidate.anomaly ? `[${candidate.anomaly}]` : `[${candidate.relation}]`;
       if (ctx.radarLines.length < 20 && (decision.actionable || candidate.anomaly !== null)) {
+        const url = isSafeSuggestionLinkUrl(candidate.webUrl) && !containsAnySecret(candidate.webUrl) ? candidate.webUrl : '';
         ctx.radarLines.push(
           `[${tag}] ${safeUntrustedText(candidate.projectOrRepo, 80)} ${safeUntrustedText(
             candidate.displayRef,
             24,
-          )} ${statusPart}: ${safeUntrustedText(candidate.title, 120)}`,
+          )} ${statusPart}: ${safeUntrustedText(candidate.title, 120)} ${url}`.trim(),
         );
       }
       if (!decision.actionable) continue;
@@ -1733,15 +1787,26 @@ async function runDeterministicPreScan(input: {
   }
 
   const local = collectLocalDeterministicSignals(scope, initialAuthScope, bot, allBots);
+  const workDrafts = await inspectWaitingWork(input);
+  if (!isScopeFenceValid(scope, epoch, initialAuthScope)) {
+    ctx.abortedByScopeSwitch = true;
+    return ctx;
+  }
   ctx.gitLines = local.gitLines;
   ctx.unownedWorktreeLines = local.unownedWorktreeLines;
   ctx.chatLines = local.chatLines;
-  ctx.blockedCardLines = local.blockedCardLines;
+  ctx.blockedCardLines = workDrafts.map((item) => item.why);
+  local.drafts.unshift(...workDrafts);
 
   if (local.drafts.length > 0 && isScopeFenceValid(scope, epoch, initialAuthScope)) {
     const { added } = upsertSuggestionsAndCountNew(scope, bot.id, local.drafts, nowMs);
     ctx.suggestionsAdded += added.length;
     for (const item of added) {
+      if (item.dedupeKey.startsWith('ledger:decision:')) {
+        ctx.newDecisions.push(item);
+        ctx.highSeverityAdded += 1;
+        continue;
+      }
       if (item.severity === 'high') {
         ctx.highSeverityAdded += 1;
         if (!ctx.firstHighSuggestionTitle) {
@@ -2040,35 +2105,21 @@ async function executeRunBotLookAround(
         }
 
         if (rawAiText !== null && isScopeFenceValid(scope, epoch, initialAuthScope)) {
-          const parsed = parseLookAroundSuggestionsFromText(rawAiText);
-          if (parsed.suggestions.length > 0) {
-            const aiDrafts: BotSuggestionDraft[] = parsed.suggestions.map((item) => {
-              const titleKey = normalizeSuggestionTitleKey(item.title) || 'item';
-              return {
-                dedupeKey: `look:${bot.id}:${titleKey}`,
-                source: 'look_around',
-                kind: item.kind ?? 'next_step',
-                severity: item.severity ?? 'info',
-                title: item.title,
-                why: item.why,
-                ask: item.ask,
-                ...(item.linkUrl ? { linkUrl: item.linkUrl } : {}),
-                ...(deepWorkspaceRoot ? { workspaceRoot: deepWorkspaceRoot } : {}),
-              };
+          const verified = selectVerifiedRadarSuggestions(rawAiText, drivers.readRemoteRadar().items);
+          for (const { candidate, decision } of verified) {
+            const triaged = await triageSingleRadarCandidateForBot({
+              scope, initialAuthScope, bot, setting: { ...setting, autoVetoEnabled: false },
+              candidate, decision, nowMs, drivers, precheckBudget: { used: 0, max: 0 }, epoch,
             });
-            const { added } = upsertSuggestionsAndCountNew(scope, bot.id, aiDrafts, nowMs);
-            suggestionsAdded += added.length;
-            for (const item of added) {
-              if (item.severity === 'high') {
-                highSeverityAdded += 1;
-                if (!firstHighSuggestionTitle) {
-                  firstHighSuggestionTitle = item.title;
-                }
-              }
+            if (triaged.abortedByScopeSwitch) break;
+            const item = triaged.addedSuggestion;
+            if (!item) continue;
+            suggestionsAdded += 1;
+            summaryLine ??= item.title;
+            if (item.severity === 'high') {
+              highSeverityAdded += 1;
+              firstHighSuggestionTitle ??= item.title;
             }
-          }
-          if (parsed.summaryLine && (!parsed.quiet || suggestionsAdded > 0 || vetosEnqueued > 0)) {
-            summaryLine = parsed.summaryLine;
           }
         }
       } catch (error) {
@@ -2110,6 +2161,34 @@ async function executeRunBotLookAround(
       };
     }
 
+    // Model synthesis can take minutes. Check the original turn again before interrupting the user.
+    let decisionTitle: string | undefined;
+    for (const item of preScan.newDecisions) {
+      if (!isScopeFenceValid(scope, epoch, initialAuthScope)) break;
+      const workId = item.ref!.todoId!;
+      const facts = await drivers.readWorkPatrolFacts(workId, scope).catch(() => null);
+      const decision = facts?.decision;
+      const key = decision && !containsAnySecret(decision.question) ? await decisionKey(workId, decision.question) : null;
+      if (!isScopeFenceValid(scope, epoch, initialAuthScope)) break;
+      const store = useBotLookAround.getState();
+      const current = store.suggestions.find((s) => s.id === item.id);
+      const card = useWorkLedger.getState().cards.find((c) => c.id === workId);
+      const complete = card?.state.waitState === 'none' && !!facts?.acceptance.length
+        && facts.acceptance.every((criterion) => criterion.status === 'passed');
+      if (current?.status !== 'open' || !card || card.done || complete || item.dedupeKey !== key) {
+        if (current?.status === 'open' && (!card || card.done || complete || facts?.historyStatus === 'read')) {
+          store.markSuggestionStatus(scope, item.id, 'expired', { nowMs: drivers.now() });
+        }
+        highSeverityAdded -= 1;
+        suggestionsAdded -= 1;
+        continue;
+      }
+      if (!decisionTitle) {
+        decisionTitle = safeUntrustedText(card.title, 120) || bot.name;
+        firstHighSuggestionTitle = item.why;
+        summaryLine = item.why;
+      }
+    }
     if (!summaryLine && (suggestionsAdded > 0 || vetosEnqueued > 0)) {
       const parts: string[] = [];
       if (suggestionsAdded > 0) parts.push(`${suggestionsAdded} new suggestion(s)`);
@@ -2156,6 +2235,7 @@ async function executeRunBotLookAround(
         bot,
         count: highSeverityAdded,
         firstTitle: firstHighSuggestionTitle,
+        workTitle: decisionTitle,
         nowMs: endedAt,
       });
     }
@@ -2285,6 +2365,17 @@ export async function runBotLookAround(
     };
   }
 
+  if (drivers.isDesktop() && scope === initialAuthScope) {
+    const ledger = useWorkLedger.getState();
+    if (!ledger.hydrated || ledger.lastError) {
+      await ledger.hydrate().catch(() => undefined);
+      const loaded = useWorkLedger.getState();
+      if (!loaded.hydrated || loaded.loading || loaded.lastError || !isScopeFenceValid(scope, epoch, initialAuthScope)) {
+        return { ran: false, refused: 'ledger_unavailable', suggestionsAdded: 0, vetosEnqueued: 0,
+          summaryLine: null, error: null, engineNote: null, autoPaused: false };
+      }
+    }
+  }
   const runKey = `${scope}\u0000${bot.id}`;
   if (inFlightLookAroundRuns.has(runKey)) {
     return {

@@ -22,6 +22,8 @@ import {
   type HostDynamicToolProvider,
 } from './dynamicToolRegistry';
 import { buildUiLanguageInstruction, t } from '../i18n';
+import type { ButlerPstackEntry } from '../lib/botProfiles';
+import { workContextPathKey } from '../lib/workContext';
 
 export type CodexPermissionPreset = 'ask' | 'auto' | 'full';
 
@@ -156,6 +158,17 @@ export class AppServerController {
 
   get currentCatalog(): CodexCatalog | undefined {
     return this.catalog;
+  }
+
+  get bundledPstackEntry(): ButlerPstackEntry | undefined {
+    const root = this.client?.processInfo?.managedSkillRoots.map(workContextPathKey)
+      .find((path) => path.endsWith('/pstack/skills'));
+    if (!root || !this.catalog) return undefined;
+    const bundled = this.catalog.skills.filter((skill) => /^[a-z0-9_-]+$/i.test(skill.name)
+      && workContextPathKey(skill.path) === workContextPathKey(`${root}/${skill.name}/SKILL.md`));
+    const entry = bundled.find((skill) => skill.name === 'poteto-mode');
+    return entry && { path: entry.path, enabled: entry.enabled,
+      disabledSkills: bundled.filter((skill) => !skill.enabled).map((skill) => skill.name).sort() };
   }
 
   get currentWorkspaceRoot(): string | undefined {
@@ -449,7 +462,12 @@ export class AppServerController {
   }
 
   async setSkillEnabled(path: string, enabled: boolean): Promise<boolean> {
-    const response = await this.requireClient().request('skills/config/write', { path, enabled });
+    const client = this.requireClient();
+    const response = await client.request('skills/config/write', { path, enabled });
+    if (this.catalog && client === this.client) {
+      this.catalog = { ...this.catalog, skills: this.catalog.skills.map((skill) =>
+        skill.path === path ? { ...skill, enabled: response.effectiveEnabled } : skill) };
+    }
     return response.effectiveEnabled;
   }
 

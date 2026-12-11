@@ -1120,6 +1120,87 @@ fn resolve_pi_bridge_script(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Err("Pi App-Server 桥接脚本缺失；请重新构建或重新安装 RocketX".to_string())
 }
 
+fn pstack_resource_base(resource_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(base) = resource_dir.filter(|dir| dir.join("pstack/skills").is_dir()) {
+        return Some(base.to_path_buf());
+    }
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+    (cfg!(debug_assertions) && source.join("pstack/skills").is_dir()).then_some(source)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BundledPstackEntry {
+    path: String,
+    disabled_skills: Vec<String>,
+}
+
+fn pi_skill_key(path: &Path) -> String {
+    let key = host_path(path).replace('\\', "/");
+    if cfg!(windows) {
+        key.to_lowercase()
+    } else {
+        key
+    }
+}
+
+fn enabled_bundled_pstack_entry(
+    base: &Path,
+    disabled_file: &Path,
+) -> Result<Option<BundledPstackEntry>, String> {
+    let root = base
+        .canonicalize()
+        .map_err(|e| e.to_string())?
+        .join("pstack")
+        .join("skills");
+    let entry = root.join("poteto-mode").join("SKILL.md");
+    if !entry.is_file() || entry.canonicalize().map_err(|e| e.to_string())? != entry {
+        return Ok(None);
+    }
+    let disabled: HashSet<String> = match std::fs::read(disabled_file) {
+        Ok(raw) => serde_json::from_slice(&raw).map_err(|e| e.to_string())?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
+        Err(e) => return Err(e.to_string()),
+    };
+    if disabled.contains(&pi_skill_key(&entry)) {
+        return Ok(None);
+    }
+    let mut disabled_skills = Vec::new();
+    if !disabled.is_empty() {
+        for child in root.read_dir().map_err(|e| e.to_string())? {
+            let child = child.map_err(|e| e.to_string())?;
+            let file = child.path().join("SKILL.md");
+            if disabled.contains(&pi_skill_key(&file)) && file.is_file() {
+                disabled_skills.push(child.file_name().to_string_lossy().into_owned());
+            }
+        }
+        disabled_skills.sort();
+    }
+    Ok(Some(BundledPstackEntry {
+        path: host_path(&entry),
+        disabled_skills,
+    }))
+}
+
+#[tauri::command]
+pub fn resolve_bundled_pstack_entry(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+) -> Result<Option<BundledPstackEntry>, String> {
+    if webview.label() != "main" {
+        return Err("仅主窗口可以查询管家技能入口".to_string());
+    }
+    let Some(base) = pstack_resource_base(app.path().resource_dir().ok().as_deref()) else {
+        return Ok(None);
+    };
+    let disabled_file = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("pi/agent/rocketx-disabled-skills.json");
+    enabled_bundled_pstack_entry(&base, &disabled_file)
+}
+
 fn resolve_pi_skill_roots(app: &tauri::AppHandle) -> Result<Vec<String>, String> {
     let mut found = Vec::new();
     let mut push_if_dir = |candidate: PathBuf| {
@@ -1133,7 +1214,8 @@ fn resolve_pi_skill_roots(app: &tauri::AppHandle) -> Result<Vec<String>, String>
         }
     };
 
-    if let Ok(resource_dir) = app.path().resource_dir() {
+    let resource_dir = app.path().resource_dir().ok();
+    if let Some(resource_dir) = &resource_dir {
         push_if_dir(resource_dir.join("codex-skills"));
         push_if_dir(resource_dir.join("rocketx-core-skills"));
     }
@@ -1166,6 +1248,9 @@ fn resolve_pi_skill_roots(app: &tauri::AppHandle) -> Result<Vec<String>, String>
     }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     push_if_dir(manifest_dir.join("resources").join("codex-skills"));
+    if let Some(base) = pstack_resource_base(resource_dir.as_deref()) {
+        push_if_dir(base.join("pstack/skills"));
+    }
     if let Some(repo_root) = manifest_dir
         .parent()
         .and_then(Path::parent)
@@ -2747,6 +2832,51 @@ pub fn shutdown_all_pi_processes(app: &tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_pstack_entry_uses_only_the_bundle_and_its_own_disabled_paths() {
+        let base = std::env::temp_dir().join(format!("rocketx-pstack-{}", uuid::Uuid::new_v4()));
+        let skills = base.join("pstack/skills");
+        let entry = skills.join("poteto-mode/SKILL.md");
+        let leaf = skills.join("ketchup/SKILL.md");
+        let disabled = base.join("rocketx-disabled-skills.json");
+        std::fs::create_dir_all(&skills).unwrap();
+        assert!(enabled_bundled_pstack_entry(&base, &disabled)
+            .unwrap()
+            .is_none());
+        for file in [&entry, &leaf] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "fixture").unwrap();
+        }
+        let found = enabled_bundled_pstack_entry(&base, &disabled)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.path, host_path(&entry.canonicalize().unwrap()));
+        assert!(found.disabled_skills.is_empty());
+        let leaf_keys = [
+            pi_skill_key(&leaf),
+            pi_skill_key(&base.join(".agents/skills/poteto-mode/SKILL.md")),
+        ];
+        std::fs::write(&disabled, serde_json::to_vec(&leaf_keys).unwrap()).unwrap();
+        assert_eq!(
+            enabled_bundled_pstack_entry(&base, &disabled)
+                .unwrap()
+                .unwrap()
+                .disabled_skills,
+            ["ketchup"]
+        );
+        std::fs::write(
+            &disabled,
+            serde_json::to_vec(&[pi_skill_key(&entry)]).unwrap(),
+        )
+        .unwrap();
+        assert!(enabled_bundled_pstack_entry(&base, &disabled)
+            .unwrap()
+            .is_none());
+        std::fs::write(&disabled, "invalid").unwrap();
+        assert!(enabled_bundled_pstack_entry(&base, &disabled).is_err());
+        std::fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn node_version_compatibility_enforces_pi_minimum() {

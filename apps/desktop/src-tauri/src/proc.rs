@@ -1297,7 +1297,7 @@ fn bundled_codex_skill_roots(app: &tauri::AppHandle) -> Result<Vec<PathBuf>, Str
         .path()
         .resource_dir()
         .map_err(|error| format!("无法定位 RocketX Skill 资源目录：{error}"))?;
-    ["codex-skills", "rocketx-core-skills"]
+    ["codex-skills", "rocketx-core-skills", "pstack/skills"]
         .into_iter()
         .map(|directory| {
             let root = resource_dir.join(directory);

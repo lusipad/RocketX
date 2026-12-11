@@ -1084,6 +1084,10 @@ export async function readPiConfig(): Promise<PiConfigView> {
   return invoke<PiConfigView>('pi_config_read');
 }
 
+export async function resolveBundledPstackEntry(): Promise<{ path: string; disabledSkills: string[] } | null> {
+  return invoke('resolve_bundled_pstack_entry');
+}
+
 export async function writePiConfig(input: PiConfigWriteInput): Promise<PiConfigView> {
   return invoke<PiConfigView>('pi_config_write', { input });
 }

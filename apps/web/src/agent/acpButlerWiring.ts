@@ -2,6 +2,7 @@ import { agentDeviceId } from './device';
 import { registerAcpHostBridge, type AcpSessionLedgerSyncInput } from './acp/acpHostBridge';
 import {
   emitWorkerMailboxCallback,
+  bundledPstackForAcp,
   lookupWorkerOrigin,
   type WorkerCallbackKind,
 } from './botOrchestrationRuntime';
@@ -12,6 +13,8 @@ import {
   useButlerMemory,
 } from '../stores/butlerMemory';
 import { useWorkLedger } from '../stores/workLedger';
+import { BUILTIN_BUTLER_BOT_ID, buildButlerPstackPolicy } from '../lib/botProfiles';
+import { useBotProfiles } from '../stores/botProfiles';
 
 const PRESERVED_SNAPSHOT_KEYS = [
   'provider',
@@ -192,7 +195,7 @@ export async function syncAcpSessionToLedger(session: AcpSessionLedgerSyncInput)
     todoId: resolvedTodoId,
     visibility,
     runtime: 'acp',
-    origin: 'rocketx_managed',
+    origin: existingLedgerSession?.origin ?? 'rocketx_managed',
     nativeSessionId,
     sourceScope: session.sourceScope,
     title: `${session.agentName}: ${session.title}`,
@@ -235,6 +238,15 @@ export function installAcpButlerWiring(): void {
   wired = true;
   registerAcpHostBridge({
     resolveAccountScope: resolveButlerAccountScope,
+    butlerMethodForSession: (sessionKey, accountScope) => {
+      const ownsSession = () => {
+        const profiles = useBotProfiles.getState();
+        return profiles.accountScope === accountScope && profiles.bots.some((bot) =>
+          bot.id === BUILTIN_BUTLER_BOT_ID && bot.engineKind === 'acp' && bot.activeAcpSessionKey === sessionKey);
+      };
+      if (!ownsSession()) return undefined;
+      return bundledPstackForAcp(accountScope).then((entry) => entry && ownsSession() ? buildButlerPstackPolicy(entry) : undefined);
+    },
     syncSessionToLedger: syncAcpSessionToLedger,
     findOriginalWorkTodoId: (input) => {
       const match = useWorkLedger.getState().sessions.find(

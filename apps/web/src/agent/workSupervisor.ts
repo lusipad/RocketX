@@ -6,11 +6,45 @@ import type {
 import { workContextPathKey } from '../lib/workContext';
 import { isNativeHostAction, isNativeHostSession, isNativeHostWork } from '../lib/nativeWorkOwnership';
 import { evaluateEventDispatchDecision, verifyExternalEventAgainstLiveState } from './workCoordinator';
+import { checkSessionDispatchEligibility } from './sessionAdapter';
 
-export function actionStopReason(card: NativeWorkCard, action: NativeDispatchActionRecord, now: number): string | null {
+type FollowupSnapshot = Pick<NativeWorkLedgerSnapshot, 'cards' | 'sessions' | 'evidences'>;
+
+function idleFollowupSession(card: NativeWorkCard, state: FollowupSnapshot) {
+  const linked = state.sessions.filter((s) => s.todoId === card.id);
+  if (linked.some((s) => ['running', 'waiting_input', 'waiting_approval'].includes(s.runtimeStatus))) return;
+  const controllable = linked.filter((s) => s.controlMode === 'controllable');
+  const target = controllable.length === 1 ? controllable[0] : undefined;
+  if (target?.runtimeStatus === 'idle' && target.workspaceRoot.trim()
+    && checkSessionDispatchEligibility(target, card.state.visibility, 'session_prompt').allowed) {
+    return target;
+  }
+}
+
+function outstandingFailedChecks(card: NativeWorkCard, state: FollowupSnapshot): NativeWorkLedgerSnapshot['evidences'] {
+  if (card.state.autonomyMode !== 'autonomous' || card.state.waitState !== 'none' || !card.state.nextStep?.trim()
+    || !['in_progress', 'verifying'].includes(card.state.stage)) return [];
+  const remaining = new Set(card.state.acceptance);
+  const checks = state.evidences.filter((e) => e.todoId === card.id && !e.stale
+    && (e.kind === 'test_run' || e.kind === 'ci_build')
+    && e.requirementsVersion === card.state.requirementsVersion && e.contentVersion === (card.state.contentVersion ?? 0))
+    .sort((a, b) => b.verifiedAt - a.verifiedAt || Number(b.passed) - Number(a.passed));
+  return checks.filter((check) => {
+    let newestForCriterion = false;
+    for (const criterion of check.criterionIds ?? []) {
+      if (remaining.delete(criterion)) newestForCriterion = true;
+    }
+    return newestForCriterion && !check.passed;
+  });
+}
+
+const evidenceFollowupKey = (card: NativeWorkCard, id: string) =>
+  `followup:${card.id}:v${card.state.requirementsVersion}:evidence:${card.state.contentVersion ?? 0}:${id}`;
+
+export function actionStopReason(card: NativeWorkCard, action: NativeDispatchActionRecord, now: number, snapshot?: FollowupSnapshot): string | null {
   if (action.state !== 'prepared') return t('agent.workSup.notPrepared');
   if ((card.state.requirementsVersion ?? 0) <= 0) return t('agent.workSup.notEnrolled');
-  let spec: { requirementsVersion?: number; contentVersion?: number } = {};
+  let spec: { requirementsVersion?: number; contentVersion?: number; automatic?: boolean; sourceEvidenceId?: string; followupNextStep?: string | null } = {};
   try { spec = JSON.parse(action.specJson); } catch { /* 无版本的旧动作需重新提出。 */ }
   if (spec.requirementsVersion !== card.state.requirementsVersion) return t('agent.workSup.reqChanged');
   if (spec.contentVersion !== (card.state.contentVersion ?? 0)) return t('agent.workSup.contentChanged');
@@ -19,6 +53,16 @@ export function actionStopReason(card: NativeWorkCard, action: NativeDispatchAct
   if (card.state.waitState === 'canceled' || card.state.stage === 'done') return t('agent.workSup.ended');
   if (card.state.revokedAt != null && action.createdAt <= card.state.revokedAt) return t('agent.workSup.revoked');
   if (card.state.deadlineAt != null && now >= card.state.deadlineAt) return t('agent.workSup.deadlineReached');
+  if (action.actionKind === 'session_prompt' && spec.automatic && action.idempotencyKey?.startsWith('followup:')) {
+    if (!snapshot || card.state.autonomyMode !== 'autonomous' || !['none', 'waiting_external'].includes(card.state.waitState)
+      || (card.state.nextCheckAt != null && card.state.nextCheckAt > now)
+      || (spec.followupNextStep !== undefined && spec.followupNextStep !== (card.state.nextStep ?? null))
+      || card.state.dependsOn.some((id) => !snapshot.cards.some((c) => c.id === id && c.state.stage === 'done'))
+      || !action.sessionId || idleFollowupSession(card, snapshot)?.id !== action.sessionId
+      || (spec.sourceEvidenceId && !outstandingFailedChecks(card, snapshot).some((check) => check.id === spec.sourceEvidenceId))) {
+      return t('agent.workSup.followupChanged');
+    }
+  }
   return null;
 }
 
@@ -182,7 +226,7 @@ export function createWorkSupervisor(ports: SupervisorPorts) {
     for (const card of ports.snapshot().cards) {
       if (stopped || isNativeHostWork(card.id, ports.snapshot().sessions)
         || (card.state.requirementsVersion ?? 0) <= 0 || card.state.stage === 'done'
-        || ['paused', 'canceled'].includes(card.state.waitState)) continue;
+        || ['paused', 'canceled', 'waiting_approval', 'waiting_input', 'blocked'].includes(card.state.waitState)) continue;
       const exhausted = card.state.autoTurnsUsed >= card.state.maxAutoTurns || card.state.consecutiveFailures >= 2;
       const deadline = card.state.deadlineAt != null && now >= card.state.deadlineAt;
       if (deadline || (exhausted && !ports.snapshot().actions.some((a) => a.todoId === card.id && activeAction(a)))) {
@@ -204,23 +248,33 @@ export function createWorkSupervisor(ports: SupervisorPorts) {
       }
       const due = card.state.nextCheckAt != null && card.state.nextCheckAt <= now;
       const dependencyReady = card.state.dependsOn.length > 0 && card.state.waitState === 'waiting_external';
-      if ((!due && !dependencyReady) || ['waiting_approval', 'waiting_input', 'blocked'].includes(card.state.waitState)
-        || state.actions.some((a) => a.todoId === card.id && activeAction(a))) continue;
+      if (state.actions.some((a) => a.todoId === card.id && activeAction(a))) continue;
+      const session = idleFollowupSession(card, state);
+      const failedCheck = session && card.state.nextCheckAt == null && !dependencyReady ? outstandingFailedChecks(card, state)
+        .find((check) => (!check.sessionId || check.sessionId === session.id)
+          && !state.actions.some((a) => a.idempotencyKey === evidenceFollowupKey(card, check.id))) : undefined;
+      if (!due && !dependencyReady && !failedCheck) continue;
+      if (!session && state.sessions.some((s) => s.todoId === card.id)) continue;
       if (card.state.autonomyMode !== 'autonomous') {
         await ports.updateCard(card.id, { waitState: 'waiting_input', waitReason: t('agent.workSup.reviewDueConfirm'), nextCheckAt: null });
         continue;
       }
-      const session = state.sessions.find((s) => s.todoId === card.id && s.controlMode === 'controllable');
       const trigger = due ? `time:${card.state.nextCheckAt}` : `dependency:${card.state.dependsOn.map((id) => `${id}:${state.cards.find((c) => c.id === id)?.state.updatedAt}`).sort().join(',')}`;
+      const idempotencyKey = failedCheck ? evidenceFollowupKey(card, failedCheck.id) : `followup:${card.id}:v${card.state.requirementsVersion}:${trigger}`;
+      const followup = t('agent.workSup.followupSpec', { goal: card.state.goal ?? '', acceptance: card.state.acceptance.join(t('agent.common.semicolonSep')), nextStep: card.state.nextStep || t('agent.workSup.defaultNextStep') });
       await ports.prepare({ todoId: card.id, sessionId: session?.id, actionKind: session ? 'session_prompt' : 'session_create',
-        idempotencyKey: `followup:${card.id}:v${card.state.requirementsVersion}:${trigger}`,
+        idempotencyKey,
         requireConfirmation: !session,
         specJson: JSON.stringify({ requirementsVersion: card.state.requirementsVersion, contentVersion: card.state.contentVersion ?? 0,
-          workspaceRoot: session?.workspaceRoot, automatic: true,
-          specText: t('agent.workSup.followupSpec', { goal: card.state.goal ?? '', acceptance: card.state.acceptance.join(t('agent.common.semicolonSep')), nextStep: card.state.nextStep || t('agent.workSup.defaultNextStep') }) }),
+          workspaceRoot: session?.workspaceRoot, automatic: true, followupNextStep: card.state.nextStep ?? null,
+          ...(failedCheck ? { sourceEvidenceId: failedCheck.id } : {}),
+          specText: failedCheck ? followup + '\n' + t('agent.workSup.checkFailedEvidence', { id: failedCheck.id, title: failedCheck.title }) : followup }),
       });
-      await ports.updateCard(card.id, { nextCheckAt: null, waitState: session ? 'none' : 'waiting_approval',
-        waitReason: session ? null : t('agent.workSup.needSessionAndDir') });
+      const current = ports.snapshot().cards.find((c) => c.id === card.id);
+      if (!failedCheck && current?.state.waitState === card.state.waitState && current.state.nextCheckAt === card.state.nextCheckAt) {
+        await ports.updateCard(card.id, { nextCheckAt: null, waitState: session ? 'none' : 'waiting_approval',
+          waitReason: session ? null : t('agent.workSup.needSessionAndDir') });
+      }
     }
     for (const event of [...ports.snapshot().events].sort((a, b) => a.occurredAt - b.occurredAt)) {
       if (stopped) return;
@@ -232,7 +286,7 @@ export function createWorkSupervisor(ports: SupervisorPorts) {
       if (isNativeHostAction(action) || isNativeHostWork(action.todoId, ports.snapshot().sessions)
         || ports.snapshot().sessions.some((session) => session.id === action.sessionId && isNativeHostSession(session))) continue;
       const card = ports.snapshot().cards.find((c) => c.id === action.todoId);
-      const reason = card ? actionStopReason(card, action, now) : t('agent.workSup.workMissing');
+      const reason = card ? actionStopReason(card, action, now, ports.snapshot()) : t('agent.workSup.workMissing');
       if (reason) {
         await ports.transition({ id: action.id, state: 'canceled', expectedState: 'prepared', errorMessage: reason });
         continue;

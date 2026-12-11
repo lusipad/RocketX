@@ -173,6 +173,63 @@ test('等待复查和依赖完成唤醒只生成同身份的一次检查，未�
   assert.ok(h.current.actions.every((a) => a.todoId !== 'todo'));
 });
 
+test('复查到期仍以原会话回执为准；忙碌、等人和中断不会派单或消耗复查', async () => {
+  const h = supervisorHarness(snapshot([card('work', { nextCheckAt: 90 })]));
+  const session = { id: 'session', todoId: 'work', workspaceRoot: '/repo',
+    controlMode: 'controllable', runtimeStatus: 'running' } as NativeWorkLedgerSnapshot['sessions'][number];
+  h.current.sessions = [session];
+  for (const status of ['running', 'waiting_approval', 'waiting_input', 'interrupted', 'unknown'] as const) {
+    session.runtimeStatus = status;
+    await h.supervisor.tick();
+    assert.deepEqual(h.dispatched, [], status);
+    assert.equal(h.current.actions.length, 0, status);
+    assert.equal(h.current.cards[0].state.nextCheckAt, 90);
+  }
+  session.runtimeStatus = 'idle';
+  await h.supervisor.tick(); await h.supervisor.tick();
+  assert.deepEqual(h.dispatched, ['action-0']);
+});
+
+test('无定时复查时，只用本版失败的验收记录唤醒同一空闲会话一次', async () => {
+  const work = card('work', { nextStep: '检查退出码', acceptance: ['测试通过', 'CI通过'] });
+  const h = supervisorHarness(snapshot([work]));
+  h.current.sessions = [{ id: 'session', todoId: 'work', workspaceRoot: '/repo',
+    controlMode: 'controllable', runtimeStatus: 'idle' } as NativeWorkLedgerSnapshot['sessions'][number]];
+  const check = { id: 'result', todoId: 'work', sessionId: 'session', kind: 'test_run', title: '安装检查',
+    passed: false, stale: false, criterionIds: ['测试通过'], requirementsVersion: 1, contentVersion: 1,
+    verifiedAt: 42 } as NativeWorkLedgerSnapshot['evidences'][number];
+  for (const ev of [[], [{ ...check, kind: 'agent_report' as const }], [{ ...check, stale: true }],
+    [{ ...check, contentVersion: 0 }], [{ ...check, criterionIds: ['无关条件'] }],
+    [check, { ...check, id: 'later', passed: true, verifiedAt: 43 }]]) {
+    h.current.evidences = ev;
+    await h.supervisor.tick();
+    assert.equal(h.current.actions.length, 0);
+  }
+  const otherPassed = { ...check, id: 'other', passed: true, verifiedAt: 43, criterionIds: ['CI通过'] };
+  h.current.evidences = [check, otherPassed];
+  work.state.visibility = 'private';
+  h.current.sessions[0].visibility = 'room_shared';
+  await h.supervisor.tick();
+  assert.equal(h.current.actions.length, 0);
+  h.current.sessions[0].visibility = 'private';
+  work.state.waitState = 'waiting_approval';
+  work.state.autoTurnsUsed = work.state.maxAutoTurns;
+  await h.supervisor.tick();
+  assert.equal(h.current.actions.length, 0);
+  assert.equal(work.state.waitState, 'waiting_approval');
+  work.state.autoTurnsUsed = 0;
+  work.state.waitState = 'none';
+  await h.supervisor.tick(); await h.supervisor.tick();
+  assert.deepEqual(h.dispatched, ['action-0']);
+  assert.equal(h.current.actions[0].sessionId, 'session');
+  assert.equal(JSON.parse(h.current.actions[0].specJson).sourceEvidenceId, 'result');
+  h.current.actions[0].state = 'prepared';
+  h.current.evidences.push({ ...check, id: 'passed', passed: true, verifiedAt: 44 });
+  await h.supervisor.tick();
+  assert.equal(h.current.actions[0].state, 'canceled');
+  assert.deepEqual(h.dispatched, ['action-0']);
+});
+
 test('排队时改口或取消的旧动作被取消，停止后不再派发', async () => {
   const h = supervisorHarness(snapshot([card('work-1', { requirementsVersion: 2 })]));
   h.current.actions = [action()];

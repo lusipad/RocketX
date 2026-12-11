@@ -64,6 +64,7 @@ import { MUTED_TRIAGE_SCOPE_TAG } from '../../apps/web/src/lib/workIntelligence'
 import { useButlerMemory } from '../../apps/web/src/stores/butlerMemory';
 import {
   applyWorkMethodChoice,
+  authorizedFollowupMethod,
   authorizeWorkMethodAsRoutine,
   createWorkFromSavedMethod,
   pauseWorkMethodRoutine,
@@ -535,6 +536,17 @@ test('从一次纠正到可试用工作方法再到授权例行：只改这次�
     0,
     '复用工作方法必须在新版本重新取证，绝不复制旧证据',
   );
+  const trigger = { kind: 'event', eventType: 'work_card_blocked' } as const;
+  assert.throws(() => authorizeWorkMethodAsRoutine(trialChoice.routine.id, { trigger }), /先手动复用并验证一次/);
+  await assert.rejects(createWorkFromSavedMethod(trialChoice.routine.id, '未指定群', '新反馈', { projectKey: 'RocketX' }), /原适用群/);
+  await recordVerifiedClientRetestEvidence({
+    workId: nextCard.id, clientPlatform: 'desktop', releaseVersion: 'v0.56.0',
+    checkName: '通知投递复测', outcome: 'passed', passedCount: 4, failedCount: 0,
+    sourceKind: 'external_report', sourceRef: 'qa-v0560', sourceUrl: 'https://qa.corp/reports/v0560',
+    requirementsVersion: nextCard.state.requirementsVersion, contentVersion: nextCard.state.contentVersion,
+    criterionIds: ['桌面端复测通过'],
+  });
+  await useWorkLedger.getState().updateCard(nextCard.id, { stage: 'done' });
 
   // 负例：偏好/例行授权严禁扩大允许动作范围（例如擅自加入 merge_pr）！
   assert.throws(
@@ -552,10 +564,29 @@ test('从一次纠正到可试用工作方法再到授权例行：只改这次�
   });
   assert.equal(authorized.enabled, true);
   assert.equal(authorized.workTemplate?.lifecycleState, 'authorized_routine');
+  const laterCard = await useWorkLedger.getState().createCard({
+    title: '再查一次升级反馈', goal: '跟进新版本反馈', acceptance: ['桌面端复测通过'],
+    projectKey: 'RocketX', rid: 'release-feedback-room', enroll: true,
+  });
+  const lookup = () => authorizedFollowupMethod(laterCard, 'D:/RocketX');
+  assert.match(lookup()?.steps ?? '', /先看桌面端复测/);
+  assert.equal(lookup()?.id, authorized.id);
+  assert.equal(authorizedFollowupMethod({ ...laterCard, rid: 'other' }, 'D:/RocketX'), null);
+  assert.equal(authorizedFollowupMethod({ ...laterCard, state: { ...laterCard.state, boundaries: ['只读调查'] } }, 'D:/RocketX'), null);
+  const narrowed = { ...authorized, id: 'second-approved-method', workspaceRoot: 'D:/RocketX' };
+  useRoutines.getState().addRoutine(narrowed);
+  assert.equal(lookup(), null, '两种已授权方法都适用时不能猜选');
+  assert.equal(authorizedFollowupMethod(laterCard, 'D:/another')?.id, authorized.id);
+  useRoutines.getState().removeRoutine(narrowed.id);
+  useRoutines.getState().hydrate();
+  assert.equal(lookup()?.id, authorized.id, '重启后可使用经试跑验收并授权的方法');
+  await useWorkLedger.getState().updateCard(nextCard.id, { rework: true });
+  assert.equal(lookup(), null, '试跑成果发生变化后，旧证据不能继续支持自动复用');
 
   const paused = pauseWorkMethodRoutine(authorized.id);
   assert.equal(paused.enabled, false);
   assert.equal(paused.workTemplate?.lifecycleState, 'paused');
+  assert.equal(lookup(), null);
 
   const revoked = revokeWorkMethodRoutine(authorized.id);
   assert.equal(revoked.enabled, false);

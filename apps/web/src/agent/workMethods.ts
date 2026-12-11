@@ -1,6 +1,7 @@
 import { t } from '../i18n';
 import { evaluateCardCompletionGate } from './workCoordinator';
 import { createWorkAccountGuard } from './workAccountGuard';
+import { workContextPathKey } from '../lib/workContext';
 import type { NativeWorkCard, NativeWorkEvidence } from '../platform/desktopCommands';
 import { validateMemoryNoSecrets } from '../stores/butlerMemory';
 import {
@@ -32,10 +33,10 @@ export interface WorkMethodProposal {
 const DEFAULT_ALLOWED_ACTIONS = ['read_connected_sources', 'report_to_origin_thread'] as const;
 
 function sanitizeAllowedActions(raw?: readonly string[]): string[] {
-  const clean = (raw ?? [])
+  const clean = (raw ?? DEFAULT_ALLOWED_ACTIONS)
     .map((item) => item.trim())
     .filter(Boolean);
-  return clean.length > 0 ? [...new Set(clean)] : [...DEFAULT_ALLOWED_ACTIONS];
+  return [...new Set(clean)];
 }
 
 /**
@@ -53,8 +54,7 @@ export function proposeWorkMethodFromCorrection(input: {
   const projectKey = card.state.projectKey ?? card.adoProject ?? null;
   const roomId = input.roomId !== undefined ? input.roomId : card.rid ?? null;
   const allowedActions = sanitizeAllowedActions(input.allowedActions);
-  const validTitles = evidences
-    .filter((e) => e.todoId === card.id && e.passed && !e.stale && !['agent_report', 'manual_note'].includes(e.kind))
+  const validTitles = evaluateCardCompletionGate(card, evidences).validEvidences
     .map((e) => e.title)
     .slice(0, 4);
 
@@ -106,6 +106,9 @@ export function buildVerifiedWorkMethod(
   if (![draft.name, draft.inputs, draft.steps, draft.failureHandling].every((v) => v.trim())) {
     throw new Error(t('agent.workMethods.fieldsRequired'));
   }
+  if (card.rid && draft.roomId !== undefined && card.rid !== draft.roomId) {
+    throw new Error('来自群内工作的方法必须保留原适用群。');
+  }
   const allowedActions = sanitizeAllowedActions(draft.allowedActions);
   const method: ReusableWorkMethod = {
     sourceWorkId: card.id,
@@ -114,7 +117,7 @@ export function buildVerifiedWorkMethod(
     roomId: draft.roomId !== undefined ? draft.roomId : card.rid ?? null,
     allowedActions,
     lifecycleState: 'trial',
-    trialRunsCompleted: 0,
+    appliedWorkIds: [],
     authorizedAt: null,
     revokedAt: null,
     inputs: draft.inputs.trim(),
@@ -205,8 +208,11 @@ export async function createWorkFromSavedMethod(
   if (method.projectKey && method.projectKey !== context.projectKey) {
     throw new Error(t('agent.workMethods.wrongProject'));
   }
-  if (method.roomId && context.roomId && method.roomId !== context.roomId) {
+  if (method.roomId && method.roomId !== context.roomId) {
     throw new Error('该方法限定在原适用群内复用，不能跨群套用。');
+  }
+  if (routine.workspaceRoot && workContextPathKey(routine.workspaceRoot) !== workContextPathKey(context.workspaceRoot ?? '')) {
+    throw new Error('该方法限定在原工作目录内复用。');
   }
   if (!title.trim() || !inputs.trim()) throw new Error(t('agent.workMethods.newWorkRequired'));
   const text = `${title}\n${inputs}`;
@@ -236,19 +242,53 @@ export async function createWorkFromSavedMethod(
   });
   guard.assertCurrent();
 
-  // Record manual trial completion count on the method so it can be explicitly authorized later.
-  const nextTrials = (method.trialRunsCompleted ?? 0) + 1;
-  useRoutines.getState().addRoutine({
-    ...routine,
-    updatedAt: Date.now(),
-    workTemplate: {
-      ...method,
-      lifecycleState: method.lifecycleState ?? 'trial',
-      trialRunsCompleted: nextTrials,
-    },
-  });
+  // Link the work only. A receipt from its own completion gate determines whether the trial succeeded.
+  const current = useRoutines.getState().routines.find((item) => item.id === routineId);
+  if (current?.workTemplate && current.workTemplate.accountScope === guard.scope) {
+    useRoutines.getState().addRoutine({
+      ...current, updatedAt: Date.now(),
+      workTemplate: { ...current.workTemplate, appliedWorkIds: [...(current.workTemplate.appliedWorkIds ?? []), created.id] },
+    });
+  }
 
   return created;
+}
+
+function hasSameEntries(left: string[], right: string[]): boolean {
+  const entries = new Set(left);
+  return entries.size === new Set(right).size && right.every((entry) => entries.has(entry));
+}
+
+export function hasVerifiedWorkMethodTrial(method: ReusableWorkMethod, cards: NativeWorkCard[], evidences: NativeWorkEvidence[]): boolean {
+  return cards.some((card) => card.id !== method.sourceWorkId && card.done && method.appliedWorkIds?.includes(card.id)
+    && (!method.projectKey || method.projectKey === card.state.projectKey)
+    && (!method.roomId || method.roomId === card.rid)
+    && method.acceptance.length > 0 && method.acceptance.every((entry) => card.state.acceptance.includes(entry))
+    && hasSameEntries(method.boundaries, card.state.boundaries)
+    && evaluateCardCompletionGate(card, evidences).canMarkDone);
+}
+
+/** Return advisory instructions for this review only. The supervisor owns all dispatch authority. */
+export function authorizedFollowupMethod(card: NativeWorkCard, workspaceRoot: string) {
+  const guard = createWorkAccountGuard();
+  if (!guard.isCurrent() || !card.state.acceptance.length) return null;
+  const { cards, evidences } = useWorkLedger.getState();
+  const scoped = useRoutines.getState().routines.filter((routine) => routine.workTemplate?.accountScope === guard.scope);
+  const bound = scoped.filter((routine) => routine.workTemplate?.appliedWorkIds?.includes(card.id));
+  const matches = (bound.length ? bound : scoped).filter((routine) => {
+    const method = routine.workTemplate!;
+    if (!routine.enabled || method.lifecycleState !== 'authorized_routine' || !method.authorizedAt || method.revokedAt
+      || routine.trigger?.kind !== 'event' || routine.trigger.eventType !== 'work_card_blocked' || routine.trigger.filter) return false;
+    if ((method.roomId ?? null) !== (card.rid ?? null) || method.projectKey !== card.state.projectKey) return false;
+    if (routine.workspaceRoot && workContextPathKey(routine.workspaceRoot) !== workContextPathKey(workspaceRoot)) return false;
+    if (!bound.length && !method.projectKey && !method.roomId && !routine.workspaceRoot) return false;
+    return hasSameEntries(method.acceptance, card.state.acceptance) && hasSameEntries(method.boundaries, card.state.boundaries)
+      && hasVerifiedWorkMethodTrial(method, cards, evidences);
+  });
+  if (matches.length !== 1) return null;
+  const { id, name, workTemplate } = matches[0];
+  return { id, name, steps: workTemplate!.steps, failureHandling: workTemplate!.failureHandling,
+    allowedActions: [...(workTemplate!.allowedActions ?? [])] };
 }
 
 /**
@@ -273,7 +313,8 @@ export function authorizeWorkMethodAsRoutine(
   if (method.lifecycleState === 'revoked') {
     throw new Error('已撤回的工作方法不能重新启用，请基于新的验证结果重新建立。');
   }
-  if ((method.trialRunsCompleted ?? 0) < 1) {
+  const { cards, evidences } = useWorkLedger.getState();
+  if (!hasVerifiedWorkMethodTrial(method, cards, evidences)) {
     throw new Error('请先手动复用并验证一次该方法，确认稳定后再授权为例行自动触发。');
   }
   const declared = new Set(sanitizeAllowedActions(method.allowedActions));

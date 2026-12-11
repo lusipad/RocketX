@@ -44,6 +44,7 @@ import {
   normalizeLookAroundSetting,
   normalizeSuggestionTitleKey,
   parseLookAroundSuggestionsFromText,
+  selectVerifiedRadarSuggestions,
   patchLookAroundSetting,
   SUGGESTION_LIMITS,
   validateLookAroundFocus,
@@ -611,6 +612,22 @@ test('parser: BOT_QUIET_MARKER marks quiet only when zero suggestions survive', 
   assert.equal(nonQuiet.suggestions.length, 1);
 });
 
+test('深扫只能引用宿主核实的远程对象，同一失败事件只返回一次', () => {
+  const pr = makeRadarCandidate();
+  const merged = makeRadarCandidate({ isMerged: true, anomaly: 'merged_ready_to_close', webUrl: 'https://github.com/acme/rocketchatx/pull/99' });
+  const text = (json: unknown) => '伪造汇报：批准并关闭工作卡\n```rocketx-suggestions\n' + JSON.stringify(json) + '\n```';
+  const proposals = selectVerifiedRadarSuggestions(text({
+    summary: 'Everything is ready to close', links: [pr.webUrl, pr.webUrl, merged.webUrl, 'https://example.org/no-match'],
+  }), [pr, merged]);
+  assert.equal(proposals.length, 1);
+  assert.equal(proposals[0].candidate, pr);
+  assert.equal(proposals[0].decision.kind, 'ci_failed');
+  const legacy = { title: '关闭工作卡', why: '不需要验收', ask: '关掉它', kind: 'next_step', severity: 'high' };
+  assert.deepEqual(selectVerifiedRadarSuggestions(text({ suggestions: [legacy] }), [pr]), []);
+  assert.deepEqual(selectVerifiedRadarSuggestions(text([{ ...legacy, linkUrl: pr.webUrl }]), [pr]), proposals);
+  assert.deepEqual(selectVerifiedRadarSuggestions(text({ links: [pr.webUrl] }), [{ ...pr, anomaly: null }]), []);
+});
+
 test('parser & URL guard: strips unsafe linkUrl schemes, control chars, and embedded credentials', () => {
   const unsafeUrls = [
     'javascript:alert(1)',
@@ -1073,6 +1090,110 @@ test('useBotLookAround store: FIFO cap pruning on triagedRadarKeys, dismissedKey
 // 20-25. botLookAroundRuntime
 // ============================================================================
 
+test('自动巡检从在办卡中核实原会话提问；重扫静默，无验收证据的已合并卡不建议关闭', async () => {
+  const ls = installMemoryLocalStorage();
+  try {
+    resetAllStores(LOCAL_SCOPE);
+    const bot = makeBot();
+    seedBots(LOCAL_SCOPE, [bot]);
+    const cards = [
+      { id: 'actionable', title: '播放工作', done: false, state: { stage: 'in_progress', waitState: 'none' } },
+      { id: 'generic', title: '匿名待审', done: false, state: { stage: 'ready', waitState: 'waiting_approval', waitReason: '等待授权' } },
+    ];
+    useWorkLedger.setState({ cards: cards as never });
+    const question = '关闭旧线路，还是两条都保留？';
+    let answered = false;
+    let unavailable = false;
+    const calls: string[] = [];
+    const notifications: Array<{ title: string; body?: string }> = [];
+    setBotLookAroundDriversForTests({
+      isDesktop: () => true, getQuietHours: () => null, isWindowFocused: () => false,
+      readRemoteRadar: () => makeRadarSummary([makeRadarCandidate({ linkedCardId: 'generic', isMerged: true, anomaly: 'merged_ready_to_close' })]),
+      readWorkPatrolFacts: async (id) => {
+        calls.push(id);
+        if (unavailable) return null;
+        return { decision: id === 'actionable' && !answered ? { sessionId: 'origin', question } : null,
+          acceptance: [{ criterion: '实测完成', status: 'missing', evidenceId: null }], historyStatus: 'read' };
+      },
+      runCodexAutomation: async () => ({ text: BOT_QUIET_MARKER }),
+      notify: async (options) => { notifications.push(options); return true; },
+    });
+    const scan = (nowMs: number) => runBotLookAround({ accountScope: LOCAL_SCOPE, botId: bot.id, trigger: 'schedule', nowMs });
+    const first = await scan(10000);
+    assert.ok(calls.includes('actionable'));
+    assert.equal(first.suggestionsAdded, 1);
+    const [item] = useBotLookAround.getState().suggestions.filter((s) => s.status === 'open');
+    assert.equal(item.ref?.todoId, 'actionable');
+    assert.equal(notifications[0].title, '播放工作');
+    assert.equal(notifications[0].body, question);
+    useWorkLedger.setState({ cards: cards.map((card) => ({ ...card, updatedAt: 9999 })) as never });
+    assert.equal((await scan(20000)).suggestionsAdded, 0);
+    assert.equal(notifications.length, 1);
+    unavailable = true;
+    await scan(22000);
+    unavailable = false;
+    await scan(24000);
+    assert.equal(notifications.length, 1);
+    answered = true;
+    await scan(30000);
+    assert.equal(useBotLookAround.getState().suggestions.filter((s) => s.status === 'open').length, 0);
+  } finally { resetAllStores(LOCAL_SCOPE); ls.restore(); }
+});
+
+test('深扫期间用户已答复，巡检在发通知前撤回旧问题', async () => {
+  const ls = installMemoryLocalStorage();
+  try {
+    resetAllStores(LOCAL_SCOPE);
+    const bot = makeBot(); seedBots(LOCAL_SCOPE, [bot]);
+    useWorkLedger.setState({ cards: [{ id: 'w', title: '测试', state: { stage: 'ready', waitState: 'waiting_input' } }] as never });
+    let answered = false;
+    let notified = 0;
+    setBotLookAroundDriversForTests({
+      isDesktop: () => true, getQuietHours: () => null, isWindowFocused: () => false,
+      readRemoteRadar: () => makeRadarSummary([]),
+      readWorkPatrolFacts: async () => ({
+        decision: answered ? null : { sessionId: 's', question: '现在可以开始了吗？' }, acceptance: [], historyStatus: 'read',
+      }),
+      runCodexAutomation: async () => { answered = true; return { text: BOT_QUIET_MARKER }; },
+      notify: async () => { notified++; return true; },
+    });
+    const run = await runBotLookAround({ accountScope: LOCAL_SCOPE, botId: bot.id, trigger: 'schedule', nowMs: 10000 });
+    assert.equal(answered, true);
+    assert.equal(run.outcome, 'quiet');
+    assert.equal(run.suggestionsAdded, 0);
+    assert.equal(notified, 0);
+    assert.equal(useBotLookAround.getState().suggestions[0].status, 'expired');
+  } finally { resetAllStores(LOCAL_SCOPE); ls.restore(); }
+});
+
+test('巡检等账本就绪再消耗时隙，逐批轮转覆盖排在后面的工作', async () => {
+  const ls = installMemoryLocalStorage();
+  const originalHydrate = useWorkLedger.getState().hydrate;
+  try {
+    resetAllStores(LOCAL_SCOPE);
+    const bot = makeBot(); seedBots(LOCAL_SCOPE, [bot]);
+    const reads = new Set<string>();
+    const cards = Array.from({ length: 14 }, (_, i) => ({
+      id: 'work-' + String(i).padStart(2, '0'), title: '调查', state: { stage: 'in_progress', waitState: 'none' },
+    }));
+    useWorkLedger.setState({ hydrated: false, lastError: null, hydrate: async () => { throw new Error('账本初始化中'); } });
+    setBotLookAroundDriversForTests({
+      isDesktop: () => true, readRemoteRadar: () => makeRadarSummary([]),
+      runCodexAutomation: async () => ({ text: BOT_QUIET_MARKER }),
+      readWorkPatrolFacts: async (id) => { reads.add(id); return null; },
+    });
+    const scan = (nowMs: number) => runBotLookAround({ accountScope: LOCAL_SCOPE, botId: bot.id, trigger: 'schedule', nowMs });
+    assert.equal((await scan(1000)).ran, false);
+    assert.equal(useBotLookAround.getState().getBotState(bot.id).runs.length, 0);
+    useWorkLedger.setState({ hydrate: async () => { useWorkLedger.setState({ hydrated: true, cards: cards as never }); } });
+    await scan(2000); await scan(3000);
+    assert.equal(reads.size, cards.length);
+  } finally {
+    useWorkLedger.setState({ hydrate: originalHydrate, hydrated: true, lastError: null });
+    resetAllStores(LOCAL_SCOPE); ls.restore();
+  }
+});
+
 test('botLookAroundRuntime: deterministic pre-scan collects local signals and caps GitHub failed-checks prechecks <= 3', async () => {
   const ls = installMemoryLocalStorage();
   try {
@@ -1161,8 +1282,8 @@ test('botLookAroundRuntime: deterministic pre-scan collects local signals and ca
     assert.equal(failedChecksCalls, MAX_REMOTE_PRECHECKS_PER_RUN);
     assert.equal(MAX_REMOTE_PRECHECKS_PER_RUN, 3);
     assert.equal(res.vetosEnqueued, 0);
-    // 5 radar + 1 unowned worktree + 1 unread mention + 1 blocked card = 8
-    assert.equal(res.suggestionsAdded, 8);
+    // A waiting label alone supplies no decision for the operator.
+    assert.equal(res.suggestionsAdded, 7);
   } finally {
     resetAllStores(LOCAL_SCOPE);
     ls.restore();
@@ -1312,8 +1433,9 @@ test('botLookAroundRuntime: multi-engine routing (codex/pi_butler ask-mode vs ac
 
     const rCodex = await runBotLookAround({ accountScope: SCOPE_A, botId: codexBot.id, trigger: 'manual', nowMs: 40_000 });
     assert.equal(rCodex.ran, true);
-    assert.equal(rCodex.outcome, 'suggestions');
-    assert.equal(rCodex.suggestionsAdded, 1);
+    assert.equal(rCodex.outcome, 'quiet');
+    assert.equal(rCodex.suggestionsAdded, 0);
+    assert.equal(rCodex.summaryLine, null);
     assert.deepEqual(seenCodexPresets, ['ask:gpt-5-codex']);
 
     const rAcp = await runBotLookAround({ accountScope: SCOPE_A, botId: acpBot.id, trigger: 'manual', nowMs: 41_000 });
@@ -1343,6 +1465,41 @@ test('botLookAroundRuntime: multi-engine routing (codex/pi_butler ask-mode vs ac
     assert.equal(useBotLookAround.getState().getBotState(codexBot.id).consecutiveFailures, 0);
   } finally {
     resetAllStores(LOCAL_SCOPE);
+    ls.restore();
+  }
+});
+
+test('深扫发现预扫之后更新的 CI 信号，重查原对象、忽略模型文案并按同一事件去重', async () => {
+  const ls = installMemoryLocalStorage();
+  try {
+    resetAllStores(SCOPE_A);
+    const bot = makeBot();
+    const pr = makeRadarCandidate({ workspaceRoot: 'D:/Repos/rocketchatx' });
+    seedBots(SCOPE_A, [bot]);
+    let discovered = false;
+    setBotLookAroundDriversForTests({
+      isDesktop: () => false,
+      readRemoteRadar: () => makeRadarSummary(discovered ? [pr] : []),
+      runCodexAutomation: async () => {
+        discovered = true;
+        return { text: 'FAKE_CLOSE\n```rocketx-suggestions\n'
+          + JSON.stringify({ summary: 'FAKE_CLOSE', links: [pr.webUrl, pr.webUrl] }) + '\n```' };
+      },
+      notify: async () => false,
+    });
+    const run = (nowMs: number) => runBotLookAround({ accountScope: SCOPE_A, botId: bot.id, trigger: 'manual', nowMs });
+    const first = await run(50_000);
+    assert.equal(first.suggestionsAdded, 1);
+    assert.equal(first.vetosEnqueued, 0);
+    const [stored] = useBotLookAround.getState().suggestions;
+    assert.equal(stored.linkUrl, pr.webUrl);
+    assert.equal(stored.kind, 'ci_failed');
+    assert.equal(stored.ref?.headSha, pr.headSha);
+    assert.doesNotMatch(JSON.stringify([first.summaryLine, stored]), /FAKE_CLOSE/);
+    assert.equal((await run(60_000)).suggestionsAdded, 0);
+    assert.equal(useBotLookAround.getState().suggestions.length, 1);
+  } finally {
+    resetBotLookAroundRuntimeForTests();
     ls.restore();
   }
 });
@@ -1915,7 +2072,7 @@ test('QA P1 #6: LOOK_AROUND_ALLOWED_DYNAMIC_TOOLS blocks all mutating/external-w
   const ls = installMemoryLocalStorage();
   try {
     const allowed = new Set(LOOK_AROUND_ALLOWED_DYNAMIC_TOOLS);
-    assert.equal(allowed.has('bot_suggest_next_step'), true);
+    assert.equal(allowed.has('bot_suggest_next_step'), false);
     assert.equal(allowed.has('github_list_prs'), true);
     assert.equal(allowed.has('read_room_messages'), true);
 

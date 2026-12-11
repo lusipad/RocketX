@@ -19,6 +19,7 @@ import { agentDeviceId } from '../agent/device';
 import { getAcpHostBridge } from '../agent/acp/acpHostBridge';
 import { matchesAcpWorkSession } from '../agent/sessionAdapter';
 import { workContextPathKey } from '../lib/workContext';
+import { visibleButlerPrompt } from '../lib/botProfiles';
 import { LOCAL_ACCOUNT_OWNER } from '../lib/accountScope';
 import { isTauriRuntime } from '../lib/http';
 import {
@@ -1270,7 +1271,7 @@ export const useAcpAgents = create<AcpAgentsState>((set, get) => {
           preloadedMessages = history.map((msg) => ({
             id: msg.id,
             role: msg.role === 'user' ? 'user' : 'assistant',
-            text: msg.text,
+            text: msg.role === 'user' ? visibleButlerPrompt(msg.text) : msg.text,
             timestamp: msg.timestamp,
           }));
         } catch {
@@ -1335,6 +1336,17 @@ export const useAcpAgents = create<AcpAgentsState>((set, get) => {
         }
       }
       if (accountScope !== resolveButlerAccountScope()) throw new Error(t('agent.acp.error.accountSwitchedNotSent'));
+      const visibleText = visibleButlerPrompt(trimmed);
+      const policyRequest = visibleText === trimmed ? getAcpHostBridge().butlerMethodForSession?.(sessionKey, accountScope) : undefined;
+      if (policyRequest) {
+        const policy = await policyRequest;
+        if (accountScope !== resolveButlerAccountScope() || controllers.get(sessionKey) !== controller) {
+          throw new Error(t('agent.acp.error.accountSwitchedNotSent'));
+        }
+        const current = get().sessions[sessionKey];
+        if (current?.status === 'running' || current?.status === 'waiting_approval') throw new Error(t('agent.acp.error.sessionBusy'));
+        if (policy) promptText = `${policy}\n\n${promptText}`;
+      }
 
       const userMsgId = `u:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`;
       updateSession(sessionKey, (prev) => ({
@@ -1348,7 +1360,7 @@ export const useAcpAgents = create<AcpAgentsState>((set, get) => {
           {
             id: userMsgId,
             role: 'user',
-            text: trimmed,
+            text: visibleText,
             timestamp: Date.now(),
           },
         ],

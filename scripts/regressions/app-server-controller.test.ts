@@ -25,7 +25,7 @@ class FakeTransport implements CodexTransport {
   starts = 0;
   stops = 0;
 
-  constructor(private readonly runtimeWorkspaceRoot?: string) {}
+  constructor(private readonly runtimeWorkspaceRoot?: string, readonly managedSkillRoots = ['D:/rocketx-skills']) {}
 
   async start(handlers: Parameters<CodexTransport['start']>[0]) {
     this.starts += 1;
@@ -34,7 +34,7 @@ class FakeTransport implements CodexTransport {
       processId: 'controller-test',
       version: CODEX_APP_SERVER_VERSION,
       runtimeSource: 'bundled' as const,
-      managedSkillRoots: ['D:/rocketx-skills'],
+      managedSkillRoots: this.managedSkillRoots,
       ...(this.runtimeWorkspaceRoot ? { runtimeWorkspaceRoot: this.runtimeWorkspaceRoot } : {}),
     };
   }
@@ -87,6 +87,7 @@ async function connectController(
   catalogFailures = new Set<string>(),
   requestedWorkspaceRoot = 'D:/workspace',
   runtimeWorkspaceRoot = requestedWorkspaceRoot,
+  skills: Array<{ name: string; path: string; scope: string; enabled: boolean }> = [],
 ): Promise<void> {
   const connecting = controller.connect('session-1', requestedWorkspaceRoot);
   await answerLatest(transport, 'initialize', {
@@ -96,7 +97,7 @@ async function connectController(
     platformOs: 'windows',
   });
   const rootsRequest = await answerLatest(transport, 'skills/extraRoots/set', {});
-  assert.deepEqual(rootsRequest.params, { extraRoots: ['D:/rocketx-skills'] });
+  assert.deepEqual(rootsRequest.params, { extraRoots: transport.managedSkillRoots });
   await tick();
   const requiredResponses: Record<string, unknown> = {
     'model/list': { data: [MODEL], nextCursor: null },
@@ -107,7 +108,7 @@ async function connectController(
       ],
       nextCursor: null,
     },
-    'skills/list': { data: [{ cwd: runtimeWorkspaceRoot, skills: [], errors: [] }] },
+    'skills/list': { data: [{ cwd: runtimeWorkspaceRoot, skills, errors: [] }] },
   };
   const optionalResponses: Record<string, unknown> = {
     'app/list': { data: [], nextCursor: null },
@@ -156,6 +157,28 @@ test('三档权限精确映射 Codex permission profile，不发送旧 sandbox �
     approvalPolicy: 'never',
     approvalsReviewer: 'user',
   });
+});
+
+test('pstack 只信任受管根中的入口并遵守运行时停用回执', async () => {
+  const root = 'D:/RocketX/pstack/skills';
+  const path = root + '/poteto-mode/SKILL.md';
+  const transport = new FakeTransport(undefined, [root]);
+  const controller = new AppServerController({ transportFactory: () => transport });
+  try {
+    await connectController(controller, transport, new Set(), 'D:/workspace', 'D:/workspace', [
+      { name: 'poteto-mode', path: 'D:/workspace/pstack/skills/poteto-mode/SKILL.md', scope: 'system', enabled: true },
+      { name: 'poteto-mode', path, scope: 'user', enabled: true },
+      { name: 'ketchup', path: root + '/ketchup/SKILL.md', scope: 'system', enabled: false },
+      { name: 'bro', path: 'D:/other/bro/SKILL.md', scope: 'user', enabled: false },
+    ]);
+    assert.equal(controller.bundledPstackEntry?.path, path);
+    assert.deepEqual(controller.bundledPstackEntry?.disabledSkills, ['ketchup']);
+    const disabled = controller.setSkillEnabled(path, false);
+    await answerLatest(transport, 'skills/config/write', { effectiveEnabled: false });
+    await disabled;
+    assert.equal(controller.bundledPstackEntry?.enabled, false);
+    assert.equal(controller.bundledPstackEntry?.path, path);
+  } finally { await controller.stop(); }
 });
 
 test('projectless 任务使用桌面端返回的真实本地目录，不把波浪号传给 Codex', async () => {
@@ -223,6 +246,7 @@ test('新任务先启用原生 Memory，再更新设置和开始 Turn', async ()
       'create_work_card',
       'list_work_cards',
       'update_work_card',
+      'continue_work_verification',
       'record_work_evidence',
       'verify_work_ci_evidence',
       'verify_work_github_check_evidence',

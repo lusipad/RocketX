@@ -84,6 +84,7 @@ import {
 } from './scheduledTaskBridge';
 import { evaluateCardCompletionGate } from './workCoordinator';
 import { renderDispatchSpec } from './dispatchSpec';
+import { readBoundWorkConversation } from './workPatrolFacts';
 import { buildSpecialistPlan, synthesizeDelegationSummary } from './chiefOfStaff';
 import {
   butlerBrowserInspect,
@@ -286,6 +287,19 @@ export const ROCKETX_DYNAMIC_TOOLS: DynamicToolSpec[] = [
         expectedContentVersion: { type: 'integer', minimum: 0, get description() { return t('agent.hostTools.tool.update_work_card.expectedContentVersion'); } },
       },
       required: ['todoId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    type: 'function',
+    name: 'continue_work_verification',
+    get description() { return t('agent.hostTools.tool.continue_work_verification'); },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        criterion: { type: 'string', get description() { return t('agent.hostTools.tool.continue_work_verification.criterion'); } },
+      },
+      required: ['criterion'],
       additionalProperties: false,
     },
   },
@@ -1408,6 +1422,31 @@ export async function executeRocketxDynamicTool(params: unknown): Promise<Dynami
         requirementsVersion: updated.state.requirementsVersion ?? 0, contentVersion: updated.state.contentVersion ?? 0,
         completionGate: evaluateCardCompletionGate(updated, useWorkLedger.getState().evidences) });
     }
+    if (tool === 'continue_work_verification') {
+      const assertAccount = captureWorkLedgerAccount();
+      const criterion = requiredString(args, 'criterion');
+      const threadId = requiredString(request, 'threadId');
+      const ledger = useWorkLedger.getState();
+      const bindings = ledger.sessions.filter((session) => session.runtime === 'pi' && session.nativeSessionId === threadId);
+      const workIds = new Set(bindings.map((session) => session.todoId));
+      const binding = workIds.size === 1 ? bindings.find((session) => session.controlMode !== 'readonly') : undefined;
+      const card = binding ? ledger.cards.find((item) => item.id === binding.todoId) : undefined;
+      if (!card || !card.state.goal?.trim() || !card.state.acceptance.length) {
+        throw new Error(t('agent.hostTools.verificationNeedsLinkedWork'));
+      }
+      if (card.state.waitState === 'paused' || card.state.waitState === 'canceled') {
+        throw new Error(t('agent.hostTools.verificationWorkInactive'));
+      }
+      const added = !card.state.acceptance.includes(criterion);
+      const updated = added ? await ledger.updateCard(card.id, {
+        acceptance: [...card.state.acceptance, criterion],
+        stage: 'verifying',
+        expectedRequirementsVersion: card.state.requirementsVersion ?? 0,
+        expectedContentVersion: card.state.contentVersion ?? 0,
+      }) : card;
+      assertAccount();
+      return response({ card: updated, added, completionGate: evaluateCardCompletionGate(updated, useWorkLedger.getState().evidences) });
+    }
     if (tool === 'record_work_evidence') {
       const todoId = requiredString(args, 'todoId');
       const claimedKind = requiredString(args, 'kind');
@@ -2063,14 +2102,29 @@ export async function executeRocketxDynamicTool(params: unknown): Promise<Dynami
       const todoId = optionalString(args, 'todoId');
       const messageLimit = Math.min(
         20,
-        Math.max(1, typeof args.messageLimit === 'number' && Number.isInteger(args.messageLimit) ? args.messageLimit : 6),
+        Math.max(1, typeof args.messageLimit === 'number' && Number.isInteger(args.messageLimit) ? args.messageLimit : 12),
       );
-      const sessions = Object.values(useAcpAgents.getState().sessions);
-      const target = sessionKey
-        ? useAcpAgents.getState().sessions[sessionKey]
-        : todoId
-          ? sessions.find((s) => s.linkedTodoId === todoId)
-          : sessions[0];
+      const scope = resolveButlerAccountScope();
+      const ledger = useWorkLedger.getState();
+      const keyedRecord = sessionKey ? ledger.sessions.find((s) => s.id === sessionKey) : undefined;
+      const workId = todoId || keyedRecord?.todoId;
+      let target;
+      if (workId) {
+        const source = await readBoundWorkConversation(workId, scope, sessionKey, messageLimit);
+        if (source.kind === 'unavailable') throw new Error(source.message);
+        if (source.kind === 'ambiguous') return response({ status: 'select_session', linkedTodoId: workId, sessions: source.sessions }, false);
+        if (source.kind === 'history') {
+          const recentMessages = source.messages.map((m) => ({ role: m.role,
+            text: containsAnySecret(m.text) ? t('agent.safety.redacted') : m.text.slice(0, 1600), timestamp: m.timestamp }));
+          return response({ sessionKey: source.record.id, linkedTodoId: workId, provider: source.provider, source: 'original_session_history',
+            status: recentMessages.length ? 'history_read' : 'history_empty', recentMessages,
+            ...(recentMessages.length ? {} : { message: t('agent.hostTools.acpHistoryEmpty') }) }, recentMessages.length > 0);
+        }
+        target = source.session;
+      } else if (!keyedRecord) {
+        target = Object.values(useAcpAgents.getState().sessions).find((s) => (!sessionKey || sessionKey === s.sessionKey)
+          && (!s.accountScope || s.accountScope === scope));
+      }
       if (!target) {
         throw new Error(t('agent.hostTools.acpSessionMissing', { sessionKey: sessionKey || todoId || 'any' }));
       }
@@ -2091,7 +2145,6 @@ export async function executeRocketxDynamicTool(params: unknown): Promise<Dynami
           id: m.id,
           role: m.role,
           text: m.text.slice(0, 800),
-          thoughts: m.thoughts ? m.thoughts.slice(0, 300) : undefined,
           at: new Date(m.timestamp).toISOString(),
         })),
         recentToolCalls: target.toolCalls.slice(-10).map((tc) => ({
@@ -2107,7 +2160,7 @@ export async function executeRocketxDynamicTool(params: unknown): Promise<Dynami
           toolTitle: p.toolCall.title ?? '',
           toolKind: p.toolCall.kind ?? '',
           locations: p.toolCall.locations ?? [],
-          rawInput: p.toolCall.rawInput ?? null,
+          ...(!todoId && !keyedRecord ? { rawInput: p.toolCall.rawInput ?? null } : {}),
           options: p.options.map((opt) => ({
             optionId: opt.optionId,
             name: opt.name,

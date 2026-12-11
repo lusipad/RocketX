@@ -36,6 +36,8 @@ pnpm prepare:dsh-runtime
 
 ## Desktop components
 
+RocketX includes [pstack 0.15.51 by Lauren Tan](https://github.com/cursor/plugins/tree/98e32c3e777d25ace5e11f97a2760ec77aad4a1b/pstack), pinned to commit `98e32c3e777d25ace5e11f97a2760ec77aad4a1b`. The complete plugin is in `apps/desktop/src-tauri/resources/pstack/` with its [MIT license](apps/desktop/src-tauri/resources/pstack/LICENSE).
+
 The desktop application uses Tauri and Rust crates including Serde, BLAKE3, Ed25519, encoding_rs, mdns-sd, socket2, keyring, `oar-ocr`, `ort`, and platform integration crates. Exact crate versions and checksums are recorded in `apps/desktop/src-tauri/Cargo.lock`; license metadata is supplied by each crate and its source distribution.
 
 Tauri and most listed Rust ecosystem components use MIT, Apache-2.0, or dual MIT/Apache-2.0 terms. Consumers who redistribute desktop binaries must audit the complete locked dependency graph for their target platform rather than relying only on this summary.

@@ -1835,6 +1835,7 @@ fn main() {
             dsh::dsh_bridge_stop,
             pi::pi_runtime_probe,
             pi::pi_config_read,
+            pi::resolve_bundled_pstack_entry,
             pi::pi_config_write,
             pi::pi_endpoint_probe,
             pi::pi_local_gateways_scan,

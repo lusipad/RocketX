@@ -1,6 +1,7 @@
 import type { ThreadItem } from '../agent/protocol/generated/v2/ThreadItem';
 import type { Turn } from '../agent/protocol/generated/v2/Turn';
 import { t } from '../i18n';
+import { visibleButlerPrompt } from '../lib/botProfiles';
 import {
   extractButlerSources,
   mergeButlerSources,
@@ -132,7 +133,7 @@ export function messagesFromTurns(turns: readonly Turn[]): CodexWorkspaceMessage
     let pendingSources: ButlerSource[] = [];
     for (const item of turn.items) {
       if (item.type === 'userMessage') {
-        const text = item.content.map(textFromUserInput).filter(Boolean).join('\n');
+        const text = visibleButlerPrompt(item.content.map(textFromUserInput).filter(Boolean).join('\n'));
         const attachments = item.content.map(attachmentFromUserInput).filter((entry) => entry !== null);
         if (text || attachments.length > 0) messages.push({ id: item.id, role: 'user', text, attachments });
       } else if (item.type === 'agentMessage' && item.text.trim()) {

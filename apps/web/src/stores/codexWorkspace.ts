@@ -38,7 +38,9 @@ import { createGitCheckpoint } from '../platform/desktopCommands';
 import {
   BUILTIN_BUTLER_BOT_ID,
   buildBotSessionPreamble,
+  buildButlerPstackPolicy,
   type BotHomeSnapshot,
+  type ButlerPstackEntry,
 } from '../lib/botProfiles';
 import { useAgentEnvironments } from './agentEnvironments';
 import { useBotProfiles } from './botProfiles';
@@ -109,6 +111,7 @@ export interface CodexRequestResolution {
 
 export interface CodexThreadState {
   workspaceRoot: string;
+  ownerBotId?: string;
   runtimeSelection?: CodexRuntimeSelection;
   status: CodexWorkspaceStatus;
   error: string | null;
@@ -196,6 +199,7 @@ interface CodexWorkspaceState {
 type ControllerFactory = (options: AppServerControllerOptions) => AppServerController;
 
 let controller: AppServerController | undefined;
+let controllerBotAccountScope: string | undefined;
 let controllerFactory: ControllerFactory = (options) => new AppServerController(options);
 let resumeThreadRequestId = 0;
 let connectRequest: Promise<void> | undefined;
@@ -218,7 +222,9 @@ function recordActiveBotChatThread(threadId: string): void {
   const currentAccountScope = resolveButlerAccountScope();
   if (botState.bots.length === 0 || botState.accountScope !== currentAccountScope) return;
   const activeBot = botState.bots.find((bot) => bot.id === botState.activeBotId);
-  if (!activeBot || activeBot.activeChatThreadId === threadId) return;
+  if (!activeBot) return;
+  setThreadState(threadId, (thread) => ({ ...thread, ownerBotId: activeBot.id }));
+  if (activeBot.activeChatThreadId === threadId) return;
   void botState
     .updateBot(currentAccountScope, {
       botId: activeBot.id,
@@ -244,7 +250,11 @@ async function resolveActiveBotPreambleForTurn(
   const currentAccountScope = resolveButlerAccountScope();
   if (botState.bots.length === 0 || botState.accountScope !== currentAccountScope) return null;
 
-  let targetBot = botState.bots.find((bot) => bot.activeChatThreadId === threadId);
+  const ownerId = useCodexWorkspace.getState().threadStates[threadId]?.ownerBotId;
+  const owner = ownerId
+    ? botState.bots.find((bot) => bot.id === ownerId)
+    : botState.bots.find((bot) => bot.activeChatThreadId === threadId);
+  let targetBot = owner;
   if (!targetBot) {
     const inNonButlerWorkspace = Boolean(
       butlerWorkspaceRoot
@@ -265,16 +275,22 @@ async function resolveActiveBotPreambleForTurn(
   const hasLoadedHome = Boolean(
     home && (home.soulContent.trim().length > 0 || home.memoryContent.trim().length > 0),
   );
-  if (!isCustomBot && !hasLoadedHome) return null;
-  const cacheKey = `${currentAccountScope}:${targetBot.id}:${home?.lastUpdatedAt ?? 0}`;
+  const pstack = owner?.id === BUILTIN_BUTLER_BOT_ID ? currentBundledPstackEntry(currentAccountScope) : undefined;
+  const previous = lastBotPreambleByThread.get(threadId);
+  if (!isCustomBot && !hasLoadedHome && !pstack?.enabled && !previous) return null;
+  const cacheKey = JSON.stringify([currentAccountScope, targetBot.id, home?.lastUpdatedAt ?? 0, pstack]);
   if (lastBotPreambleByThread.get(threadId) === cacheKey) return null;
+  const identity = isCustomBot || hasLoadedHome ? buildBotSessionPreamble({
+    bot: targetBot,
+    soulContent: home?.soulContent ?? null,
+    memoryContent: home?.memoryContent ?? null,
+  }) : '';
+  const preamble = owner?.id === BUILTIN_BUTLER_BOT_ID && (pstack?.enabled || previous)
+    ? buildButlerPstackPolicy(pstack ?? { enabled: false, path: '' }, identity) : identity;
+  if (!preamble) return null;
   return {
     cacheKey,
-    preamble: buildBotSessionPreamble({
-      bot: targetBot,
-      soulContent: home?.soulContent ?? null,
-      memoryContent: home?.memoryContent ?? null,
-    }),
+    preamble,
   };
 }
 
@@ -795,7 +811,13 @@ async function onServerRequest(request: {
   });
 }
 
+export function currentBundledPstackEntry(accountScope: string): ButlerPstackEntry | undefined {
+  if (controllerBotAccountScope !== accountScope || resolveButlerAccountScope() !== accountScope) return undefined;
+  return controller?.bundledPstackEntry;
+}
+
 function makeController(): AppServerController {
+  controllerBotAccountScope = resolveButlerAccountScope();
   const scope = useCodexWorkspace.getState().scope;
   let managedController: AppServerController;
   managedController = controllerFactory({
@@ -895,7 +917,8 @@ async function sendThreadMessageUnsafe(
   const runtimeSelection = threadSelection(thread, state);
   await ensureControllerWorkspace(thread.workspaceRoot || state.workspaceRoot);
   assertCurrentRuntime();
-  if (thread.activeTurnId || thread.status === 'running' || thread.status === 'waiting-input') {
+  const running = thread.activeTurnId || thread.status === 'running' || thread.status === 'waiting-input';
+  if (running) {
     const followUp = modeOverride ?? state.followUpMode;
     if (followUp === 'queue' || imageList.length > 0) {
       setThreadState(threadId, (current) => ({
@@ -904,11 +927,19 @@ async function sendThreadMessageUnsafe(
       }));
       return;
     }
+  }
+  const botPreambleResult = !options?.skipBotPreamble && text ? await resolveActiveBotPreambleForTurn(
+    threadId, text, thread.workspaceRoot || state.workspaceRoot, state.butlerWorkspaceRoot,
+  ) : null;
+  assertCurrentRuntime();
+  const turnText = botPreambleResult ? `${botPreambleResult.preamble}\n\n${text}` : text;
+  if (running) {
     if (!thread.activeTurnId) throw new Error(t('agent.codexWorkspace.turnNotReadyForSteer'));
-    const input: UserInput[] = [{ type: 'text', text, text_elements: [] }];
+    const input: UserInput[] = [{ type: 'text', text: turnText, text_elements: [] }];
     onSubmitted?.();
     await runtime!.steerTurn(threadId, thread.activeTurnId, input);
     assertCurrentRuntime();
+    if (botPreambleResult) lastBotPreambleByThread.set(threadId, botPreambleResult.cacheKey);
     setThreadState(threadId, (current) => ({
       ...current,
       messages: [...current.messages, { id: id('user'), role: 'user', text }],
@@ -922,17 +953,6 @@ async function sendThreadMessageUnsafe(
     materialized = await materializeCodexImages(sessionId, imageList);
     assertCurrentRuntime();
   }
-  let botPreambleResult: { preamble: string; cacheKey: string } | null = null;
-  if (!options?.skipBotPreamble && text) {
-    botPreambleResult = await resolveActiveBotPreambleForTurn(
-      threadId,
-      text,
-      thread.workspaceRoot || state.workspaceRoot,
-      state.butlerWorkspaceRoot,
-    );
-    assertCurrentRuntime();
-  }
-  const turnText = botPreambleResult ? `${botPreambleResult.preamble}\n\n${text}` : text;
   const input: UserInput[] = [
     ...(turnText ? [{ type: 'text' as const, text: turnText, text_elements: [] }] : []),
     ...materialized.paths.map((path) => ({ type: 'localImage' as const, path })),

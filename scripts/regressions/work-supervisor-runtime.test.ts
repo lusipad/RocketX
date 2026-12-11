@@ -2,6 +2,9 @@ import '../../apps/web/src/agent/acpButlerWiring';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { useWorkLedger } from '../../apps/web/src/stores/workLedger';
+import { useRoutines } from '../../apps/web/src/stores/routines';
+import { saveVerifiedWorkAsRoutine, createWorkFromSavedMethod, authorizeWorkMethodAsRoutine } from '../../apps/web/src/agent/workMethods';
+import { evaluateCardCompletionGate } from '../../apps/web/src/agent/workCoordinator';
 import { useTodos } from '../../apps/web/src/stores/todos';
 import { useAuth } from '../../apps/web/src/stores/auth';
 import { useChat } from '../../apps/web/src/stores/chat';
@@ -45,6 +48,61 @@ function event(id: string, at: number): RcMessage {
     u: { _id: 'ado', username: 'ado-bridge' } } as RcMessage;
 }
 
+test('已验证的纠正经验随失败证据送到原会话，重新启动后不重复续办', async () => {
+  await reset();
+  const ledger = useWorkLedger.getState();
+  const projectKey = 'supervisor-replay';
+  const root = 'D:/test/verified-followup';
+  const criterion = '核对本轮产物的版本';
+  const steps = '先读实际产物的版本，再核对验收目标';
+  const evidence = async (id: string, passed: boolean) => {
+    const card = useWorkLedger.getState().cards.find((item) => item.id === id)!;
+    return ledger.addEvidence({ todoId: id, sessionId: null, kind: 'test_run', title: '产物版本核对',
+      passed, headSha: null, workspaceRoot: root, webUrl: null, summary: passed ? '版本相符' : '产物版本仍然偏旧',
+      criterionIds: [criterion], requirementsVersion: card.state.requirementsVersion, contentVersion: card.state.contentVersion });
+  };
+  useRoutines.setState({ routines: [] });
+  const source = await ledger.createCard({ title: '首轮修正', goal: criterion, acceptance: [criterion], projectKey, enroll: true });
+  await evidence(source.id, true);
+  await ledger.updateCard(source.id, { stage: 'done' });
+  const routine = saveVerifiedWorkAsRoutine(source.id, {
+    name: '产物版本复核', inputs: '读取本轮产物', steps, failureHandling: '保留失败回执', allowedActions: ['read_connected_sources'],
+  }, root);
+  const trial = await createWorkFromSavedMethod(routine.id, '第二轮试用', criterion, { projectKey, workspaceRoot: root });
+  const grant = () => authorizeWorkMethodAsRoutine(routine.id, { trigger: { kind: 'event', eventType: 'work_card_blocked' } });
+  assert.throws(grant);
+  await evidence(trial.id, true);
+  await ledger.updateCard(trial.id, { stage: 'done' });
+  grant();
+  const target = await ledger.createCard({ title: '新的发布卡', goal: criterion, acceptance: [criterion], projectKey,
+    nextStep: '核对失败的版本检查', stage: 'in_progress', autonomyMode: 'autonomous', enroll: true });
+  await ledger.upsertSession({ todoId: target.id, runtime: 'acp', origin: 'rocketx_managed', nativeSessionId: 'case-replay-session',
+    workspaceRoot: root, visibility: 'private', title: target.title, environmentId: null, accountScope: null,
+    controlEndpoint: 'acp://replay', controlMode: 'controllable', controlReason: 'owned_live_controller',
+    hostDeviceId: null, writerLeaseOwner: null, writerLeaseExpiresAt: null, runtimeStatus: 'idle',
+    configSnapshotJson: JSON.stringify({agentId:'replay'}), lastEventSeq: 1, lastTurnId: 'original-turn' });
+  const failure = await evidence(target.id, false);
+  const delivered: string[] = [];
+  const restore = setSuperAgentRuntimeDriversForTests({ isDesktop: () => false, discoverLocalSessions: async () => [],
+    sendAcpSessionPrompt: async (input) => { assert.equal(input.sessionId, 'case-replay-session'); delivered.push(input.specText);
+      return { turnMarker: 'verified-followup-receipt', stopReason: 'end_turn' }; } });
+  try {
+    await startSuperAgentBridge();
+    await waitFor(() => useWorkLedger.getState().actions.some((a) => a.todoId === target.id && a.state === 'acknowledged'));
+    const action = useWorkLedger.getState().actions.find((a) => a.todoId === target.id)!;
+    const spec = JSON.parse(action.specJson);
+    assert.equal(spec.sourceEvidenceId, failure.id);
+    assert.equal(spec.followupMethodId, routine.id);
+    assert.ok(delivered[0].includes(steps));
+    assert.ok(delivered[0].includes('read_connected_sources'));
+    assert.equal(evaluateCardCompletionGate(target, useWorkLedger.getState().evidences).canMarkDone, false);
+    stopSuperAgentBridge();
+    await startSuperAgentBridge();
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(delivered.length, 1);
+  } finally { stopSuperAgentBridge(); restore(); useRoutines.setState({ routines: [] }); }
+});
+
 test('后台实际入口恢复 prepared 一次，重启后 acknowledged 不会重复执行', async () => {
   await reset(); let dispatched = 0;
   const restore = setSuperAgentRuntimeDriversForTests({ isDesktop: () => false, discoverLocalSessions: async () => [],
@@ -76,6 +134,33 @@ test('投递后连接异常保留 unknown，重复调用不创建第二轮执行
     assert.equal(useWorkLedger.getState().cards[0].state.waitState, 'waiting_input');
     assert.equal((await executeSuperAgentDispatch({ action })).ok, false);
     assert.equal(dispatched, 1);
+  } finally { restore(); }
+});
+
+test('自动复查在工作区队列中遇到新的审批请求，释放写锁也不会发送', async () => {
+  await reset(); let sent = 0;
+  const ledger = useWorkLedger.getState();
+  const restore = setSuperAgentRuntimeDriversForTests({ isDesktop: () => false,
+    startAcpWorkerTask: async () => ({ sessionId: 'original', sessionKey: 'active', stopReason: 'end_turn' }),
+    sendAcpSessionPrompt: async () => { sent++; return { turnMarker: 'unexpected' }; } });
+  try {
+    const start = await ledger.prepareDispatchAction({ todoId: 'work', actionKind: 'session_create', idempotencyKey: 'context', requireConfirmation: false,
+      specJson: JSON.stringify({ specText: '调查', workspaceRoot: 'D:/frozen', runtime: 'acp', acpAgentId: 'test-agent' }) });
+    const original = (await executeSuperAgentDispatch({ action: start })).session!;
+    const otherWriter = { ...original, id: 'other', todoId: null, nativeSessionId: 'other', runtimeStatus: 'running' as const };
+    useWorkLedger.setState((s) => ({ sessions: [...s.sessions, otherWriter] }));
+    const check = await ledger.prepareDispatchAction({ todoId: 'work', sessionId: original.id, actionKind: 'session_prompt',
+      idempotencyKey: 'followup:work:v1:time:1', requireConfirmation: false,
+      specJson: JSON.stringify({ automatic: true, specText: '根据复查记录核对进展' }) });
+    const queued = executeSuperAgentDispatch({ action: check });
+    await waitFor(() => Boolean(useWorkLedger.getState().actions.find((a) => a.id === check.id)?.errorMessage));
+    await ledger.updateCard('work', { waitState: 'waiting_approval', waitReason: '等待批准运行安装器' });
+    useWorkLedger.setState((s) => ({ sessions: s.sessions.filter((session) => session.id !== otherWriter.id) }));
+    const result = await queued;
+    assert.equal(sent, 0);
+    assert.equal(result.ok, false);
+    assert.equal(useWorkLedger.getState().actions.find((a) => a.id === check.id)?.state, 'canceled');
+    assert.equal(useWorkLedger.getState().cards[0].state.waitReason, '等待批准运行安装器');
   } finally { restore(); }
 });
 

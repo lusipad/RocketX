@@ -58,14 +58,18 @@ import WorkCardPortalExecutionSettings, {
 } from './WorkCardPortalExecutionSettings';
 import WorkCardPortalEvidenceTab from './WorkCardPortalEvidenceTab';
 import WorkCardPortalTimelineTab from './WorkCardPortalTimelineTab';
+import WorkCardPortalWorkspaceGit from './WorkCardPortalWorkspaceGit';
+import WorkCardConversationDecision from './WorkCardConversationDecision';
 import WorkStatusMenu from './WorkStatusMenu';
-import { extractConciseSentences, resolveQuickStatusFromCard } from '../lib/workCardDigest';
+import { extractConciseSentences, resolveQuickStatusFromCard, stripMarkdownToPlain } from '../lib/workCardDigest';
 import { useWorkPanelView } from '../stores/workPanelView';
 import { encodeCompositeKey } from './workSnapshotEquality';
 import { useI18n, type MessageKey } from '../i18n';
 import { formatDateTime } from '../i18n/format';
 
 type PortalTab = 'briefing' | 'sessions' | 'evidence' | 'timeline' | 'report' | 'settings';
+
+const GENERIC_APPROVAL_REASON = /^(?:会话(?:正在)?等待(?:审批|确认|授权)|(?:the )?session (?:is )?(?:waiting|awaiting) (?:for )?approval)[。.]?$/iu;
 
 const SESSION_STATUS_LABELS: Record<NativeWorkSessionRecord['runtimeStatus'], MessageKey> = {
   idle: 'agent.portal.sessionStatus.idle',
@@ -261,6 +265,32 @@ export default function WorkCardPortal({ card, onClose, onSelectWork, layout = '
     : cardSessions.find((session) => session.id === selectedNativeSessionId)
       ?? [...cardSessions].sort((a, b) => b.updatedAt - a.updatedAt)[0] ?? null;
   const primarySessionMeta = primarySession ? parseWorkSessionProviderMeta(primarySession) : null;
+  const importedSession = primarySession?.runtime === 'acp' && primarySessionMeta?.provider !== 'codex'
+    && ['external_discovered', 'native_cli', 'native_desktop'].includes(primarySession.origin);
+  const externalApproval = importedSession && card.state.waitState === 'waiting_approval'
+    && !pendingDecisions.length && !unconfirmedDecisions.length;
+  const liveImportedSession = importedSession && primarySession
+    ? Object.values(acpSessionsMap).find((session) => session.connectionReady
+      && matchesAcpWorkSession(primarySession, session, accountScope))
+    : undefined;
+  const permission = externalApproval && liveImportedSession?.status === 'waiting_approval'
+    ? liveImportedSession.pendingPermissions[0] : undefined;
+  const waitReason = card.state.waitReason?.trim();
+  const permissionDetail = permission?.toolCall.title?.trim() || permission?.reason?.trim();
+  const approvalInBriefing = externalApproval && activeTab === 'briefing';
+  const goalText = importedSession
+    && stripMarkdownToPlain(card.state.goal).toLowerCase() === stripMarkdownToPlain(card.title).toLowerCase()
+    ? '' : card.state.goal;
+  const latestImportedReply = liveImportedSession
+    ? [...liveImportedSession.messages].reverse().find((message) => message.role === 'assistant' && message.text.trim())?.text
+    : undefined;
+  const preview = latestImportedReply || primarySessionMeta?.preview;
+  const previewRepeatsSessionTitle = importedSession && primarySession?.title
+    && stripMarkdownToPlain(preview).toLowerCase() === stripMarkdownToPlain(primarySession.title).toLowerCase();
+  const concisePreview = !previewRepeatsSessionTitle && extractConciseSentences(preview, {
+    maxSentences: 2, maxChars: 140, excludeTitle: importedSession ? card.title : undefined,
+  });
+  const previewSummary = concisePreview || (importedSession ? '' : preview);
   const preparedWork = !primarySession && card.state.stage === 'ready' && card.state.visibility === 'private'
     && card.state.waitState === 'none' && card.state.autonomyMode !== 'readonly' && Boolean(boundWorkspace.trim())
     && !pendingDecisions.length && !unconfirmedDecisions.length;
@@ -316,6 +346,12 @@ export default function WorkCardPortal({ card, onClose, onSelectWork, layout = '
     if (fromSession) return fromSession;
     return workspaceDraft.trim();
   }, [primarySession?.workspaceRoot, workspaceDraft]);
+  const workspaceGit = importedSession && gitSnapshot
+    && workContextPathKey(gitSnapshot.workspaceRoot) === workContextPathKey(primaryWorkspaceRoot) ? gitSnapshot : null;
+  const gitInBriefing = workspaceGit && activeTab === 'briefing';
+  const showNextStep = primarySessionMeta?.provider !== 'codex' && (externalApproval
+    ? Boolean(card.state.nextStep)
+    : !waitReason && (card.state.nextStep || !preparedWork && primarySession?.controlMode !== 'readonly'));
 
   const unboundLocalSessions = useMemo(() => {
     const targetNorm = workContextPathKey(primaryWorkspaceRoot);
@@ -502,10 +538,10 @@ export default function WorkCardPortal({ card, onClose, onSelectWork, layout = '
                 <button type="button" aria-pressed={terminalOpen} title={t('agent.terminal.buttonTitle')} onClick={() => setTerminalOpen((prev) => !prev)} className="inline-flex items-center gap-1 rounded border border-line bg-surface-3 px-2 py-1 text-xs text-ink-2 hover:bg-fill-hover hover:text-ink">
                   <Terminal size={13} aria-hidden="true" /><span>{t('agent.terminal.buttonLabel')}</span>
                 </button>
-                <button type="button" aria-pressed={diffOpen} title={t('agent.diff.buttonTitle')} onClick={() => setDiffOpen((prev) => !prev)} className="inline-flex items-center gap-1 rounded border border-line bg-surface-3 px-2 py-1 text-xs text-ink-2 hover:bg-fill-hover hover:text-ink">
+                {!gitInBriefing && <button type="button" aria-pressed={diffOpen} title={t('agent.diff.buttonTitle')} onClick={() => setDiffOpen((prev) => !prev)} className="inline-flex items-center gap-1 rounded border border-line bg-surface-3 px-2 py-1 text-xs text-ink-2 hover:bg-fill-hover hover:text-ink">
                   <GitCompare size={13} aria-hidden="true" /><span>{t('agent.diff.buttonLabel')}</span>
                   {gitSnapshot && gitSnapshot.dirtyFiles.length > 0 ? <span className="rounded bg-warning/15 px-1 text-xs text-warning">{gitSnapshot.dirtyFiles.length}</span> : null}
-                </button>
+                </button>}
               </>
             ) : null}
             <details ref={moreMenu} className="work-first-detail-more relative" onKeyDown={(event) => {
@@ -545,8 +581,8 @@ export default function WorkCardPortal({ card, onClose, onSelectWork, layout = '
             {!nativePage && <WorkStatusMenu card={card} currentStatus={portalQuickStatus} hasAttention={portalHasAttention} isLiveRunning={canStopExecution} isManualLocked={Boolean(manualOverride)} />}
             {!nativePage && primarySessionMeta?.provider === 'codex' && <span className="rounded bg-fill-2 px-2 py-0.5 text-ink-2">{t('agent.portal.badgeCodexNative')}</span>}
             {!nativePage && primarySessionMeta?.provider !== 'codex' && primarySession?.controlMode === 'readonly' && <span className="rounded bg-fill-2 px-2 py-0.5 text-ink-2">{t('agent.portal.badgeReadonlyOnly')}</span>}
-            {card.state.waitState !== 'none' && <span>{t(WAIT_STATE_LABELS[card.state.waitState] ?? 'agent.portal.waitState.unknown')}</span>}
-            {primarySession && primarySessionMeta?.provider !== 'codex' && <span>{primarySession.controlMode === 'readonly' && primarySession.runtimeStatus === 'unknown' ? t('agent.portal.statusUnconfirmedProgress') : t(SESSION_STATUS_LABELS[primarySession.runtimeStatus] ?? 'agent.portal.sessionStatus.unknown')}</span>}
+            {card.state.waitState !== 'none' && !approvalInBriefing && <span>{t(WAIT_STATE_LABELS[card.state.waitState] ?? 'agent.portal.waitState.unknown')}</span>}
+            {primarySession && primarySessionMeta?.provider !== 'codex' && !approvalInBriefing && <span>{primarySession.controlMode === 'readonly' && primarySession.runtimeStatus === 'unknown' ? t('agent.portal.statusUnconfirmedProgress') : t(SESSION_STATUS_LABELS[primarySession.runtimeStatus] ?? 'agent.portal.sessionStatus.unknown')}</span>}
           </div>
         )}
       </div>
@@ -604,15 +640,22 @@ export default function WorkCardPortal({ card, onClose, onSelectWork, layout = '
           requirements={<details className="native-work-requirements"><summary>{t('agent.portal.workRequirementsSummary')}</summary><div className="mt-2 space-y-2 text-sm text-ink-2"><p className="whitespace-pre-wrap break-words">{card.state.goal || t('agent.portal.noSeparateGoalShort')}</p><button type="button" onClick={() => selectTab('settings')} className="text-xs text-primary hover:underline">{t('agent.portal.editWorkRequirements')}</button></div></details>} /> : activeTab === 'briefing' && (
           <>
             <section className="work-first-detail-overview space-y-4 text-sm leading-relaxed">
-              {primarySessionMeta?.provider !== 'codex' && card.state.waitReason && (
+              {externalApproval && primarySession && primarySessionMeta && (
+                <WorkCardConversationDecision key={encodeCompositeKey([accountScope, card.id, primarySession.id, primarySession.nativeSessionId, primarySession.sourceScope, primarySessionMeta.stepCount, primarySession.lastTurnId])}
+                  session={primarySession} provider={primarySessionMeta.provider} label={primarySessionMeta.label} accountScope={accountScope}
+                  permission={permissionDetail} waitReason={waitReason && !GENERIC_APPROVAL_REASON.test(waitReason) ? waitReason : undefined}
+                  lastLiveTurn={liveImportedSession?.messages.at(-1)} busy={sessionBusyId === primarySession.id}
+                  onOpen={() => void handleOpenOrResumeSession(primarySession)} />
+              )}
+              {!externalApproval && primarySessionMeta?.provider !== 'codex' && card.state.waitReason && (
                 <div className="work-first-detail-next rounded-xl border border-warning/35 bg-warning/8 p-3.5">
                   <h4 className="font-semibold text-warning">{t('agent.portal.currentBlockerHeading')}</h4>
                   <p className="mt-1 whitespace-pre-wrap break-words text-ink">{card.state.waitReason}</p>
                 </div>
               )}
-              {!preparedWork && <div className="work-first-detail-goal">
+              {!preparedWork && (!importedSession || goalText?.trim()) && <div className="work-first-detail-goal">
                 <h4 className="font-semibold text-ink">{t('agent.portal.workGoalHeading')}</h4>
-                <p className="mt-1.5 whitespace-pre-wrap break-words text-ink-2">{card.state.goal || t('agent.portal.noSeparateGoalFull')}</p>
+                <p className="mt-1.5 whitespace-pre-wrap break-words text-ink-2">{goalText || t('agent.portal.noSeparateGoalFull')}</p>
               </div>}
               {pendingDecisions.length > 0 && <section aria-label={t('agent.portal.pendingDecisionsAria')} className="rounded-xl border border-warning/30 bg-warning/5 p-3.5">
                 <h4 className="font-semibold text-ink">{t('agent.portal.pendingDecisionsCount', { count: pendingDecisions.length })}</h4>
@@ -633,16 +676,17 @@ export default function WorkCardPortal({ card, onClose, onSelectWork, layout = '
                 <p className="mt-1 break-words text-ink-2">{latestEvidence.title}</p>
                 {latestEvidence.summary && <p className="mt-1 whitespace-pre-wrap break-words text-ink-2">{latestEvidence.summary}</p>}
                 <button type="button" onClick={() => selectTab('evidence')} className="mt-1.5 text-xs text-primary hover:underline">{t('agent.portal.viewEvidenceSource', { time: formatDateTime(latestEvidence.verifiedAt, undefined, locale) })}</button>
-              </div> : primarySessionMeta?.preview ? <div className="work-first-detail-progress rounded-xl border border-line bg-surface-3 p-3.5">
+              </div> : previewSummary && primarySessionMeta ? <div className="work-first-detail-progress rounded-xl border border-line bg-surface-3 p-3.5">
                 <h4 className="font-semibold text-ink">{t('agent.portal.sessionSummaryHeading')}</h4>
-                <p className="mt-1 break-words text-ink-2">{extractConciseSentences(primarySessionMeta.preview, { maxSentences: 2, maxChars: 140 }) || primarySessionMeta.preview}</p>
+                <p className="mt-1 break-words text-ink-2">{previewSummary}</p>
                 <p className="mt-1 text-xs text-ink-3">{t('agent.portal.sessionSummaryFrom', { label: primarySessionMeta.label })}</p>
-              </div> : primarySession ? <div className="work-first-detail-progress rounded-xl border border-line bg-surface-3 p-3.5"><h4 className="font-semibold text-ink">{t('agent.portal.recentProgressHeading')}</h4><p className="mt-1.5 text-ink-3">{t('agent.portal.noVerifiableResultsBase')}{t('agent.portal.canViewOriginalConversation')}</p></div> : null)}
-              {primarySessionMeta?.provider !== 'codex' && !card.state.waitReason && (card.state.nextStep || !preparedWork && primarySession?.controlMode !== 'readonly') && <div className="work-first-detail-next">
+              </div> : primarySession && !externalApproval ? <div className="work-first-detail-progress rounded-xl border border-line bg-surface-3 p-3.5"><h4 className="font-semibold text-ink">{t('agent.portal.recentProgressHeading')}</h4><p className="mt-1.5 text-ink-3">{t('agent.portal.noVerifiableResultsBase')}{t('agent.portal.canViewOriginalConversation')}</p></div> : null)}
+              {workspaceGit && <WorkCardPortalWorkspaceGit snapshot={workspaceGit} diffOpen={diffOpen} onToggleDiff={() => setDiffOpen((prev) => !prev)} />}
+              {showNextStep && <div className="work-first-detail-next">
                 <h4 className="font-semibold text-ink">{t('agent.portal.nextStepHeading')}</h4>
                 <p className="mt-1 whitespace-pre-wrap break-words text-ink-2">{card.state.nextStep || t('agent.portal.defaultNextStepNote')}</p>
               </div>}
-              {primarySession && primarySessionMeta?.provider === 'codex' ? <NativeCodexWorkScene key={primarySession.id} card={card} session={primarySession} resultRequest={resultRequest} resultTurnId={showRequestedReply ? resultTurnId ?? '' : undefined} onViewHistory={() => setPreviewSession(primarySession)} onViewResults={() => selectTab('evidence')} /> : primarySession ? <div className="work-first-detail-primary border-t border-line pt-3.5">
+              {externalApproval ? null : primarySession && primarySessionMeta?.provider === 'codex' ? <NativeCodexWorkScene key={primarySession.id} card={card} session={primarySession} resultRequest={resultRequest} resultTurnId={showRequestedReply ? resultTurnId ?? '' : undefined} onViewHistory={() => setPreviewSession(primarySession)} onViewResults={() => selectTab('evidence')} /> : primarySession ? <div className="work-first-detail-primary border-t border-line pt-3.5">
                 <p className="work-first-detail-resume-note text-xs text-ink-3">{primarySession.controlMode === 'readonly' ? card.state.waitReason || card.state.nextStep ? t('agent.portal.readonlyWithReasonNote') : t('agent.portal.readonlyNote') : t('agent.portal.openExternalResumeNote', { label: primarySessionMeta?.label ?? t('agent.portal.executorFallback') })}</p>
                 <button type="button" disabled={sessionBusyId === primarySession.id} onClick={() => void handleOpenOrResumeSession(primarySession)}
                   className={`mt-2.5 inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-medium disabled:opacity-50 ${pendingDecisions.length || unconfirmedDecisions.length ? 'border border-line text-ink-2 hover:bg-fill-hover' : 'bg-primary text-white hover:bg-primary-hover'}`}>

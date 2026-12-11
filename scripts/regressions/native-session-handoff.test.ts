@@ -10,6 +10,8 @@ import { useSharedAgent } from '../../apps/web/src/stores/sharedAgent';
 import { useCodexWorkspace } from '../../apps/web/src/stores/codexWorkspace';
 import { useButlerMemory } from '../../apps/web/src/stores/butlerMemory';
 import { useAuth } from '../../apps/web/src/stores/auth';
+import { registerAcpHostBridge } from '../../apps/web/src/agent/acp/acpHostBridge';
+import { buildButlerPstackPolicy } from '../../apps/web/src/lib/botProfiles';
 import type { AcpController } from '../../apps/web/src/agent/acp/AcpController';
 
 const memory = new Map<string, string>();
@@ -200,6 +202,22 @@ test('shared work never recalls personal memory through the direct ACP send API'
   } finally { useButlerMemory.setState({ recallRelevantMemories: originalRecall }); await useAcpAgents.getState().stopSession(fixture.session.sessionKey); }
 });
 
+test('从 ACP 对话直接发送时管家获得出厂入口，消息记录只保存用户原文', async () => {
+  const fixture = await createControlledSession();
+  const policy = buildButlerPstackPolicy({ path: 'D:/RocketX/pstack/skills/poteto-mode/SKILL.md', enabled: true });
+  const restore = registerAcpHostBridge({ butlerMethodForSession: (key) =>
+    key === fixture.session.sessionKey ? Promise.resolve(policy) : undefined });
+  try {
+    const sending = useAcpAgents.getState().sendPrompt(fixture.session.sessionKey, '帮我查清原因');
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(fixture.prompts, [policy + '\n\n帮我查清原因']);
+    const messages = useAcpAgents.getState().sessions[fixture.session.sessionKey].messages;
+    assert.equal(messages.at(-1)?.text, '帮我查清原因');
+    fixture.finish();
+    await sending;
+  } finally { restore(); await useAcpAgents.getState().stopSession(fixture.session.sessionKey); }
+});
+
 test('new Codex RPC aliases never enter the ledger; real native identity survives disconnect and original-ID load', async () => {
   useWorkLedger.setState({ sessions: [], cards: [], links: [] });
   const alias = 'acp-bridge-new-test';
@@ -288,5 +306,39 @@ test('原会话加载期间切换账号时，停止本次控制器且不跳入�
     useAcpAgents.setState({ agents: original.agents, sessions: original.sessions, activeSessionKey: original.activeSessionKey, loadSession: original.loadSession });
     if (windowDescriptor) Object.defineProperty(globalThis, 'window', windowDescriptor);
     else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('syncing a live ACP bridge preserves external_discovered origin on imported sessions', async () => {
+  const original = useAcpAgents.getState();
+  useSharedAgent.setState({ sessions: {} });
+  useCodexWorkspace.setState({ threads: [], activeThreadId: null, threadStates: {} });
+  useWorkLedger.setState({ sessions: [], cards: [], links: [] });
+  const card = await useWorkLedger.getState().createCard({ title: 'Antigravity imported work' });
+  await useWorkLedger.getState().upsertSession({
+    todoId: card.id, visibility: 'private', runtime: 'acp', origin: 'external_discovered',
+    nativeSessionId: 'ag-imported-1', sourceScope: 'native-local', workspaceRoot: 'D:/fixture',
+    title: 'Git Code Commit', controlMode: 'controllable', runtimeStatus: 'idle',
+    configSnapshotJson: JSON.stringify({ provider: 'antigravity', preset: 'antigravity', agentId: 'ag-agent' }),
+  });
+  useAcpAgents.setState({
+    sessions: {
+      'ag-live': {
+        sessionKey: 'ag-live', agentId: 'ag-agent', agentName: 'Antigravity', preset: 'antigravity',
+        nativeSessionId: 'ag-imported-1', acpSessionId: 'bridge-ag-1', workspaceRoot: 'D:/fixture',
+        sourceScope: 'native-local', status: 'ready', connectionReady: true, title: 'Git Code Commit',
+        linkedTodoId: card.id, messages: [], toolCalls: [], plan: [], pendingPermissions: [],
+        stderrLogs: [], turnCount: 0, updatedAt: Date.now(), createdAt: Date.now(),
+      } as any,
+    },
+  });
+  const restore = setSuperAgentRuntimeDriversForTests({ discoverLocalSessions: async () => [] });
+  try {
+    await syncLiveSessionsIntoLedger();
+    const afterLiveSync = useWorkLedger.getState().sessions.find((s) => s.nativeSessionId === 'ag-imported-1');
+    assert.equal(afterLiveSync?.origin, 'external_discovered');
+  } finally {
+    restore();
+    useAcpAgents.setState({ sessions: original.sessions, activeSessionKey: original.activeSessionKey });
   }
 });

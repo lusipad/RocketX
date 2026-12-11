@@ -65,6 +65,8 @@ import {
   useCodexWorkspace,
 } from '../../apps/web/src/stores/codexWorkspace';
 import { useWorkLedger } from '../../apps/web/src/stores/workLedger';
+import { messagesFromTurns } from '../../apps/web/src/codex/workspaceProjection';
+import { getAcpHostBridge } from '../../apps/web/src/agent/acp/acpHostBridge';
 
 function parseToolPayload(res: Awaited<ReturnType<typeof executeRocketxDynamicTool>>): Record<string, unknown> {
   const first = res.contentItems[0];
@@ -1213,6 +1215,71 @@ test('Wave 4 acpButlerWiring: ACP worker transitions emit worker_done / ask / es
     resetBotWakeupRuntimeState();
     resetAcpButlerCallbackTrackerForTests();
     resetWorkLedger();
+    restoreStorage();
+  }
+});
+
+test('内置管家在空 Home、接手已有会话和 steer 时使用受管 pstack；普通 Worker 与个人 Bot 独立', async () => {
+  const restoreStorage = installMemoryLocalStorage();
+  const scope = resolveButlerAccountScope();
+  const root = 'D:/butler-home';
+  const entry = { path: 'D:/RocketX/pstack/skills/poteto-mode/SKILL.md', enabled: true, disabledSkills: ['arena'] };
+  const received: string[] = [];
+  let seq = 0;
+  const restore = setCodexWorkspaceControllerFactory(() => ({
+    currentWorkspaceRoot: root, bundledPstackEntry: entry,
+    connect: async () => ({ models: [{ model: 'test', isDefault: true, supportedReasoningEfforts: [] }], skills: [] }),
+    startThread: async () => ({ id: 'test-' + ++seq, cwd: root }),
+    listThreads: async () => [], readThread: async () => ({ thread: { id: 'test-1' }, turns: [] }),
+    startTurn: async (_id: string, input: Array<{text: string}>) => { received.push(input[0].text); return 'turn-1'; },
+    steerTurn: async (_id: string, _turn: string, input: Array<{text: string}>) => { received.push(input[0].text); },
+    stop: async () => undefined,
+  } as never));
+  try {
+    await resetCodexWorkspaceForTests();
+    useBotProfiles.getState().resetForScope(scope);
+    await useBotProfiles.getState().hydrateBots(scope);
+    useCodexWorkspace.setState({ scope, workspaceRoot: root, butlerWorkspaceRoot: root });
+    const ws = useCodexWorkspace.getState();
+    await ws.connect({ refreshThreads: false });
+    const threadId = await ws.startThread('调查');
+    await ws.send('为什么产物版本不对？');
+    const policy = received.at(-1)!;
+    assert.ok(policy.includes(entry.path));
+    assert.match(policy, /playbooks\/investigation\.md/);
+    assert.match(policy, /disabled bundled skills.*arena/);
+    assert.deepEqual(messagesFromTurns([{ items: [{ type: 'userMessage', content: [{ type: 'text', text: policy }] }] } as never])
+      .map((message) => message.text), ['为什么产物版本不对？']);
+    await ws.send('再核对安装路径', [], 'steer');
+    assert.equal(received.at(-1), '再核对安装路径');
+    entry.enabled = false;
+    await ws.send('改看测试报告', [], 'steer');
+    assert.match(received.at(-1)!, /disabled/);
+    assert.ok(!received.at(-1)!.includes(entry.path));
+    entry.enabled = true;
+    // Simulate a resumed active turn from this Bot's durable thread binding.
+    useCodexWorkspace.setState((s) => ({ threadStates: { ...s.threadStates,
+      [threadId]: { ...s.threadStates[threadId], ownerBotId: undefined } } }));
+    await ws.resumeThread(threadId);
+    await ws.send('继续', [], 'steer');
+    assert.ok(received.at(-1)!.includes(entry.path));
+    await ws.startTask('后台核验', '', { workspaceRoot: root, background: true });
+    assert.equal(received.at(-1), '后台核验');
+    const other = await useBotProfiles.getState().createBotFromTemplate(scope, 'pr-reviewer');
+    useBotProfiles.getState().selectBot(other.id);
+    await ws.startThread('个人 Bot');
+    await ws.send('调查另一个项目');
+    assert.ok(!received.at(-1)!.includes(entry.path));
+
+    await useBotProfiles.getState().updateBot(scope, { botId: BUILTIN_BUTLER_BOT_ID,
+      engineKind: 'acp', activeAcpSessionKey: 'butler-acp' });
+    assert.ok((await buildActiveBotTurnContext(scope, BUILTIN_BUTLER_BOT_ID)).preamble.includes(entry.path));
+    assert.ok((await getAcpHostBridge().butlerMethodForSession?.('butler-acp', scope))?.includes(entry.path));
+    assert.equal(await getAcpHostBridge().butlerMethodForSession?.('worker-acp', scope), undefined);
+  } finally {
+    restore();
+    await resetCodexWorkspaceForTests();
+    useBotProfiles.getState().resetForScope(scope);
     restoreStorage();
   }
 });

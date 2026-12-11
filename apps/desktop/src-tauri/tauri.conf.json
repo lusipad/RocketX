@@ -33,6 +33,7 @@
     "targets": "all",
     "resources": {
       "resources/codex-skills/": "codex-skills/",
+      "resources/pstack/": "pstack/",
       "../../web/src/butler/skills/core/": "rocketx-core-skills/",
       "resources/plugins/": "plugins/",
       "resources/pi-runtime/": "pi-runtime/",

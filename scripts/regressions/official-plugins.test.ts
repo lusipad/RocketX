@@ -100,6 +100,7 @@ test('通用宿主拒绝 PATH 查找与目录逃逸并限制 JSON 帧', async ()
   assert.match(host, /command\.creation_flags\(0x08000000\)/);
   assert.deepEqual(tauriConfig.bundle?.resources, {
     'resources/codex-skills/': 'codex-skills/',
+    'resources/pstack/': 'pstack/',
     '../../web/src/butler/skills/core/': 'rocketx-core-skills/',
     'resources/plugins/': 'plugins/',
     'src/dsh_bridge.mjs': 'dsh_bridge.mjs',

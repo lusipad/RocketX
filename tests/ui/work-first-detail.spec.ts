@@ -1,8 +1,8 @@
 import { expect, test, type Page } from '@playwright/test';
 import { bootAuthenticated } from './support/rocket-chat-mock';
 
-async function mountDetail(page: Page, readonly = false, withoutNextStep = false) {
-  await page.evaluate(async ({ readonly, withoutNextStep }) => {
+async function mountDetail(page: Page, readonly = false, withoutNextStep = false, approval?: 'unavailable' | 'live' | 'questions' | 'inline' | 'answered') {
+  await page.evaluate(async ({ readonly, withoutNextStep, approval }) => {
     const load = (path: string) => new Function(`return import(${JSON.stringify(path)})`)();
     const [react, dom, component, { useWorkLedger }, { useAcpAgents }, { useUI }, { resolveButlerAccountScope }] = await Promise.all([
       load('/node_modules/.vite/deps/react.js'), load('/node_modules/.vite/deps/react-dom_client.js'),
@@ -11,29 +11,49 @@ async function mountDetail(page: Page, readonly = false, withoutNextStep = false
     ]);
     const activity = { opened: [] as string[], sends: 0, resumes: 0, starts: 0, closed: 0 };
     (window as any).__detailActivity = activity;
+    if (approval) {
+      const { setSuperAgentRuntimeDriversForTests } = await load('/src/agent/superAgentBridge.ts');
+      setSuperAgentRuntimeDriversForTests({ isDesktop: () => true, inspectWorkspaceGit: async () => ({
+        workspaceRoot: 'D:/Repos/tv', branch: 'main', isWorktree: false,
+        dirtyFiles: ['M src/player.ts', 'M tests/player.test.ts', '?? docs/playback.md',
+          ...Array.from({ length: 26 }, (_, index) => 'M other/file-' + index)],
+      }) });
+    }
     const card = await useWorkLedger.getState().createCard({
-      title: '核对电视端播放方案', goal: '确认官网扫码登录后能否继续播放，并给出实际验证结果。',
+      title: approval ? 'Git Code Commit' : '核对电视端播放方案',
+      goal: approval ? 'Git Code Commit' : '确认官网扫码登录后能否继续播放，并给出实际验证结果。',
       nextStep: withoutNextStep ? undefined : '核对原对话里的验证记录，再决定是否修改。', acceptance: ['保留实际验证结果'], enroll: true,
     });
+    if (approval) await useWorkLedger.getState().updateCard(card.id, { waitState: 'waiting_approval', waitReason: '会话正在等待审批' });
     const accountScope = resolveButlerAccountScope();
     const session = await useWorkLedger.getState().upsertSession({
       id: 'work-first-source', todoId: card.id, runtime: 'acp', origin: 'external_discovered',
       nativeSessionId: 'original-antigravity-session', workspaceRoot: 'D:\\Repos\\tv', sourceScope: 'native-local', accountScope,
       title: 'Git Code Commit', controlMode: readonly ? 'readonly' : 'controllable', runtimeStatus: readonly ? 'unknown' : 'idle',
-      configSnapshotJson: JSON.stringify({ provider: 'antigravity', preset: 'antigravity', agentId: 'original-agent', preview: '原对话正在讨论官网扫码登录，尚未记录实测结论。' }),
+      configSnapshotJson: JSON.stringify({ provider: 'antigravity', preset: 'antigravity', agentId: 'original-agent', preview: approval ? 'Git Code Commit' : '原对话正在讨论官网扫码登录，尚未记录实测结论。' }),
     });
     useAcpAgents.setState({
       hydrate: async () => {}, agents: [], activeSessionKey: null,
       sessions: readonly ? {} : { 'original-session-key': {
         sessionKey: 'original-session-key', agentId: 'original-agent', nativeSessionId: session.nativeSessionId,
         acpSessionId: 'bridge-session-id', workspaceRoot: session.workspaceRoot, sourceScope: session.sourceScope,
-        accountScope, status: 'ready', title: session.title, linkedTodoId: card.id, messages: [], toolCalls: [], plan: [],
-        pendingPermissions: [], stderrLogs: [], turnCount: 0, updatedAt: Date.now(), createdAt: Date.now(),
+        accountScope, status: approval === 'live' ? 'waiting_approval' : 'ready', connectionReady: true,
+        title: session.title, linkedTodoId: card.id, messages: [], toolCalls: [], plan: [],
+        pendingPermissions: approval === 'live' ? [{ toolCall: { title: '批准提交暂存的 3 个文件' }, reason: '等待确认提交' }] : [],
+        stderrLogs: [], turnCount: 0, updatedAt: Date.now(), createdAt: Date.now(),
       } },
       sendPrompt: async () => { activity.sends += 1; },
       resumeLocalSession: async () => { activity.resumes += 1; throw new Error('不应创建或恢复另一会话'); },
       startSession: async () => { activity.starts += 1; throw new Error('不应创建新会话'); },
     });
+    if (approval === 'questions' || approval === 'inline' || approval === 'answered') {
+      Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: { invoke: async (command: string, input: any) => {
+        if (command !== 'acp_local_session_messages' || input.sessionId !== session.nativeSessionId || input.sourcePath) return [];
+        const reply = { role: 'assistant', text: '测试包已生成。\n需要你确认一下：\n- 现在开始**第一步**吗？内容是：断线后显示提示和二维码，扫码到手机接着看。\n- **第二步**（网页登录）要一起做吗？\n\n等你确认后我再开始。' };
+        if (approval === 'inline') return [{ role: 'assistant', text: '要恢复上一个版本吗？今天继续发布吗？' }];
+        return approval === 'answered' ? [reply, { role: 'user', text: '先做第一步。' }] : [reply];
+      } } });
+    }
     useUI.setState({ openAcpHub: (id: string) => {
       activity.opened.push(id);
       const composer = document.createElement('textarea');
@@ -49,8 +69,65 @@ async function mountDetail(page: Page, readonly = false, withoutNextStep = false
       onClose: () => { activity.closed += 1; },
     })));
     useWorkLedger.subscribe(render); render();
-  }, { readonly, withoutNextStep });
+  }, { readonly, withoutNextStep, approval });
 }
+
+test('导入的卡片从最后一轮原对话提取两项决定，保留选项含义', async ({ page }) => {
+  await bootAuthenticated(page);
+  await mountDetail(page, false, true, 'questions');
+  const portal = page.getByRole('complementary', { name: '工作详情' });
+  const decision = portal.getByRole('region', { name: '原会话待你决定' });
+  await expect(decision).toContainText('扫码到手机接着看');
+  await expect(decision).toContainText('第二步（网页登录）要一起做吗？');
+  await expect(decision).not.toContainText('测试包已生成');
+  await expect(decision.getByRole('button', { name: '到 Antigravity 回复' })).toBeVisible();
+  await expect(portal.getByText('M src/player.ts', { exact: true })).toBeHidden();
+  await page.screenshot({ path: '.omx/logs/work-card-briefing/imported-decision.png', fullPage: true });
+});
+
+test('用户已回复时不再呈现上一轮的问题', async ({ page }) => {
+  await bootAuthenticated(page);
+  await mountDetail(page, false, true, 'answered');
+  const portal = page.getByRole('complementary', { name: '工作详情' });
+  await expect(portal.getByText('审批内容尚未同步。')).toBeVisible();
+  await expect(portal.getByText(/第二步（网页登录）要一起做吗/)).toHaveCount(0);
+});
+
+test('同一行连续两个问题完整保留', async ({ page }) => {
+  await bootAuthenticated(page);
+  await mountDetail(page, false, true, 'inline');
+  await expect(page.getByRole('region', { name: '原会话待你决定' })).toContainText('要恢复上一个版本吗？ 今天继续发布吗？');
+});
+
+test('Antigravity 导入卡显示审批入口与工作区事实，标题占位不冒充目标或摘要', async ({ page }) => {
+  await page.setViewportSize({ width: 800, height: 900 });
+  await bootAuthenticated(page);
+  await mountDetail(page, false, true, 'unavailable');
+  const portal = page.getByRole('complementary', { name: '工作详情' });
+  await expect(portal.getByText('Git Code Commit', { exact: true })).toHaveCount(1);
+  const approval = portal.getByRole('region', { name: '等待审批' });
+  await expect(approval.getByText('审批内容尚未同步。')).toBeVisible();
+  await expect(approval.getByRole('button', { name: '到 Antigravity 查看审批' })).toBeVisible();
+  await portal.getByText('工作区 Git 状态', { exact: true }).click();
+  await expect(portal.getByText('29 条未提交变更', { exact: true })).toBeVisible();
+  await expect(portal.getByText('main', { exact: true })).toBeVisible();
+  await expect(portal.getByText('M src/player.ts', { exact: true })).toBeVisible();
+  await expect(portal.getByText('M other/file-0', { exact: true })).toHaveCount(0);
+  await expect(portal.getByRole('button', { name: '查看工作区变更' })).toBeVisible();
+  await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+  await page.screenshot({ path: '.omx/logs/work-card-briefing/imported-approval.png', fullPage: true });
+  await approval.getByRole('button', { name: '到 Antigravity 查看审批' }).click();
+  expect(await page.evaluate(() => (window as any).__detailActivity)).toEqual({ opened: ['original-agent'], sends: 0, resumes: 0, starts: 0, closed: 0 });
+});
+
+test('外部会话已同步的审批动作和卡片下一步同时可见', async ({ page }) => {
+  await bootAuthenticated(page);
+  await mountDetail(page, false, false, 'live');
+  const portal = page.getByRole('complementary', { name: '工作详情' });
+  await expect(portal.getByRole('region', { name: '等待审批' }).getByText('批准提交暂存的 3 个文件')).toBeVisible();
+  await expect(portal.getByText('审批内容尚未同步。')).toHaveCount(0);
+  await expect(portal.getByText('核对原对话里的验证记录，再决定是否修改。')).toBeVisible();
+});
 
 test('工作详情默认突出目标和下一步，管理信息按需打开，全宽页面没有窄侧栏', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });

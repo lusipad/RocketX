@@ -108,7 +108,7 @@ export interface ReusableWorkMethod {
   roomId?: string | null;
   allowedActions?: string[];
   lifecycleState?: ReusableWorkMethodLifecycle;
-  trialRunsCompleted?: number;
+  appliedWorkIds?: string[];
   authorizedAt?: number | null;
   revokedAt?: number | null;
   inputs: string;
@@ -528,7 +528,14 @@ function normalizeRoutine(value: unknown): Routine | undefined {
     rrule,
     kind: routine.kind === 'heartbeat' ? 'heartbeat' : 'cron',
     runs: routine.runs.slice(0, RUN_LIMIT),
-    ...(routine.workTemplate ? { enabled: false } : {}),
+    ...(routine.workTemplate ? {
+      // Old counters tracked card creation. Without linked trial cards the old grant needs re-verification.
+      enabled: routine.enabled && routine.workTemplate.lifecycleState === 'authorized_routine'
+        && Boolean(routine.workTemplate.appliedWorkIds?.length),
+      workTemplate: routine.workTemplate.lifecycleState === 'authorized_routine' && !routine.workTemplate.appliedWorkIds?.length
+        ? { ...routine.workTemplate, lifecycleState: 'trial', authorizedAt: null }
+        : routine.workTemplate,
+    } : {}),
     ...(routine.params?.rooms ? { params: { rooms: [...routine.params.rooms] } } : {}),
   } as Routine;
   const versions = Array.isArray(routine.versions)

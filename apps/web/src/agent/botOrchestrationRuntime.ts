@@ -28,6 +28,7 @@ import {
 import {
   BUILTIN_BUTLER_BOT_ID,
   buildBotSessionPreamble,
+  buildButlerPstackPolicy,
   createDefaultLocalButlerBot,
   detectBotSecretPattern,
   isBotPermissionMode,
@@ -83,6 +84,7 @@ import { workContextPathKey } from '../lib/workContext';
 import {
   listDispatchMailboxMessages,
   prepareNativeWorktree,
+  resolveBundledPstackEntry,
   registerDispatchMailboxAuthority,
   replyDispatchMailboxMessage,
   sendDispatchMailboxMessage,
@@ -94,9 +96,10 @@ import { useAcpAgents } from '../stores/acpAgents';
 import { useAgentAttention } from '../stores/agentAttention';
 import { useBotLookAround } from '../stores/botLookAround';
 import { useBotProfiles } from '../stores/botProfiles';
+import { resolveButlerAccountScope } from '../stores/butlerMemory';
 import { useBotTrust } from '../stores/botTrust';
 import { shouldFireProactiveDesktopNotification } from '../stores/butlerCognition';
-import { useCodexWorkspace } from '../stores/codexWorkspace';
+import { currentBundledPstackEntry, useCodexWorkspace } from '../stores/codexWorkspace';
 import { usePrefs } from '../stores/prefs';
 import { useUI } from '../stores/ui';
 import { useWorkLedger } from '../stores/workLedger';
@@ -2829,12 +2832,14 @@ export async function buildActiveBotTurnContext(
 
   const linkedWorkers = listWorkerOriginsForBot(bot.id);
   const linkedWorkersSummary = formatLinkedWorkersSummary(linkedWorkers);
-  const preamble = buildBotSessionPreamble({
+  const identity = buildBotSessionPreamble({
     bot,
     soulContent: home?.soulContent ?? null,
     memoryContent: home?.memoryContent ?? null,
     linkedWorkersSummary,
   });
+  const pstack = bot.id === BUILTIN_BUTLER_BOT_ID && bot.engineKind === 'acp' ? await bundledPstackForAcp(scope) : undefined;
+  const preamble = pstack?.enabled ? buildButlerPstackPolicy(pstack, identity) : identity;
 
   return {
     accountScope: scope,
@@ -2844,6 +2849,16 @@ export async function buildActiveBotTurnContext(
     linkedWorkers,
     linkedWorkersSummary,
   };
+}
+
+export async function bundledPstackForAcp(accountScope: string) {
+  if (resolveButlerAccountScope() !== accountScope) return undefined;
+  const active = currentBundledPstackEntry(accountScope);
+  if (active) return active;
+  if (!isTauriRuntime()) return undefined;
+  const entry = await resolveBundledPstackEntry().catch(() => null);
+  if (resolveButlerAccountScope() !== accountScope) return undefined;
+  return entry ? { ...entry, enabled: true } : { path: '', enabled: false };
 }
 
 // ---------------------------------------------------------------------------
