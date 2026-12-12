@@ -1,5 +1,24 @@
 # 更新日志
 
+## v0.60.0 - 2026-12-12
+
+### 总管家随包搭档、统一身份与记忆召回
+
+- 为总管家新增六位可切换随包搭档及自定义配置（`PartnerChooser.tsx`、`PartnerAvatar.tsx`、`stores/partners.ts`、`lib/partners.ts`、`partner_packs.rs`、`resources/partner-packs/`），支持 `anime` / `clay` / `gouache` / `pixel` 多画风头像与按需读取随包工作方法，切换外观不触发模型调用；新增 `useChiefIdentity.ts`（`useChiefIdentity`、`useThreadChief`、`ChiefSpeaker`），让对话页、输入目标、后台巡检与 ACP 统一呈现当前搭档身份，同时保持其他普通助手配置与身份独立。
+- 升级记忆自动召回与偏好确认闭环（`memoryAutoRecall.ts`、`partnerPrompt.ts`、`partnerTurn.ts`、`butlerMemory.ts`）：支持中英文混合查询检索（过滤虚词、保留技术标识符、精准匹配优先并严格遵守数量与字符预算），在账号切换及 A-B-A 代际变更时丢弃过期查询与召回计数；对话中识别显式称呼/偏好时仅提示一次，支持选择「只让当前搭档记住」或「所有搭档都记住」并在切换搭档时自动收起旧提示；清空账号记忆时同步清除搭档聊天偏好。
+- 精简 AI 管家侧栏一级导航文案为「简报 / 对话 / 权限与规则」（`ButlerConversationHistory.tsx`），修复主导航选中项文字对比度并简化未配置模型时的引导提示。
+
+### 简报待决生命周期、跨窗暂缓与 CI 雷达可靠交接
+
+- 重构管家日常跟进与简报分拣体验（`KetchupHomeSurface.tsx`、`ketchupFeed.ts`、`ketchupActions.ts`、`stores/ketchupLater.ts`）：合并同一故障的重复提醒，清晰区分进展、待办与需要用户决定的事项，用具体结果与下一步解释提醒并保留截止时间、收件范围和原始依据；明确「跳过洞察仅知悉」不会误变为否决或负面学习，也不遮挡同卡新问题或真正授权请求；暂缓（稍后再看）支持刷新沿用到期时间、多窗口同步、跨账号隔离、到期主动唤醒及异常记录过滤，且权限、倒计时与不可撤销操作不可被暂缓。
+- 加固主动环顾、CI 雷达投递与 ACP 交接（`botLookAroundRuntime.ts`、`botOrchestrationRuntime.ts`、`acpButlerWiring.ts`、`acpAgents.ts`、`codexWorkspace.ts`）：巡检生成摘要期间已被雷达重试恢复或收回的 CI 故障不再误打扰（下一提交失败仍正常浮出），CI 自动修复通知不遮挡同批独立授权请求；手动接手 CI 保留原会话与检查来源且仅在较新全部通过回执时记录通过；当 ACP 忙于现有任务或等待授权时保留简报待办、不打断原任务，空闲后仅发送一次并打开对应会话，手写回答保留问题上下文且成功前不消单。
+
+### 工作列表交互打磨、注意力计数与搜索可见性
+
+- 精确化导航与工作面板注意力计数（`workCardDigest.ts`、`NavRail.tsx`）：排除运行中、已取消/已完成、跨账号及已恢复的历史故障（仅当较新健康会话与有效当前验证一致时清除错误，多信号每张工作卡只计一次）。
+- 强化工作上下文检索隔离与可见性（`workSearch.ts`、`WorkContextSearch.tsx`）：全局工作检索排除已取消卡片及其关联会话/链接/证据与含密钥字段，命中结果保留原标题与可解释的上下文摘要。
+- 优化工作看板与列表行交互（`WorkKanbanBoard.tsx`、`WorkPanelRow.tsx`、`WorkStatusMenu.tsx`、`WorkInspectionStrip.tsx`、`styles.css`）：支持列表/看板/触屏下独立选择、切换状态与编辑进展说明而互不误触发，修复工作面板顶栏标签在 `52px` 头部中轻微溢出问题。
+
 ## v0.59.1 - 2026-12-11
 
 本版与 `v0.59.0` 功能内容相同，是该版本可发布的修补：`v0.59.0` 在三平台桌面构建的 macOS Rust 单元测试中被 `pi::tests::bundled_pstack_entry_uses_only_the_bundle_and_its_own_disabled_paths` 拦下（macOS 临时目录 `/var` 软链至 `/private/var`，`enabled_bundled_pstack_entry` 对目录执行了 `canonicalize()` 而读取 `rocketx-disabled-skills.json` 时未规范化禁用路径），而 `v*` 标签受仓库不可变规则保护、不可移动或删除，因此按「版本即标签」约定在 `pi.rs` 中规范化禁用技能路径后以 `v0.59.1` 出号；`v0.59.0` 草稿 Release 已删除，未公开发布。
