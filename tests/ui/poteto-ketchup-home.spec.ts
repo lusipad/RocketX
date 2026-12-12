@@ -63,7 +63,7 @@ async function bootPotetoButler(
   return { pageErrors, accountScope, botId };
 }
 
-test('默认 butler-view 落在简报页，侧栏一级导航仅显示简报/同事/护栏，旧入口折叠在更多功能内', async ({ page }) => {
+test('默认 butler-view 落在简报页，侧栏一级导航仅显示简报/对话/权限与规则，旧入口折叠在更多功能内', async ({ page }) => {
   const { pageErrors } = await bootPotetoButler(page);
 
   await expect(page.getByTestId('ketchup-home-surface')).toBeVisible();
@@ -73,8 +73,8 @@ test('默认 butler-view 落在简报页，侧栏一级导航仅显示简报/同
   const visibleButtons = (await collabNav.getByRole('button').allTextContents()).map((t) => t.trim());
   expect(visibleButtons).toHaveLength(3);
   expect(visibleButtons[0]).toMatch(/^简报(?:\d+|99\+)?$/);
-  expect(visibleButtons[1]).toMatch(/^同事(?:\d+)?$/);
-  expect(visibleButtons[2]).toMatch(/^护栏(?:\d+)?$/);
+  expect(visibleButtons[1]).toMatch(/^对话$/);
+  expect(visibleButtons[2]).toMatch(/^权限与规则(?:\d+)?$/);
   await expect(collabNav.getByRole('button', { name: /^简报/ })).toHaveAttribute('aria-current', 'page');
 
   const moreDetails = collabNav.locator('details.work-first-more-features');
@@ -150,7 +150,10 @@ test('关联 vetoActionId 的待决 veto 与主动建议去重为 1 张卡片，
     .getByRole('button', { name: /^简报/ });
   await expect(ketchupBtn).toHaveText('简报1');
   await expect(navRailBadge).toHaveText('1');
-  await expect(page.getByTestId('bot-roster-proactive-badge').first()).toHaveText('1');
+  // A single assistant shares its inbox with the brief. Only the brief needs a count.
+  await expect(page.getByTestId('bot-roster-proactive-badge')).toHaveCount(0);
+  await expect(page.getByRole('region', { name: '我的助手列表' }).getByRole('button')).toHaveCount(1);
+  await expect(page.getByRole('button', { name: '新管家对话' })).toHaveCount(0);
 
   expect(pageErrors).toEqual([]);
 });
@@ -356,16 +359,54 @@ test('连续两次以 scope_too_wide 否决会弹出升级横幅并跳转护栏�
   expect(pageErrors).toEqual([]);
 });
 
-test('切换同事页展示信任等级徽标（L1-L4），且 en-US 下简报与护栏页零 CJK 残留', async ({ page }) => {
-  const { pageErrors } = await bootPotetoButler(page, { locale: 'zh-CN' });
+test('助手列表和设置直接说明处理方式，切换语言后不出现内部等级编号', async ({ page }, testInfo) => {
+  const { pageErrors, botId } = await bootPotetoButler(page, { locale: 'zh-CN' });
 
   const zhCollabNav = page.getByRole('navigation', { name: 'AI 协作', exact: true });
-  await zhCollabNav.getByRole('button', { name: /^同事/ }).click();
+  await zhCollabNav.getByRole('button', { name: /^对话$/ }).click();
   await expect(page.getByRole('region', { name: '任务', exact: true })).toBeVisible();
 
   const tierBadges = page.getByTestId('bot-roster-tier-badge');
   await expect(tierBadges.first()).toBeVisible();
-  await expect(tierBadges.first()).toHaveText(/^L[1-4]$/);
+  await expect(tierBadges.first()).toHaveText('先问再做');
+  for (const [permissionMode, optimistic, label] of [
+    ['readonly', false, '只看不改'], ['confirm', true, '倒计时可取消'],
+    ['autonomous', false, '授权内自动处理'], ['confirm', false, '先问再做'],
+  ] as const) {
+    await page.evaluate(async ({ botId, permissionMode, optimistic }) => {
+      const { useBotProfiles } = await new Function('return import("/src/stores/botProfiles.ts")')();
+      const { useBotTrust } = await new Function('return import("/src/stores/botTrust.ts")')();
+      useBotProfiles.setState({ bots: useBotProfiles.getState().bots.map((bot: { id: string }) =>
+        bot.id === botId ? { ...bot, permissionMode } : bot) });
+      useBotTrust.setState({ optimisticModeByBotId: { [botId]: optimistic } });
+    }, { botId, permissionMode, optimistic });
+    await expect(tierBadges.first()).toHaveText(label);
+  }
+  await page.getByRole('button', { name: '配置助手 总管家' }).first().click();
+  const studio = page.getByRole('dialog', { name: '管理助手' });
+  const options = studio.getByRole('group', { name: '助手什么时候需要先问你？' });
+  await expect(options.getByRole('button', { pressed: true })).toContainText('先问再做');
+  await options.getByRole('button', { name: /^只看不改/ }).click();
+  await expect(options.getByRole('button', { pressed: true })).toContainText('只看不改');
+  await options.getByRole('button', { name: /^先问再做/ }).click();
+  await options.screenshot({ path: testInfo.outputPath('action-modes.png') });
+  await page.screenshot({ path: testInfo.outputPath('settings.png') });
+  await studio.getByRole('tab', { name: '处理方式' }).click();
+  await expect(studio).toContainText('先问再做');
+  await expect(studio).not.toContainText(/信任阶梯|乐观否决|信任等级|\bL[1-4]\b/);
+  await page.screenshot({ path: testInfo.outputPath('permissions.png') });
+  await studio.getByRole('button', { name: '编辑', exact: true }).click();
+  await expect(options.getByRole('button', { pressed: true })).toBeFocused();
+  await expect(options).toBeInViewport({ ratio: 1 });
+  await studio.getByRole('button', { name: '关闭', exact: true }).click();
+  await page.setViewportSize({ width: 390, height: 870 });
+  await page.getByRole('button', { name: '打开任务列表', exact: true }).click();
+  await page.getByRole('button', { name: '配置助手 总管家' }).first().click();
+  await options.scrollIntoViewIfNeeded();
+  expect(await options.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await page.screenshot({ path: testInfo.outputPath('permissions-mobile.png') });
+  await studio.getByRole('button', { name: '关闭', exact: true }).click();
+  await page.setViewportSize({ width: 1360, height: 840 });
 
   // Switch live locale to en-US and verify both Ketchup and Harness render cleanly without stray CJK.
   await page.evaluate(async () => {
@@ -373,6 +414,7 @@ test('切换同事页展示信任等级徽标（L1-L4），且 en-US 下简报�
     setLocalePreference('en-US');
   });
   await expect(page.locator('html')).toHaveAttribute('lang', 'en-US');
+  await expect(tierBadges.first()).toHaveText('Ask first');
 
   const enCollabNav = page.getByRole('navigation', { name: 'AI collaboration', exact: true });
   await enCollabNav.getByRole('button', { name: /^Ketchup/ }).click();
@@ -380,8 +422,9 @@ test('切换同事页展示信任等级徽标（L1-L4），且 en-US 下简报�
   expect((await page.getByTestId('ketchup-home-surface').innerText())).not.toMatch(CJK_RE);
   expect((await page.locator('body').innerText()).replace(/简体中文/g, '')).not.toMatch(CJK_RE);
 
-  await enCollabNav.getByRole('button', { name: /^Harness/ }).click();
+  await enCollabNav.getByRole('button', { name: /^Permissions/ }).click();
   await expect(page.getByTestId('harness-surface')).toBeVisible();
+  await expect(page.getByTestId('harness-surface')).not.toContainText(/Trust Ladder|\bL[1-4]\b/i);
   expect((await page.getByTestId('harness-surface').innerText())).not.toMatch(CJK_RE);
   expect((await page.locator('body').innerText()).replace(/简体中文/g, '')).not.toMatch(CJK_RE);
 

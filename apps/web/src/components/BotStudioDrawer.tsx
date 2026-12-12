@@ -4,8 +4,10 @@ import {
   Check,
   Copy,
   Download,
+  Eye,
   FileText,
   Folder,
+  Hand,
   Hash,
   KeyRound,
   Loader2,
@@ -18,7 +20,6 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
-  Shield,
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
@@ -39,6 +40,7 @@ import {
 } from '../lib/botBridgeContract';
 import {
   BUILTIN_BOT_TEMPLATES,
+  BUILTIN_BUTLER_BOT_ID,
   detectBotSecretPattern,
   isDefaultBuiltinBotName,
   isDefaultBuiltinBotPurpose,
@@ -48,6 +50,10 @@ import {
   type BotProfileRecord,
   type BuiltinBotTemplateId,
 } from '../lib/botProfiles';
+import { BOT_ACTION_MODES } from '../lib/ketchupFeed';
+import { isStockChiefEmoji, useChiefIdentity } from './useChiefIdentity';
+import { usePartnerShelf } from '../stores/partners';
+import PartnerAvatar from './PartnerAvatar';
 import { isTauri, isTauriRuntime } from '../lib/http';
 import {
   deleteButlerBotSecret,
@@ -118,7 +124,7 @@ const COLOR_SWATCHES: readonly string[] = [
 ];
 
 const TEMPLATE_NAME_KEYS: Record<BuiltinBotTemplateId, MessageKey> = {
-  'butler-chief': 'agent.bots.templates.butlerChief.name',
+  'butler-chief': 'agent.bots.templates.dailyAssistant.name',
   'pr-reviewer': 'agent.bots.templates.prReviewer.name',
   'release-captain': 'agent.bots.templates.releaseCaptain.name',
   'room-oncall': 'agent.bots.templates.roomOncall.name',
@@ -155,27 +161,11 @@ const ENGINE_OPTIONS: readonly {
   },
 ];
 
-const PERMISSION_OPTIONS: readonly {
-  mode: BotPermissionMode;
-  labelKey: MessageKey;
-  descKey: MessageKey;
-}[] = [
-  {
-    mode: 'readonly',
-    labelKey: 'agent.bots.permission.readonly',
-    descKey: 'agent.bots.permission.readonlyDesc',
-  },
-  {
-    mode: 'confirm',
-    labelKey: 'agent.bots.permission.confirm',
-    descKey: 'agent.bots.permission.confirmDesc',
-  },
-  {
-    mode: 'autonomous',
-    labelKey: 'agent.bots.permission.autonomous',
-    descKey: 'agent.bots.permission.autonomousDesc',
-  },
-];
+const PERMISSION_OPTIONS = [
+  { mode: 'readonly', icon: Eye, ...BOT_ACTION_MODES.L1 },
+  { mode: 'confirm', icon: Hand, ...BOT_ACTION_MODES.L2 },
+  { mode: 'autonomous', icon: ShieldAlert, ...BOT_ACTION_MODES.L4 },
+] as const;
 
 function createProfileDraft(
   bot: BotProfileRecord,
@@ -240,7 +230,10 @@ export function BotStudioDrawer({
 }: BotStudioDrawerProps) {
   const t = useT();
   const normalizedScope = normalizeScopeKey(accountScope);
+  const chief = useChiefIdentity(normalizedScope);
+  const { selected: selectedPartner } = usePartnerShelf(normalizedScope);
 
+  // Keep the editable Bot profile separate from the partner shown in the roster.
   const resolveDisplayName = useCallback(
     (bot: Pick<BotProfileRecord, 'isBuiltin' | 'name'>) =>
       bot.isBuiltin && isDefaultBuiltinBotName(bot.name)
@@ -292,6 +285,7 @@ export function BotStudioDrawer({
 
   const [selectedBotId, setSelectedBotId] = useState<string>('');
   const [activeTab, setActiveTab] = useState<StudioTab>('profile');
+  const permissionOptions = useRef<HTMLDivElement>(null);
   const [trustTabVisited, setTrustTabVisited] = useState(false);
   const [creatingTemplateId, setCreatingTemplateId] = useState<string | null>(null);
   const [templateError, setTemplateError] = useState<string | null>(null);
@@ -1250,6 +1244,7 @@ export function BotStudioDrawer({
   };
 
   const selectedScopeKey = selectedBot ? botScopeKey(normalizedScope, selectedBot.id) : '';
+  const hasPartner = selectedBot?.id === BUILTIN_BUTLER_BOT_ID && Boolean(selectedPartner);
   const selectedBotMemoryContent =
     selectedBot && homeDraftKeyRef.current === selectedScopeKey
       ? memoryDraft
@@ -1271,12 +1266,12 @@ export function BotStudioDrawer({
         className="relative z-10 flex h-full w-full max-w-[920px] flex-col border-l border-line-strong bg-surface-2 shadow-pop"
       >
         {/* Top Header */}
-        <header className="flex h-[52px] min-h-[52px] shrink-0 items-center justify-between gap-3 border-b border-line bg-surface-3 px-4">
+        <header className="flex min-h-[52px] shrink-0 items-center justify-between gap-3 border-b border-line bg-surface-3 px-4 py-2">
           <div className="min-w-0">
             <h2 className="truncate text-sm font-semibold text-ink">
               {t('agent.bots.studioTitle')}
             </h2>
-            <p className="truncate text-xs text-ink-3">
+            <p className="text-xs leading-relaxed text-ink-2">
               {t('agent.bots.studioSubtitle')}
             </p>
           </div>
@@ -1293,7 +1288,7 @@ export function BotStudioDrawer({
         {/* Two-column Body */}
         <div className="flex min-h-0 flex-1 flex-col md:flex-row">
           {/* Left Column: Roster + Template Picker + Import Trigger */}
-          <div className="flex max-h-[38vh] shrink-0 flex-col border-b border-line bg-surface-1/70 md:max-h-none md:w-72 md:border-b-0 md:border-r">
+          <div className="flex max-h-[22vh] shrink-0 flex-col border-b border-line bg-surface-1/70 md:max-h-none md:w-72 md:border-b-0 md:border-r">
             <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-3">
               {/* Bot Roster */}
               <section className="space-y-1.5">
@@ -1307,7 +1302,8 @@ export function BotStudioDrawer({
                   {scopedBots.map((bot) => {
                     const isSelected = bot.id === selectedBot?.id;
                     const isActive = bot.id === activeBotId;
-                    const displayName = resolveDisplayName(bot);
+                    const isChief = bot.id === BUILTIN_BUTLER_BOT_ID;
+                    const displayName = isChief ? chief.name : bot.name;
                     const displayPurpose = resolveDisplayPurpose(bot);
                     return (
                       <button
@@ -1322,7 +1318,7 @@ export function BotStudioDrawer({
                         }`}
                       >
                         <div className="relative mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-line bg-surface-3 text-sm">
-                          <span aria-hidden="true">{bot.avatarEmoji}</span>
+                          {isChief ? <PartnerAvatar {...chief} size={26} /> : <span aria-hidden="true">{bot.avatarEmoji}</span>}
                           <span
                             className="absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full border-2 border-surface-4"
                             style={{ backgroundColor: bot.avatarColor || '#6366f1' }}
@@ -1398,7 +1394,7 @@ export function BotStudioDrawer({
                               aria-hidden="true"
                             />
                             <span className="text-xs" aria-hidden="true">
-                              {tpl.avatarEmoji}
+                              {tpl.id === 'butler-chief' ? <PartnerAvatar avatar="robot" variant={chief.variant} size={18} /> : tpl.avatarEmoji}
                             </span>
                             <span className="truncate text-xs font-semibold text-ink">
                               {t(TEMPLATE_NAME_KEYS[tpl.id])}
@@ -1458,7 +1454,9 @@ export function BotStudioDrawer({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-2.5">
                       <div className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-line bg-surface-4 text-base shadow-raise">
-                        <span aria-hidden="true">{selectedBot.avatarEmoji}</span>
+                        {selectedBot.id === BUILTIN_BUTLER_BOT_ID
+                          ? <PartnerAvatar {...chief} size={34} />
+                          : <span aria-hidden="true">{selectedBot.avatarEmoji}</span>}
                         <span
                           className="absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full border-2 border-surface-4"
                           style={{ backgroundColor: selectedBot.avatarColor || '#6366f1' }}
@@ -1468,7 +1466,7 @@ export function BotStudioDrawer({
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5">
                           <h3 className="truncate text-sm font-semibold text-ink">
-                            {resolveDisplayName(selectedBot)}
+                            {selectedBot.id === BUILTIN_BUTLER_BOT_ID ? chief.name : selectedBot.name}
                           </h3>
                           {selectedBot.paused ? (
                             <span className="rounded-full bg-warning/15 px-2 py-0.5 text-2xs font-medium text-warning">
@@ -1476,8 +1474,10 @@ export function BotStudioDrawer({
                             </span>
                           ) : null}
                         </div>
-                        <p className="truncate font-mono text-xs text-ink-3">
-                          {selectedBot.slug}
+                        <p className="truncate text-xs text-ink-3">
+                          {selectedBot.id === BUILTIN_BUTLER_BOT_ID
+                            ? t(selectedPartner ? 'agent.bots.currentPartner' : 'agent.bots.defaultAssistant')
+                            : selectedBot.slug}
                         </p>
                       </div>
                     </div>
@@ -1568,7 +1568,7 @@ export function BotStudioDrawer({
                       <section className="space-y-3 rounded-2xl border border-line bg-surface-4 p-4 shadow-raise">
                         <div className="grid gap-3 sm:grid-cols-3">
                           <label className="block text-xs font-medium text-ink-2 sm:col-span-2">
-                            <span>{t('agent.bots.field.name')}</span>
+                            <span>{t(hasPartner ? 'agent.bots.field.defaultName' : 'agent.bots.field.name')}</span>
                             <input
                               type="text"
                               value={profileDraft.name}
@@ -1610,15 +1610,18 @@ export function BotStudioDrawer({
                         {/* Emoji Picker + Custom */}
                         <div className="space-y-1.5">
                           <span className="block text-xs font-medium text-ink-2">
-                            {t('agent.bots.field.avatarEmoji')}
+                            {t(hasPartner ? 'agent.bots.field.defaultAvatar' : 'agent.bots.field.avatarEmoji')}
                           </span>
                           <div className="flex flex-wrap items-center gap-1.5">
                             {EMOJI_PRESETS.map((emoji) => {
-                              const selected = profileDraft.avatarEmoji === emoji;
+                              const stock = selectedBot.id === BUILTIN_BUTLER_BOT_ID && isStockChiefEmoji(emoji);
+                              if (stock && emoji === '🧭') return null;
+                              const selected = stock ? isStockChiefEmoji(profileDraft.avatarEmoji) : profileDraft.avatarEmoji === emoji;
                               return (
                                 <button
                                   key={emoji}
                                   type="button"
+                                  aria-label={stock ? t('agent.bots.templates.butlerChief.name') : undefined}
                                   aria-pressed={selected}
                                   onClick={() =>
                                     setProfileDraft((prev) =>
@@ -1631,7 +1634,7 @@ export function BotStudioDrawer({
                                       : 'border-line bg-surface-2 hover:border-line-hover hover:bg-surface-hover'
                                   }`}
                                 >
-                                  {emoji}
+                                  {stock ? <PartnerAvatar avatar="robot" variant={chief.variant} size={26} /> : emoji}
                                 </button>
                               );
                             })}
@@ -1640,7 +1643,8 @@ export function BotStudioDrawer({
                               maxLength={16}
                               aria-label={t('agent.bots.field.avatarEmojiCustom')}
                               placeholder={t('agent.bots.field.avatarEmojiCustom')}
-                              value={profileDraft.avatarEmoji}
+                              value={selectedBot.id === BUILTIN_BUTLER_BOT_ID && isStockChiefEmoji(profileDraft.avatarEmoji)
+                                ? '' : profileDraft.avatarEmoji}
                               onChange={(event) =>
                                 setProfileDraft((prev) =>
                                   prev ? { ...prev, avatarEmoji: event.target.value } : prev,
@@ -1764,49 +1768,25 @@ export function BotStudioDrawer({
                         ) : null}
 
                         <div className="space-y-2">
-                          <span className="block text-xs font-semibold text-ink">
-                            {t('agent.bots.field.permissionMode')}
-                          </span>
-                          <div className="grid gap-2 sm:grid-cols-3">
-                            {PERMISSION_OPTIONS.map((opt) => {
-                              const selected = profileDraft.permissionMode === opt.mode;
+                          <div ref={permissionOptions} role="group" aria-label={t('agent.bots.field.permissionMode')} className="space-y-1 rounded-2xl border border-line bg-surface-4 p-1.5">
+                            <div className="px-3 pb-1 pt-2 text-xs font-medium text-ink-3">{t('agent.bots.field.permissionMode')}</div>
+                            {PERMISSION_OPTIONS.map(({ mode, label, hint, icon: Icon }) => {
+                              const selected = profileDraft.permissionMode === mode;
+                              const automatic = mode === 'autonomous';
                               return (
                                 <button
-                                  key={opt.mode}
+                                  key={mode}
                                   type="button"
                                   aria-pressed={selected}
-                                  onClick={() =>
-                                    setProfileDraft((prev) =>
-                                      prev ? { ...prev, permissionMode: opt.mode } : prev,
-                                    )
-                                  }
-                                  className={`rounded-xl border p-2.5 text-left transition ${
-                                    selected
-                                      ? 'border-primary/50 bg-primary-light/60 shadow-raise'
-                                      : 'border-line bg-surface-2/70 hover:border-line-hover hover:bg-surface-hover'
-                                  }`}
+                                  onClick={() => setProfileDraft(prev => prev ? { ...prev, permissionMode: mode } : prev)}
+                                  className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition hover:bg-fill-hover aria-pressed:bg-fill-2 ${automatic ? 'text-orange-700 dark:text-orange-400' : 'text-ink'}`}
                                 >
-                                  <div className="flex items-center gap-1.5 text-xs font-semibold text-ink">
-                                    {opt.mode === 'readonly' ? (
-                                      <Shield size={12} className="text-ink-2" aria-hidden="true" />
-                                    ) : opt.mode === 'confirm' ? (
-                                      <ShieldCheck
-                                        size={12}
-                                        className="text-primary"
-                                        aria-hidden="true"
-                                      />
-                                    ) : (
-                                      <ShieldAlert
-                                        size={12}
-                                        className="text-warning"
-                                        aria-hidden="true"
-                                      />
-                                    )}
-                                    <span>{t(opt.labelKey)}</span>
-                                  </div>
-                                  <p className="mt-0.5 text-xs leading-relaxed text-ink-3">
-                                    {t(opt.descKey)}
-                                  </p>
+                                  <Icon size={18} className="shrink-0" aria-hidden="true" />
+                                  <span className="min-w-0 flex-1">
+                                    <span className="block text-sm font-semibold">{t(label)}</span>
+                                    <span className={`mt-0.5 block text-xs leading-relaxed ${automatic ? '' : 'text-ink-2'}`}>{t(hint)}</span>
+                                  </span>
+                                  {selected && <Check size={18} className="shrink-0" aria-hidden="true" />}
                                 </button>
                               );
                             })}
@@ -2419,6 +2399,7 @@ export function BotStudioDrawer({
                             <span className="block text-xs font-medium text-ink-3">
                               {t('agent.bots.home.skillsLabel')}
                             </span>
+                            <p className="text-xs leading-relaxed text-ink-2">{t('agent.bots.home.skillsHint')}</p>
                             <div className="flex flex-wrap gap-1">
                               {currentHomeSnapshot && currentHomeSnapshot.skillNames.length > 0 ? (
                                 currentHomeSnapshot.skillNames.map((skill) => (
@@ -2725,6 +2706,13 @@ export function BotStudioDrawer({
                       memoryContent={selectedBotMemoryContent}
                       availableAcpAgents={availableAcpAgents}
                       onApplyPermissionMode={handleApplyTrustPermissionMode}
+                      onEditPermissions={() => {
+                        setActiveTab('profile');
+                        requestAnimationFrame(() => {
+                          permissionOptions.current?.scrollIntoView({ block: 'center' });
+                          permissionOptions.current?.querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus({ preventScroll: true });
+                        });
+                      }}
                     />
                   </div>
                 ) : null}

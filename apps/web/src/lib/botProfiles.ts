@@ -474,6 +474,8 @@ const DEFAULT_BUILTIN_BOT_PURPOSES: ReadonlySet<string> = new Set([
   BUILTIN_BOT_TEMPLATES[0].purposeEn.toLowerCase(),
   BUILTIN_BOT_TEMPLATES[0].purpose.toLowerCase(),
   '统筹日常事务、工作进展协调与多助手派工闭环。',
+  '帮你跟进工作、安排任务，在需要你决定时提醒你。',
+  'organizes tasks, tracks progress and lets you know when you need to decide.',
 ]);
 
 /**

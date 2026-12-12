@@ -12,11 +12,14 @@ import {
 } from 'lucide-react';
 import { escalateVetoClusterToHardRule } from '../agent/ketchupActions';
 import { useT, type MessageKey } from '../i18n';
-import { isDefaultBuiltinBotName } from '../lib/botProfiles';
+import { BUILTIN_BUTLER_BOT_ID } from '../lib/botProfiles';
+import { useChiefIdentity } from './useChiefIdentity';
+import PartnerAvatar from './PartnerAvatar';
 import {
   BUILTIN_HARNESS_RULES,
   buildMemoryOnlyHarnessRules,
   clusterRecurrentVetoReasons,
+  BOT_ACTION_MODES,
   deriveBotTrustTier,
   trustTierToBadgeCode,
   type ActionableVetoReasonTag,
@@ -66,21 +69,13 @@ const RULE_LAYER_KEY_MAP: Record<HarnessRuleEntry['layer'], MessageKey> = {
   memory: 'agent.harness.pyramidLayer.memory',
 };
 
-const BOT_TIER_KEY_MAP: Record<BotTrustBadgeCode, MessageKey> = {
-  L1: 'agent.harness.botTier.L1',
-  L2: 'agent.harness.botTier.L2',
-  L3: 'agent.harness.botTier.L3',
-  L4: 'agent.harness.botTier.L4',
-};
-
 function tierBadgeTone(code: BotTrustBadgeCode): string {
   switch (code) {
     case 'L4':
-      return 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300';
-    case 'L3':
-      return 'bg-primary-light text-primary';
-    case 'L2':
       return 'bg-warning/15 text-warning';
+    case 'L3':
+    case 'L2':
+      return 'bg-primary-light text-primary';
     case 'L1':
       return 'bg-fill-2 text-ink-2';
   }
@@ -178,11 +173,8 @@ export function HarnessSurface({ accountScope }: HarnessSurfaceProps) {
   }, [profilesMatchesScope, activeBotId, bots]);
 
   const effectiveBotId = effectiveBot?.id ?? '';
-  const effectiveBotDisplayName = effectiveBot
-    ? effectiveBot.isBuiltin && isDefaultBuiltinBotName(effectiveBot.name)
-      ? t('agent.bots.templates.butlerChief.name')
-      : effectiveBot.name
-    : '';
+  const chief = useChiefIdentity(normalizedScope);
+  const effectiveBotDisplayName = effectiveBotId === BUILTIN_BUTLER_BOT_ID ? chief.name : effectiveBot?.name ?? '';
 
   const activeHome = profilesMatchesScope && effectiveBotId ? homeByBotId[effectiveBotId] : undefined;
 
@@ -616,10 +608,8 @@ export function HarnessSurface({ accountScope }: HarnessSurfaceProps) {
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               {visibleBots.map((bot) => {
-                const displayName =
-                  bot.isBuiltin && isDefaultBuiltinBotName(bot.name)
-                    ? t('agent.bots.templates.butlerChief.name')
-                    : bot.name;
+                const isChief = bot.id === BUILTIN_BUTLER_BOT_ID;
+                const displayName = isChief ? chief.name : bot.name;
                 const optimisticMode = trustMatchesScope
                   ? Boolean(optimisticModeByBotId[bot.id])
                   : false;
@@ -658,7 +648,7 @@ export function HarnessSurface({ accountScope }: HarnessSurfaceProps) {
                         className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line bg-surface-3 text-base"
                         aria-hidden="true"
                       >
-                        {bot.avatarEmoji}
+                        {isChief ? <PartnerAvatar {...chief} size={30} /> : bot.avatarEmoji}
                       </span>
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -666,9 +656,10 @@ export function HarnessSurface({ accountScope }: HarnessSurfaceProps) {
                             {displayName}
                           </span>
                           <span className={`inline-flex shrink-0 items-center rounded-full px-1.5 py-0.5 text-2xs font-semibold ${tierBadgeTone(badgeCode)}`}>
-                            {t(BOT_TIER_KEY_MAP[badgeCode])}
+                            {t(BOT_ACTION_MODES[badgeCode].label)}
                           </span>
                         </div>
+                        <p className="mt-1 text-xs leading-relaxed text-ink-2">{t(BOT_ACTION_MODES[badgeCode].hint)}</p>
                         <p className="mt-0.5 truncate text-xs text-ink-3 tabular-nums">
                           {t('agent.harness.botStatsLine', { accepted, vetoed })}
                         </p>

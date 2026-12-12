@@ -2,6 +2,7 @@ import type {
   NativeDispatchActionRecord,
   NativeWorkCard,
   NativeWorkEvidence,
+  NativeWorkLedgerSnapshot,
   NativeWorkSessionRecord,
   WorkCardStage,
   WorkCardWaitState,
@@ -242,6 +243,41 @@ export function distillWorkCardDigest(input: DistillWorkCardDigestInput): string
     return input.fallbackText.trim();
   }
   return metaParts.join(' · ');
+}
+
+/** The board and navigation must agree about whether an earlier session failure still matters. */
+export function workCardSignals(
+  card: NativeWorkCard,
+  cardSessions: readonly NativeWorkSessionRecord[],
+  evidences: readonly NativeWorkEvidence[],
+) {
+  const latestEvidence = evidences.filter((evidence) => evidence.todoId === card.id && !evidence.stale
+    && (evidence.requirementsVersion ?? 0) === (card.state.requirementsVersion ?? 0)
+    && (evidence.contentVersion ?? 0) === (card.state.contentVersion ?? 0))
+    .sort((a, b) => b.verifiedAt - a.verifiedAt)[0];
+  const verifiedRecord = Boolean(latestEvidence && ['test_run', 'ci_build', 'diff_check', 'manual_ack'].includes(latestEvidence.kind));
+  const observedIssue = cardSessions.find((item) => {
+    if (['waiting_input', 'waiting_approval'].includes(item.runtimeStatus)) return true;
+    if (item.runtimeStatus !== 'error') return false;
+    const recovered = verifiedRecord && latestEvidence.passed && latestEvidence.verifiedAt > item.updatedAt
+      && cardSessions.some((newer) => newer.updatedAt > item.updatedAt && ['idle', 'ended', 'running'].includes(newer.runtimeStatus));
+    return !recovered;
+  });
+  return { latestEvidence, verifiedRecord, observedIssue };
+}
+
+export function countWorkAttention(
+  ledger: Pick<NativeWorkLedgerSnapshot, 'cards' | 'sessions' | 'actions' | 'evidences'>,
+  accountScope: string,
+): number {
+  const approvals = new Set(ledger.actions.filter((a) => a.state === 'awaiting_approval').map((a) => a.todoId));
+  return ledger.cards.filter((card) => {
+    if (card.done || card.state.stage === 'done' || card.state.waitState === 'canceled') return false;
+    if (approvals.has(card.id) || ['waiting_input', 'waiting_approval', 'blocked'].includes(card.state.waitState)) return true;
+    const sessions = ledger.sessions.filter((s) => s.todoId === card.id && (!s.accountScope || s.accountScope === accountScope));
+    const { latestEvidence, verifiedRecord, observedIssue } = workCardSignals(card, sessions, ledger.evidences);
+    return observedIssue || (verifiedRecord && !latestEvidence.passed);
+  }).length;
 }
 
 export function resolveQuickStatusFromCard(

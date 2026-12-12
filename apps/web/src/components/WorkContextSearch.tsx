@@ -2,8 +2,10 @@ import { useId, useState } from 'react';
 import { useI18n, type MessageKey } from '../i18n';
 import { formatDateTime } from '../i18n/format';
 import { searchWorkContext, workContextSearchCoverage } from '../lib/workSearch';
+import { useAuth } from '../stores/auth';
 import { resolveButlerAccountScope, useButlerMemory } from '../stores/butlerMemory';
 import { useWorkLedger } from '../stores/workLedger';
+import { useWorkPanelView } from '../stores/workPanelView';
 
 const SOURCE_LABEL_KEYS = {
   work: 'agent.search.source.work',
@@ -30,12 +32,14 @@ export default function WorkContextSearch({ workspaceRoot, projectKey, onSelectW
   const digests = useButlerMemory((s) => s.digests);
   const loading = useWorkLedger((s) => s.loading);
   const error = useWorkLedger((s) => s.lastError);
-  const results = searchWorkContext({ query, accountScope: resolveButlerAccountScope(), workspaceRoot, projectKey, cards, sessions, links, evidences, digests });
+  const accountScope = useAuth(() => resolveButlerAccountScope());
+  const customSummaries = useWorkPanelView((s) => s.scope === accountScope ? s.customSummaries : undefined);
+  const results = searchWorkContext({ query, accountScope, workspaceRoot, projectKey, cards, sessions, links, evidences, digests, customSummaries });
   return (
     <section aria-label={t('agent.search.sectionLabel')} className={compact ? 'work-first-search space-y-2' : 'space-y-2 rounded-xl border border-line p-3'}>
       <label className={compact ? 'sr-only' : 'block text-xs font-medium text-ink'} htmlFor={searchId}>{projectKey ? t('agent.search.labelWithProject', { projectKey }) : t('agent.search.label')}</label>
-      <input id={searchId} type="search" value={query} onChange={(e) => { setQuery(e.target.value); setShowResults(true); }} placeholder={t('agent.search.placeholder')} className="w-full rounded-lg border border-line bg-surface-4 px-3 py-2 text-xs text-ink" />
-      <details className="text-xs text-ink-3"><summary className="cursor-pointer">{t('agent.search.coverageSummary')}</summary><p className="mt-1">{workContextSearchCoverage()}{t('agent.search.coverageDetailSuffix')}</p></details>
+      <input id={searchId} type="search" value={query} onChange={(e) => { setQuery(e.target.value); setShowResults(true); }} placeholder={t(compact ? 'agent.search.allWorkPlaceholder' : 'agent.search.placeholder')} className="w-full rounded-lg border border-line bg-surface-4 px-3 py-2 text-xs text-ink" />
+      {!compact && <details className="text-xs text-ink-3"><summary className="cursor-pointer">{t('agent.search.coverageSummary')}</summary><p className="mt-1">{workContextSearchCoverage()}{t('agent.search.coverageDetailSuffix')}</p></details>}
       {loading && <p role="status" className="text-xs text-ink-3">{t('agent.search.loadingIndex')}</p>}
       {error && <p role="status" className="text-xs text-warning">{t('agent.search.indexFailed', { error })}</p>}
       {query.trim() && results.length === 0 && <p role="status" className="text-xs text-ink-3">{t('agent.search.noResults')}</p>}

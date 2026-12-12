@@ -1,5 +1,9 @@
-import { ArrowRight, Bot, RefreshCw, Sparkles } from 'lucide-react';
+import { ArrowRight, RefreshCw, Sparkles } from 'lucide-react';
 import { useI18n } from '../i18n';
+import { useAuth } from '../stores/auth';
+import { resolveButlerAccountScope } from '../stores/butlerMemory';
+import PartnerAvatar from './PartnerAvatar';
+import { useChiefIdentity } from './useChiefIdentity';
 
 export interface WorkInspectionStripProps {
   activeCount: number;
@@ -36,94 +40,55 @@ export default function WorkInspectionStrip({
   onAskButlerReview,
 }: WorkInspectionStripProps) {
   const { t } = useI18n();
+  const chief = useChiefIdentity(useAuth(() => resolveButlerAccountScope()));
   const effectiveFeatured = showFeatured ? featured : null;
   const busy = syncing || preInvestigatingCount > 0;
 
+  const counts = [
+    attentionCount > 0 && t('agent.kanban.briefAttention', { count: attentionCount }),
+    resultsCount > 0 && t('agent.kanban.briefResults', { count: resultsCount }),
+    activeCount > 0 && t('agent.kanban.briefProgress', { count: activeCount }),
+    queuedCount > 0 && t('agent.kanban.briefPending', { count: queuedCount }),
+    waitingExternalCount > 0 && t('agent.kanban.briefWaiting', { count: waitingExternalCount }),
+  ].filter(Boolean);
+
   return (
-    <section
-      aria-label={t('agent.kanban.briefingAria')}
-      className="work-control-brief"
-      data-tone={featured?.group}
-    >
-      <div className="flex w-full min-w-0 flex-col gap-2">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 text-xs">
-            <span className="work-control-brief-emblem" aria-hidden="true">
-              <Bot size={14} />
-            </span>
-            <span className="work-brief-counts font-medium text-ink">
-              {activeCount > 0
-                ? t('agent.kanban.briefActiveCount', { count: activeCount })
-                : t('agent.kanban.briefNoActive')}
-              {queuedCount > 0 && t('agent.kanban.briefQueuedSuffix', { count: queuedCount })}
-              {attentionCount > 1 &&
-                t('agent.kanban.briefMoreAttentionSuffix', { count: attentionCount - 1 })}
-              {resultsCount > 0 && t('agent.kanban.briefResultsSuffix', { count: resultsCount })}
-              {waitingExternalCount > 0 &&
-                t('agent.kanban.briefExternalSuffix', { count: waitingExternalCount })}
-            </span>
-
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-fill-2 px-2 py-0.5 text-xs text-ink-3">
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  busy ? 'bg-primary animate-pulse' : 'bg-emerald-500'
-                }`}
-              />
-              {preInvestigatingCount > 0
-                ? t('agent.workPanel.draft.preparingBadge')
-                : syncing
-                  ? t('agent.workPanel.syncingBadge')
-                  : t('agent.workPanel.autoTrackingBadge')}
-            </span>
-          </div>
-
-          <div className="flex shrink-0 items-center gap-1.5">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={onSyncNow}
-              title={t('agent.workPanel.syncNowTitle')}
-              className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-surface-3 px-2.5 text-xs text-ink-2 transition hover:bg-fill-hover hover:text-ink disabled:opacity-50"
-            >
-              <RefreshCw size={12} className={busy ? 'animate-spin' : ''} aria-hidden="true" />
-              <span>{t('agent.workPanel.syncNowBtn')}</span>
-            </button>
-            <button
-              type="button"
-              onClick={onAskButlerReview}
-              title={t('agent.workPanel.askButlerInspectTitle')}
-              className="inline-flex h-7 items-center gap-1 rounded-lg border border-primary/25 bg-primary/10 px-2.5 text-xs font-medium text-primary transition hover:bg-primary/15"
-            >
-              <Sparkles size={12} aria-hidden="true" />
-              <span>{t('agent.workPanel.askButlerInspectBtn')}</span>
-            </button>
-          </div>
+    <section aria-label={t('agent.kanban.briefingAria')} className="work-control-brief">
+      <div className="flex w-full min-w-0 items-center gap-2.5">
+        <span title={chief.name}><PartnerAvatar {...chief} size={32} /></span>
+        <div className="min-w-0 flex-1">
+          <div className="text-sm font-semibold leading-snug text-ink">{counts[0] || t('agent.kanban.briefNoActive')}</div>
+          {counts.length > 1 && <div className="mt-0.5 text-xs text-ink-2">{counts.slice(1).join(' · ')}</div>}
+          {busy && <div role="status" className="text-xs text-ink-3">
+            {t(preInvestigatingCount ? 'agent.workPanel.draft.preparingBadge' : 'agent.workPanel.syncingBadge')}
+          </div>}
         </div>
-
-        {effectiveFeatured && (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line-soft pt-2">
-            <div className="min-w-0 flex-1">
-              <div className="work-brief-source text-xs font-medium text-ink-3">
-                {effectiveFeatured.group === 'attention'
-                  ? t('agent.kanban.group.attention')
-                  : effectiveFeatured.verifiedRecord
-                    ? t('agent.kanban.briefVerified')
-                    : t('agent.kanban.briefUnverified')}{' '}
-                · {effectiveFeatured.cardTitle}
-              </div>
-              <p className="mt-0.5 line-clamp-2 text-xs text-ink">{effectiveFeatured.text}</p>
-            </div>
-            <button
-              type="button"
-              onClick={effectiveFeatured.onOpen}
-              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-primary px-2.5 text-xs font-medium text-white transition hover:bg-primary-hover"
-            >
-              {effectiveFeatured.actionLabel}
-              <ArrowRight size={13} aria-hidden="true" />
-            </button>
-          </div>
-        )}
+        <div className="work-brief-actions">
+          <button type="button" disabled={busy} onClick={onSyncNow} aria-label={t('agent.workPanel.syncNowBtn')}
+            title={t('agent.workPanel.syncNowTitle')} className="work-first-view-button disabled:opacity-60">
+            <RefreshCw size={14} className={busy ? 'animate-spin motion-reduce:animate-none' : ''} aria-hidden="true" />
+            <span>{t('agent.workPanel.syncNowBtn')}</span>
+          </button>
+          <button type="button" onClick={onAskButlerReview} title={t('agent.workPanel.askButlerInspectTitle')}
+            aria-label={t('agent.workPanel.askButlerInspectBtn')} className="work-first-secondary-button">
+            <Sparkles size={14} className="text-primary" aria-hidden="true" />
+            <span>{t('agent.workPanel.askButlerInspectBtn')}</span>
+          </button>
+        </div>
       </div>
+      {effectiveFeatured && (
+        <div className="flex items-center gap-2 border-t border-line-soft pt-2.5">
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-xs font-medium text-ink">{effectiveFeatured.cardTitle}</div>
+            {effectiveFeatured.text && effectiveFeatured.text !== effectiveFeatured.cardTitle &&
+              <p className="mt-0.5 line-clamp-2 break-words text-xs leading-relaxed text-ink-2">{effectiveFeatured.text}</p>}
+          </div>
+          <button type="button" onClick={effectiveFeatured.onOpen}
+            className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-primary hover:bg-primary-light">
+            {effectiveFeatured.actionLabel}<ArrowRight size={14} aria-hidden="true" />
+          </button>
+        </div>
+      )}
     </section>
   );
 }

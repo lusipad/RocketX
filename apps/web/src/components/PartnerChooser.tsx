@@ -1,10 +1,12 @@
-import { Check, ChevronDown, Copy, ExternalLink, Pencil, Plus, Trash2, UserRound, X } from 'lucide-react';
+import { Check, ChevronDown, Copy, ExternalLink, MessageCircle, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { useT } from '../i18n';
 import { BUILTIN_BUTLER_BOT_ID } from '../lib/botProfiles';
 import { getPartnerPresets, portraitIds, portraitName, portraitStyles, type Partner, type PartnerPreset, type PortraitStyle } from '../lib/partners';
 import { useBotProfiles } from '../stores/botProfiles';
-import { readPartnerShelf, useActivePartner, usePartners, type PartnerDraft } from '../stores/partners';
+import { useButlerMemory } from '../stores/butlerMemory';
+import { CHAT_PREFERENCE_LIMIT, usePartnerShelf, usePartners, type PartnerDraft } from '../stores/partners';
+import { useChiefIdentity } from './useChiefIdentity';
 import PartnerAvatar from './PartnerAvatar';
 
 const secondary = 'inline-flex h-9 items-center justify-center gap-1.5 rounded-lg border border-line bg-surface-4 px-3 text-sm font-medium text-ink hover:bg-fill-hover';
@@ -135,16 +137,18 @@ function PartnerEditor({ draft, presets, change, style, chooseStyle }: {
 function PartnerDialog({ scope, onClose }: { scope: string; onClose: () => void }) {
   const t = useT();
   const ref = useRef<HTMLDialogElement>(null);
-  usePartners(state => state.shelves);
-  const { custom, selected, style } = readPartnerShelf(scope);
+  const { custom, selected, style, preferences } = usePartnerShelf(scope);
+  const paused = useButlerMemory(state => state.memoryPaused && state.accountScope === scope);
   const presets = getPartnerPresets();
   const [choice, setChoice] = useState(selected);
   const [draft, setDraft] = useState<PartnerDraft | null>(null);
+  const [note, setNote] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [confirm, setConfirm] = useState<'delete' | 'discard' | null>(null);
   const [dirty, setDirty] = useState(false);
   const current = [...custom, ...presets].find(p => p.id === choice) ?? presets[0];
   const preset = presets.find(p => p.id === current.id);
+  const savedNote = preferences[current.id] ?? '';
   const store = usePartners.getState();
   const chooseStyle = (value: PortraitStyle) => commit(() => store.setStyle(scope, value), false);
 
@@ -156,6 +160,7 @@ function PartnerDialog({ scope, onClose }: { scope: string; onClose: () => void 
 
   function edit(value: PartnerDraft | null) {
     setDraft(value);
+    setNote(null);
     setError('');
     setDirty(false);
     setConfirm(null);
@@ -163,8 +168,8 @@ function PartnerDialog({ scope, onClose }: { scope: string; onClose: () => void 
 
   function cancel() {
     if (confirm) setConfirm(null);
-    else if (draft && dirty) setConfirm('discard');
-    else if (draft) edit(null);
+    else if ((draft && dirty) || (note !== null && note !== savedNote)) setConfirm('discard');
+    else if (draft || note !== null) edit(null);
     else onClose();
   }
 
@@ -198,16 +203,37 @@ function PartnerDialog({ scope, onClose }: { scope: string; onClose: () => void 
 
   return (
     <dialog ref={ref} aria-modal="true" aria-label={t('partner.title')} onCancel={e => { e.preventDefault(); cancel(); }}
-      className="fixed inset-0 m-auto h-[94dvh] w-[min(840px,96vw)] max-w-none overflow-hidden rounded-2xl border border-line bg-surface-4 text-ink shadow-2xl backdrop:bg-black/35 sm:max-h-[690px]">
+      className={`fixed inset-0 m-auto h-[94dvh] max-w-none overflow-hidden rounded-2xl border border-line bg-surface-4 text-ink shadow-2xl backdrop:bg-black/35 ${note !== null ? 'max-h-[520px] w-[min(640px,96vw)]' : 'w-[min(840px,96vw)] sm:max-h-[690px]'}`}>
       <div className="flex h-full flex-col">
         <header className="flex items-start justify-between gap-3 border-b border-line-soft px-5 py-4 sm:px-6">
           <div>
-            <h2 className="text-base font-semibold">{draft ? t(draft.id ? 'partner.edit' : 'partner.create') : t('partner.title')}</h2>
-            <p className="mt-1 text-xs leading-relaxed text-ink-3">{t('partner.subtitle')}</p>
+            <h2 className="text-base font-semibold">{note !== null ? t('partner.preferences') : draft ? t(draft.id ? 'partner.edit' : 'partner.create') : t('partner.title')}</h2>
+            {note === null && <p className="mt-1 text-xs leading-relaxed text-ink-3">{t('partner.subtitle')}</p>}
           </div>
           <button type="button" className="rounded-lg p-1.5 text-ink-3 hover:bg-fill-hover" aria-label={t('partner.close')} onClick={cancel}><X size={17} /></button>
         </header>
-        {draft ? (
+        {note !== null ? (
+          <div className="min-h-0 flex-1 overflow-auto p-5 sm:p-8">
+            <div className="mx-auto max-w-xl">
+              <div className="mb-6 flex items-center gap-4">
+                <PartnerAvatar avatar={current.avatar} size={64} variant={style} />
+                <div className="min-w-0">
+                  <h3 className="break-words text-lg font-semibold">{t('partner.preferencesFor', { name: current.name })}</h3>
+                  <p className="mt-1 break-words text-sm leading-relaxed text-ink-2">{t('partner.preferenceHelp', { name: current.name })}</p>
+                </div>
+              </div>
+              <textarea className={`${input} min-h-36 resize-y leading-relaxed`} rows={7} maxLength={CHAT_PREFERENCE_LIMIT}
+                aria-label={t('partner.preferences')} placeholder={t('partner.preferencePlaceholder')}
+                value={note} onChange={e => { setNote(e.target.value); setError(''); }} />
+              <div className="mt-1 flex items-center justify-between text-xs text-ink-3">
+                <button type="button" disabled={!note} className="py-2 hover:text-danger disabled:opacity-50"
+                  onClick={() => { setNote(''); setError(''); }}>{t('partner.preferenceClear')}</button>
+                <span>{note.length} / {CHAT_PREFERENCE_LIMIT}</span>
+              </div>
+              {paused && <p className="mt-3 text-sm text-warning">{t('partner.preferencePaused')}</p>}
+            </div>
+          </div>
+        ) : draft ? (
           <div className="min-h-0 flex-1 overflow-auto px-5 py-5">
             <PartnerEditor draft={draft} presets={presets} style={style} chooseStyle={chooseStyle}
               change={patch => { setDirty(true); setError(''); setDraft({ ...draft, ...patch }); }} />
@@ -229,7 +255,7 @@ function PartnerDialog({ scope, onClose }: { scope: string; onClose: () => void 
               <div key={current.id} className="min-h-0 flex-1 overflow-auto p-5 sm:p-6">
                 <div className="flex items-center gap-4">
                   <PartnerAvatar avatar={current.avatar} size={76} variant={style} />
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <h3 className="break-words text-xl font-semibold">{current.name}</h3>
                     {preset ? (
                       <a href={preset.source} className="inline-flex items-center gap-1 text-xs text-primary hover:underline" title={t('partner.details')} target="_blank" rel="noopener noreferrer">
@@ -237,6 +263,11 @@ function PartnerDialog({ scope, onClose }: { scope: string; onClose: () => void 
                       </a>
                     ) : <span className="text-xs text-ink-3">{t('partner.custom')}</span>}
                   </div>
+                  <button type="button" className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-line px-2 py-2 text-xs font-medium text-ink-2 hover:bg-fill-hover"
+                    onClick={() => { setNote(savedNote); setConfirm(null); setError(''); }}>
+                    <MessageCircle size={14} className={savedNote ? 'text-primary' : ''} />{t('partner.preferences')}
+                    {savedNote && <Check size={13} className="text-primary" />}
+                  </button>
                 </div>
                 <div className="mt-4"><PortraitPicker avatar={current.avatar} style={style} choose={chooseStyle} /></div>
                 <h4 className={`mb-2 mt-5 ${label}`}>{t(preset ? 'partner.intro' : 'partner.soul')}</h4>
@@ -270,6 +301,14 @@ function PartnerDialog({ scope, onClose }: { scope: string; onClose: () => void 
                 {t(confirm === 'delete' ? 'partner.deleteYes' : 'partner.discardYes')}
               </button>
             </>
+          ) : note !== null ? (
+            <>
+              <button type="button" className={secondary} onClick={cancel}>{t('partner.cancel')}</button>
+              <button type="button" className={primary} disabled={note.trim() === savedNote}
+                onClick={() => commit(() => { store.setChatPreference(scope, current.id, note); edit(null); }, false)}>
+                {t('partner.preferenceSave')}
+              </button>
+            </>
           ) : draft ? (
             <>
               <button type="button" className={secondary} onClick={cancel}>{t('partner.cancel')}</button>
@@ -301,13 +340,14 @@ function PartnerDialog({ scope, onClose }: { scope: string; onClose: () => void 
 export default function PartnerChooser({ scope }: { scope: string }) {
   const t = useT();
   const [open, setOpen] = useState(false);
-  const active = useActivePartner(scope);
+  const chief = useChiefIdentity(scope);
+  const { selected } = usePartnerShelf(scope);
   return (
     <>
-      <button type="button" aria-haspopup="dialog" data-testid="partner-chooser" title={t('partner.choose')} aria-label={active ? t('partner.choose') + ' · ' + active.name : t('partner.choose')}
+      <button type="button" aria-haspopup="dialog" data-testid="partner-chooser" title={t('partner.choose')} aria-label={selected ? t('partner.choose') + ' · ' + chief.name : t('partner.choose')}
         onClick={() => setOpen(true)} className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-surface-4 px-2 text-xs font-medium hover:border-primary/50">
-        {active ? <PartnerAvatar avatar={active.avatar} size={21} variant={active.style} /> : <UserRound size={13} />}
-        <span className="max-w-[80px] truncate @max-[298px]/brief:sr-only">{active?.name ?? t('partner.choose')}</span>
+        <PartnerAvatar {...chief} size={22} />
+        <span className="max-w-[80px] truncate @max-[298px]/brief:sr-only">{selected ? chief.name : t('partner.choose')}</span>
         <ChevronDown size={12} className="@max-[298px]/brief:hidden" />
       </button>
       {open && <PartnerDialog key={scope} scope={scope} onClose={() => setOpen(false)} />}

@@ -23,7 +23,7 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { openCodexNewThread } from '../agent/codexTransfer';
 import { useI18n, useT, type MessageKey, type TranslateFn } from '../i18n';
 import {
@@ -69,11 +69,13 @@ import { useWorkLedger } from '../stores/workLedger';
 import { buildSkillExecutionPrompt, useButlerSkills } from '../stores/butlerSkills';
 import { useAuth } from '../stores/auth';
 import { useBotProfiles } from '../stores/botProfiles';
-import { BUILTIN_BUTLER_BOT_ID } from '../lib/botProfiles';
-import { useActivePartner } from '../stores/partners';
+import { ChiefSpeaker, useThreadChief } from './useChiefIdentity';
 import PartnerAvatar from './PartnerAvatar';
 import { useButlerCognition } from '../stores/butlerCognition';
 import { resolveButlerAccountScope, useButlerMemory, type ButlerMemoryEntry } from '../stores/butlerMemory';
+import { readPartnerShelf, usePartnerShelf } from '../stores/partners';
+import { canUsePreferences } from '../agent/partnerPrompt';
+import { createWorkAccountGuard } from '../agent/workAccountGuard';
 import KetchupConversationBanner from './KetchupConversationBanner';
 import { BotAssistantMessageBody, BotCardReplyContext } from './BotStructuredMessageCards';
 import { extractStructuredCardsFromMessage } from '../lib/botStructuredCards';
@@ -125,7 +127,7 @@ function ConversationMessage({
   const workspaceRoot = useCodexWorkspace((state) => state.workspaceRoot);
   const selectedModel = useCodexWorkspace((state) => state.selectedModel);
   const isAssistant = entry.role === 'assistant';
-  const engineName = 'Pi';
+  const chief = useContext(ChiefSpeaker);
   const [skillSaveOpen, setSkillSaveOpen] = useState(false);
   const [skillNameDraft, setSkillNameDraft] = useState('');
   const [savingSkill, setSavingSkill] = useState(false);
@@ -194,10 +196,10 @@ function ConversationMessage({
       >
         {isAssistant ? (
           <>
-            <span className="flex h-5 w-5 items-center justify-center rounded-md border border-line-strong bg-surface-4 text-ink shadow-raise">
+            {chief ? <PartnerAvatar {...chief} size={22} /> : <span className="flex h-5 w-5 items-center justify-center rounded-md border border-line-strong bg-surface-4 text-ink shadow-raise">
               <Bot size={12} aria-hidden="true" />
-            </span>
-            <span className="font-semibold text-ink">{engineName}</span>
+            </span>}
+            <span className="font-semibold text-ink">{chief?.name ?? 'Pi'}</span>
             {modelTag ? (
               <span className="font-mono text-xs font-normal text-ink-3">{modelTag}</span>
             ) : null}
@@ -477,16 +479,12 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
   const memoryPaused = useButlerMemory((state) => state.memoryPaused);
   const botAccountScope = useAuth(() => resolveButlerAccountScope());
   const activeBotId = useBotProfiles((state) => state.activeBotId);
-  const partner = useActivePartner(botAccountScope);
-  const isChief = useCodexWorkspace(state => {
-    const thread = activeThreadId ? state.threadStates[activeThreadId] : null;
-    if (thread?.backgroundWorker) return false;
-    if (thread?.ownerBotId) return thread.ownerBotId === BUILTIN_BUTLER_BOT_ID;
-    return activeBotId === BUILTIN_BUTLER_BOT_ID && workspaceRoot === butlerWorkspaceRoot;
-  });
+  const chief = useThreadChief(botAccountScope, activeThreadId);
+  const isChief = chief !== null;
   const [recalledMemories, setRecalledMemories] = useState<ButlerMemoryEntry[]>([]);
   const [recalledExpanded, setRecalledExpanded] = useState(false);
   const [memoryCandidate, setMemoryCandidate] = useState<MemoryCandidate | null>(null);
+  const { selected: partnerId } = usePartnerShelf(botAccountScope);
   const [composerToken, setComposerToken] = useState<ActiveComposerToken | null>(null);
   const [pickerFiles, setPickerFiles] = useState<string[]>([]);
   const [pickerLoading, setPickerLoading] = useState(false);
@@ -845,30 +843,51 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
     await connect();
   };
 
-  const dispatchRequest = async (request: AgentComposerRequest): Promise<void> => {
+  const privateChat = !linkedCard || linkedCard.state.visibility === 'private';
+  useEffect(() => {
+    setMemoryCandidate(null);
+    setRecalledMemories([]);
+    setRecalledExpanded(false);
+  }, [botAccountScope, activeBotId, partnerId, composerKey, privateChat, memoryPaused]);
+
+  function sameConversation(threadId: string | null) {
+    const current = useCodexWorkspace.getState();
+    return current.scope === scope && current.workspaceRoot === workspaceRoot
+      && (current.activeThreadId ?? null) === threadId && useBotProfiles.getState().activeBotId === activeBotId
+      && readPartnerShelf(botAccountScope).selected === partnerId;
+  }
+
+  const dispatchRequest = async (draftRequest: AgentComposerRequest, originalText?: string): Promise<void> => {
+    const cleanText = parseRecalledMemoryBlock(draftRequest.text).cleanText;
+    const request = privateChat && canUsePreferences(botAccountScope) ? draftRequest : { ...draftRequest, text: cleanText };
     let requestKey = composerKey;
+    let recipient = request.target.recipientId;
+    const guard = createWorkAccountGuard(botAccountScope);
     let submitted = false;
     stickToBottom.current = true;
     useButlerCognition.getState().recordUserActivity(Date.now(), 'butler');
     try {
+      guard.assertCurrent();
       await send(request.text, request.images, request.options.mode, {
         threadId: request.target.recipientId ?? undefined,
         workspaceRoot: request.target.workspaceRoot,
         scope: request.target.scope,
+        privateChat,
         onSubmitted: () => { submitted = true; },
         onThreadCreated: (threadId) => {
+          recipient = threadId;
           requestKey = useAgentComposerDrafts.getState().bindRecipient(requestKey, request.id, threadId);
         },
       });
       useAgentComposerDrafts.getState().finish(requestKey, request.id);
-      if (!useButlerMemory.getState().memoryPaused) {
-        const cleanUserText = request.text.replace(/^<recalled_memory>[\s\S]*?<\/recalled_memory>\s*/u, '');
+      if (privateChat && guard.isCurrent() && sameConversation(recipient) && canUsePreferences(botAccountScope)) {
         const candidates = extractMemoryCandidates(
-          cleanUserText,
+          originalText ?? cleanText,
           '',
           useButlerMemory.getState().memories,
         );
-        setMemoryCandidate(candidates[0] ?? null);
+        const saved = partnerId && isChief && readPartnerShelf(botAccountScope).preferences[partnerId];
+        setMemoryCandidate(candidates.find(c => !saved || !saved.split('\n').includes(c.content)) ?? null);
       }
     } catch (reason) {
       useAgentComposerDrafts.getState().finish(requestKey, request.id, reason, submitted);
@@ -885,7 +904,9 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
     const plannedText = planMode && textWithRefs.trim() && !textWithRefs.includes(prefix)
       ? `${prefix}\n\n${textWithRefs}`
       : textWithRefs;
-    const recall = await recallForPrompt(plannedText, workspaceRoot);
+    const guard = createWorkAccountGuard(botAccountScope);
+    const recall = privateChat ? await recallForPrompt(plannedText, workspaceRoot) : { memories: [], promptBlock: '' };
+    if (!guard.isCurrent() || !sameConversation(composerTarget.recipientId)) return;
     setRecalledMemories(recall.memories);
     setRecalledExpanded(false);
     const finalText = recall.promptBlock
@@ -895,7 +916,7 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
     if (request) {
       if (activeWorkRefs.length > 0) clearComposerWorkRefs();
       setComposerToken(null);
-      await dispatchRequest(request);
+      await dispatchRequest(request, text);
     }
   };
 
@@ -1132,8 +1153,11 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
                 <PanelLeft size={16} />
               </button>
             ) : null}
-            {isChief && partner && (
-              <span title={partner.name} className="inline-flex shrink-0"><PartnerAvatar avatar={partner.avatar} size={26} variant={partner.style} /></span>
+            {chief && (
+              <span title={chief.name} className="inline-flex shrink-0 items-center gap-1.5">
+                <PartnerAvatar {...chief} size={26} />
+                <span className="max-w-[8em] truncate text-xs font-medium text-ink-2 max-sm:sr-only">{chief.name}</span>
+              </span>
             )}
             <h2 className="text-sm font-semibold text-ink truncate">{title}</h2>
             {workspaceRoot && !splitStageActive ? (
@@ -1297,7 +1321,7 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
         <main ref={scrollRef} onScroll={onScroll} className="codex-native-transcript">
           {!desktopRuntime ? (
             <div className="codex-native-landing">
-              <span><Bot size={24} aria-hidden="true" /></span>
+              {chief ? <PartnerAvatar {...chief} size={44} /> : <span><Bot size={24} aria-hidden="true" /></span>}
               <h1>{t('butler.conversation.webLandingTitle')}</h1>
               <p>{t('butler.conversation.webLandingDesc')}</p>
             </div>
@@ -1340,7 +1364,7 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
             </div>
           ) : messages.length === 0 && !running && status !== 'external' && status !== 'interrupted' ? (
             <div className="codex-native-landing work-first-welcome">
-              <span><Bot size={22} aria-hidden="true" /></span>
+              {chief ? <PartnerAvatar {...chief} size={44} /> : <span><Bot size={22} aria-hidden="true" /></span>}
               <h1>{t('butler.conversation.welcomeHeading')}</h1>
               <div className="codex-native-suggestions work-first-suggestions">
                 {suggestions.map((suggestion) => (
@@ -1356,6 +1380,7 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
             </div>
           ) : (
             <BotCardReplyContext.Provider value={{ accountScope: botAccountScope, botId: activeBotId, onSendReply: handleCardReply, onDraftReply: handleCardDraft }}>
+            <ChiefSpeaker.Provider value={chief}>
             <div className="codex-native-transcript-inner space-y-4 py-6">
               {status === 'connecting' || status === 'idle' || status === 'unavailable' ? (
                 <div role={status === 'unavailable' ? 'alert' : 'status'} className="rounded-lg border border-line bg-surface-2 p-3 text-xs text-ink-2">
@@ -1442,6 +1467,7 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
                 ? <div className="codex-native-inline-error" role="alert">{error}</div>
                 : null}
             </div>
+            </ChiefSpeaker.Provider>
             </BotCardReplyContext.Provider>
           )}
         </main>
@@ -1495,8 +1521,8 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
             }}
           >
             <div className="work-first-composer-target" id="butler-composer-target">
-              <Bot size={13} aria-hidden="true" />
-              <span>{t('butler.conversation.sendToButler')}</span>
+              {chief ? <PartnerAvatar {...chief} size={18} /> : <Bot size={13} aria-hidden="true" />}
+              <span className="max-w-[10em] truncate">{chief?.name ?? t('butler.conversation.sendToButler')}</span>
               <span aria-hidden="true">·</span>
               <strong>{activeThreadId ? linkedCard?.title || title : t('butler.conversation.newTaskTitle')}</strong>
               {planMode ? (
@@ -1506,6 +1532,8 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
               ) : null}
             </div>
             <ButlerMemoryNotices
+              accountScope={botAccountScope}
+              partnerId={isChief && privateChat ? partnerId : null}
               recalledMemories={recalledMemories}
               setRecalledMemories={setRecalledMemories}
               recalledExpanded={recalledExpanded}

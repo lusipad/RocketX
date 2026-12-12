@@ -605,7 +605,8 @@ test('buildKetchupFeed deduplicates insight/away/attention by vetoActionId, sess
     makeInsight({ id: 'ins-silent', level: 'silent_log', title: 'Silent log item' }),
     makeInsight({ id: 'ins-dismissed', status: 'dismissed', title: 'Dismissed item' }),
     makeInsight({ id: 'ins-acted', status: 'acted', title: 'Acted item' }),
-    makeInsight({ id: 'ins-kept', title: 'Fresh insight', status: 'acknowledged' }),
+    makeInsight({ id: 'ins-read', title: 'Read insight', status: 'acknowledged' }),
+    makeInsight({ id: 'ins-kept', title: 'Fresh insight' }),
   ];
 
   const feed = buildKetchupFeed({
@@ -628,7 +629,7 @@ test('buildKetchupFeed deduplicates insight/away/attention by vetoActionId, sess
   ]);
   const awayItem = feed.decisions.find((d) => d.id === 'away:away-kept')!;
   assert.deepEqual(awayItem.quickOptions, ['Option A', 'Option B']);
-  assert.equal(feed.decisions.find((d) => d.id === 'insight:ins-kept')!.seen, true);
+  assert.equal(feed.decisions.find((d) => d.id === 'insight:ins-kept')!.seen, false);
 });
 
 test('buildKetchupFeed redacts raw and obfuscated secrets without collapsing distinct redacted titles', () => {
@@ -1477,7 +1478,7 @@ test(
     assert.equal(sugRes.reachedEscalationThreshold, false);
     assert.equal(
       useBotLookAround.getState().suggestions.find((s) => s.id === 's-dismiss')?.status,
-      'dismissed',
+      'skipped',
     );
 
     useButlerCognition.setState({

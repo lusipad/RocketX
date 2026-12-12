@@ -126,7 +126,7 @@ export interface BotLookAroundActions {
     accountScope: string,
     suggestionId: string,
     status: Exclude<BotSuggestionStatus, 'open'>,
-    options?: { vetoActionId?: string; nowMs?: number; skipTitleSuppression?: boolean },
+    options?: { vetoActionId?: string; sessionKey?: string; ciPassedAt?: number; nowMs?: number },
   ) => BotProactiveSuggestion | null;
   attachVetoToSuggestion: (
     accountScope: string,
@@ -353,6 +353,7 @@ function sanitizeRef(raw: unknown): BotSuggestionRef | undefined {
     if (containsAnySecret(val)) return;
     const clean = sanitizeSingleLine(val, maxLen);
     if (!clean || containsAnySecret(clean)) return;
+    if (field === 'sessionKey' && (clean !== val || !isSafeMapKey(clean))) return;
     ref[field] = clean;
     hasField = true;
   };
@@ -561,6 +562,12 @@ function sanitizeSuggestions(raw: unknown): BotProactiveSuggestion[] {
       continue;
     }
     const ref = sanitizeRef(rec.ref);
+    const passedAt = rec.ref?.ciPassedAt;
+    if (ref && rec.kind === 'ci_failed' && rec.status === 'started'
+      && typeof passedAt === 'number' && Number.isFinite(passedAt)
+      && passedAt > Math.max(ref.ciObservedAt ?? rec.createdAt, rec.resolvedAt ?? 0)) {
+      ref.ciPassedAt = passedAt;
+    }
     const vetoActionId = sanitizeOptionalNote(rec.vetoActionId, 128);
 
     out.push({
@@ -1039,7 +1046,7 @@ export const useBotLookAround = create<BotLookAroundStore>((set, get) => ({
           (item) =>
             item.botId === botId &&
             item.dedupeKey === dedupeKey &&
-            (item.status === 'started' || item.status === 'vetoed'),
+            (item.status === 'started' || item.status === 'vetoed' || item.status === 'skipped'),
         );
         if (alreadyHandled) {
           continue;
@@ -1179,19 +1186,29 @@ export const useBotLookAround = create<BotLookAroundStore>((set, get) => ({
     const current = get();
     const bucket = resolveBucketForScope(current, scope);
     const existing = bucket.suggestions.find((item) => item.id === suggestionId);
-    if (!existing) {
+    if (!existing || (status === 'skipped' && (existing.status !== 'open' || existing.vetoActionId))) {
       return null;
     }
 
     const vetoActionId = sanitizeOptionalNote(options?.vetoActionId, 128) ?? existing.vetoActionId;
+    const isCiStart = existing.kind === 'ci_failed' && status === 'started';
+    const sessionKey = isCiStart && options?.sessionKey
+      ? sanitizeRef({ sessionKey: options.sessionKey })?.sessionKey : undefined;
+    const ciPassedAt = options?.ciPassedAt;
+    if (ciPassedAt !== undefined && (!isCiStart || existing.status !== 'started' || existing.ref?.ciPassedAt
+      || !Number.isFinite(ciPassedAt) || ciPassedAt <= Math.max(existing.ref?.ciObservedAt ?? existing.createdAt, existing.resolvedAt ?? 0))) {
+      return null;
+    }
 
     const updated: BotProactiveSuggestion = {
       ...existing,
       status,
       updatedAt: safeNow,
-      resolvedAt: safeNow,
+      resolvedAt: isCiStart && existing.status === 'started' ? existing.resolvedAt : safeNow,
       ...(vetoActionId !== undefined ? { vetoActionId } : {}),
     };
+    if (sessionKey) updated.ref = { ...updated.ref, sessionKey };
+    if (ciPassedAt !== undefined) updated.ref = { ...updated.ref, ciPassedAt };
 
     let nextDismissedKeys = bucket.dismissedKeys;
     let nextDismissedTitleKeys = bucket.dismissedTitleKeys;
@@ -1203,8 +1220,7 @@ export const useBotLookAround = create<BotLookAroundStore>((set, get) => ({
         SUGGESTION_LIMITS.maxDismissedKeys,
       );
       // CI titles are human-readable and omit the SHA. Dismissing this run must not suppress a new one.
-      if (status === 'dismissed' && !options?.skipTitleSuppression
-        && existing.kind !== 'ci_failed' && existing.normalizedTitleKey.length > 0) {
+      if (status === 'dismissed' && existing.kind !== 'ci_failed' && existing.normalizedTitleKey.length > 0) {
         nextDismissedTitleKeys = upsertTimestampMap(
           bucket.dismissedTitleKeys,
           existing.normalizedTitleKey,

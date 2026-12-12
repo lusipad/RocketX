@@ -24,15 +24,14 @@ import {
 } from '../agent/botOrchestrationRuntime';
 import { useT, type MessageKey } from '../i18n';
 import type { BotPermissionMode, BotProfileRecord } from '../lib/botProfiles';
+import { BOT_ACTION_MODES, deriveBotTrustTier, trustTierToBadgeCode } from '../lib/ketchupFeed';
 import {
-  BOT_TRUST_TIERS,
   createEmptyBotTrustStats,
   DEFAULT_VETO_DELAY_SECONDS,
   detectRecurrentCorrections,
   evaluateBotTrustRecommendation,
   formatVetoCountdown,
   VETO_DELAY_PRESETS,
-  type BotTrustTier,
   type BotVetoActionRecord,
   type HardRuleTargetKind,
   type RecurrentCorrectionCandidate,
@@ -57,17 +56,11 @@ export interface BotTrustVetoPanelProps {
   active?: boolean;
   availableAcpAgents?: Array<{ id: string; name: string; preset?: string; enabled: boolean }>;
   onApplyPermissionMode?: (mode: BotPermissionMode) => Promise<void> | void;
+  onEditPermissions: () => void;
 }
 
 const DEFAULT_LOCAL_SCOPE = 'local-user@local';
 const RECENT_HISTORY_LIMIT = 5;
-
-const TIER_LABEL_KEYS: Record<BotTrustTier, MessageKey> = {
-  readonly: 'agent.bots.trust.tier.readonly',
-  confirm: 'agent.bots.trust.tier.confirm',
-  optimistic_veto: 'agent.bots.trust.tier.optimistic_veto',
-  autonomous: 'agent.bots.trust.tier.autonomous',
-};
 
 const DELAY_PRESET_KEYS: Record<VetoDelayPreset, MessageKey> = {
   300: 'agent.bots.trust.delayPreset.300',
@@ -126,12 +119,6 @@ function errorMessageOf(error: unknown): string {
 function formatPercent(ratio: number): string {
   const safe = Number.isFinite(ratio) ? Math.min(1, Math.max(0, ratio)) : 0;
   return `${Math.round(safe * 100)}%`;
-}
-
-function deriveCurrentTier(permissionMode: BotPermissionMode, optimisticMode: boolean): BotTrustTier {
-  if (permissionMode === 'readonly') return 'readonly';
-  if (permissionMode === 'autonomous') return 'autonomous';
-  return optimisticMode ? 'optimistic_veto' : 'confirm';
 }
 
 function parsePositiveBudgetInt(raw: string, fallback: number): number {
@@ -193,6 +180,7 @@ export function BotTrustVetoPanel({
   active = true,
   availableAcpAgents = [],
   onApplyPermissionMode,
+  onEditPermissions,
 }: BotTrustVetoPanelProps) {
   const t = useT();
   const normalizedScope = normalizeScope(accountScope);
@@ -240,7 +228,8 @@ export function BotTrustVetoPanel({
     [scopeMatches, rawTrustStatsByBotId, bot.id],
   );
 
-  const currentTier = deriveCurrentTier(bot.permissionMode, optimisticMode);
+  const currentTier = deriveBotTrustTier(bot.permissionMode, optimisticMode);
+  const currentMode = BOT_ACTION_MODES[trustTierToBadgeCode(currentTier)];
   const recommendation = useMemo(
     () => evaluateBotTrustRecommendation(currentTier, botStats),
     [currentTier, botStats],
@@ -410,7 +399,7 @@ export function BotTrustVetoPanel({
     if (recommendation.direction === 'hold') return;
     const expectedKey = targetKey;
     const nextTier = recommendation.suggestedTier;
-    const tierLabel = t(TIER_LABEL_KEYS[nextTier]);
+    const tierLabel = t(BOT_ACTION_MODES[trustTierToBadgeCode(nextTier)].label);
     setApplyingTier(true);
     setTierError(null);
     try {
@@ -663,6 +652,19 @@ export function BotTrustVetoPanel({
 
   return (
     <div className="space-y-4">
+      <section className="flex items-center justify-between gap-3 rounded-2xl border border-line bg-surface-4 p-4 shadow-raise">
+        <div>
+          <h4 className="flex items-center gap-1.5 text-sm font-semibold text-ink">
+            <ShieldCheck size={15} className="shrink-0 text-primary" aria-hidden="true" />
+            {t('agent.bots.trust.ladderTitle', { mode: t(currentMode.label) })}
+          </h4>
+          <p className="mt-1 text-xs leading-relaxed text-ink-2">{t(currentMode.hint)}</p>
+        </div>
+        <button type="button" onClick={onEditPermissions} className="shrink-0 rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-ink hover:bg-fill-hover">
+          {t('common.edit')}
+        </button>
+      </section>
+
       {/* 0. Scheduled Proactive Look Around & Auto-Veto Config */}
       <BotLookAroundSettingsCard accountScope={accountScope} botId={bot.id} />
 
@@ -779,53 +781,6 @@ export function BotTrustVetoPanel({
 
       {/* 2. Trust Ladder & Optimistic Veto Config */}
       <section className="space-y-3.5 rounded-2xl border border-line bg-surface-4 p-4 shadow-raise">
-        <div>
-          <div className="flex items-center gap-1.5">
-            <ShieldCheck size={14} className="text-primary" aria-hidden="true" />
-            <h4 className="text-xs font-semibold text-ink">{t('agent.bots.trust.ladderTitle')}</h4>
-          </div>
-          <p className="mt-0.5 text-xs leading-relaxed text-ink-3">
-            {t('agent.bots.trust.ladderDesc')}
-          </p>
-        </div>
-
-        {/* 4-step tier pill bar */}
-        <ol className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
-          {BOT_TRUST_TIERS.map((tier, index) => {
-            const currentIndex = BOT_TRUST_TIERS.indexOf(currentTier);
-            const isCurrent = tier === currentTier;
-            const isPassed = index < currentIndex;
-            const label = t(TIER_LABEL_KEYS[tier]);
-            return (
-              <li
-                key={tier}
-                aria-current={isCurrent ? 'step' : undefined}
-                aria-label={t('agent.bots.trust.tierStepAria', { step: index + 1, label })}
-                className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-xs font-medium transition ${
-                  isCurrent
-                    ? 'border-primary/50 bg-primary-light text-primary shadow-raise'
-                    : isPassed
-                      ? 'border-line bg-surface-2 text-ink'
-                      : 'border-line-soft bg-surface-2/50 text-ink-3'
-                }`}
-              >
-                <span
-                  className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-2xs font-semibold tabular-nums ${
-                    isCurrent
-                      ? 'bg-primary text-white'
-                      : isPassed
-                        ? 'bg-success/20 text-success'
-                        : 'bg-fill-2 text-ink-3'
-                  }`}
-                >
-                  {index + 1}
-                </span>
-                <span className="truncate">{label}</span>
-              </li>
-            );
-          })}
-        </ol>
-
         {/* Stats grid */}
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
           <div className="rounded-xl border border-line-soft bg-surface-2/70 px-2.5 py-2">
@@ -895,13 +850,9 @@ export function BotTrustVetoPanel({
                     recommendation.direction === 'upgrade' ? 'text-success' : 'text-warning'
                   }`}
                 >
-                  {recommendation.direction === 'upgrade'
-                    ? t('agent.bots.trust.recommendUpgradeTitle', {
-                        tier: t(TIER_LABEL_KEYS[recommendation.suggestedTier]),
-                      })
-                    : t('agent.bots.trust.recommendDowngradeTitle', {
-                        tier: t(TIER_LABEL_KEYS[recommendation.suggestedTier]),
-                      })}
+                  {t('agent.bots.trust.recommendUpgradeTitle', {
+                    tier: t(BOT_ACTION_MODES[trustTierToBadgeCode(recommendation.suggestedTier)].label),
+                  })}
                 </div>
                 <p className="mt-0.5 text-xs leading-relaxed text-ink-2">
                   {t(recommendationReasonKey)}

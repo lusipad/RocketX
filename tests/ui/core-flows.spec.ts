@@ -2370,13 +2370,13 @@ test('打开管家页后可返回消息', async ({ page }) => {
   await expect(page.getByRole('complementary', { name: 'AI 管家导航' })).toBeVisible();
   await expect(butlerSection.getByRole('group', { name: '管家执行引擎' })).toHaveCount(0);
   await expect(page.getByTestId('ketchup-home-surface')).toBeVisible();
-  await page.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^同事/ }).click();
+  await page.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^对话$/ }).click();
   await expect(page.getByRole('region', { name: '任务', exact: true })).toBeVisible();
   expect(await page.evaluate(() => localStorage.getItem('rocketx.butler.task-provider'))).toBeNull();
   await page.getByRole('navigation').getByRole('button', { name: /^消息/ }).click();
   await butlerSection.getByRole('button', { name: /^管家/ }).click();
   await expect(page.getByTestId('ketchup-home-surface')).toBeVisible();
-  await page.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^同事/ }).click();
+  await page.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^对话$/ }).click();
   await expect(page.getByRole('region', { name: '任务', exact: true })).toBeVisible();
   expect(pageErrors).toEqual([]);
 });
@@ -2393,10 +2393,10 @@ test('管家在 Web 端提供桌面执行引导并保持只读', async ({ page }
     await mobileNav.click();
     await page.getByRole('dialog', { name: '任务列表', exact: true })
       .getByRole('navigation', { name: 'AI 协作' })
-      .getByRole('button', { name: /^同事/ })
+      .getByRole('button', { name: /^对话$/ })
       .click();
   } else {
-    await page.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^同事/ }).click();
+    await page.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^对话$/ }).click();
   }
   await expect(page.getByRole('heading', { name: '在桌面端向管家交代事情' })).toBeVisible();
   await expect(page.getByRole('textbox', { name: '给管家的要求' })).toBeDisabled();
@@ -2429,7 +2429,7 @@ test('Pi 与无 AI 的运行时选择在重启后生效，无 AI 只禁用执行
   }
   const myWorkBtn = butlerNav.getByRole('button', { name: '我的工作', exact: true });
   await expect(myWorkBtn).toBeVisible();
-  const teamBtn = butlerNav.getByRole('button', { name: /^同事/ });
+  const teamBtn = butlerNav.getByRole('button', { name: /^对话$/ });
   if (await teamBtn.isVisible()) {
     await teamBtn.click();
   } else {
@@ -3786,7 +3786,7 @@ test('Pi 管家的本地目录操作与已安排任务归在管家，不占用�
   await page.getByRole('navigation').getByRole('button', { name: /^管家/ }).click();
   await expect(page.getByRole('button', { name: '执行间', exact: true })).toHaveCount(0);
   await expect(page.getByTestId('ketchup-home-surface')).toBeVisible();
-  await page.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^同事/ }).click();
+  await page.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^对话$/ }).click();
   await expect(page.getByRole('region', { name: '任务', exact: true })).toBeVisible();
   await expect(page.getByRole('heading', { name: '在桌面端向管家交代事情' })).toBeVisible();
   await expect(page.getByRole('button', { name: '执行间', exact: true })).toHaveCount(0);

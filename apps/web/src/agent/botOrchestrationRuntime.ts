@@ -105,8 +105,8 @@ import { useWorkLedger } from '../stores/workLedger';
 import { capDelegationAutonomy, type WorkAutonomyMode } from './chiefOfStaff';
 import { agentDeviceId } from './device';
 import { renderDispatchSpec } from './dispatchSpec';
-import { partnerSoul } from './partnerPrompt';
-import { butlerTurnPolicy } from './partnerTurn';
+import { canUsePreferences, partnerSoul } from './partnerPrompt';
+import { butlerTurnPolicy, partnerBotName } from './partnerTurn';
 
 const DEFAULT_LOCAL_SCOPE = 'local-user@local';
 const MAILBOX_POLL_LIMIT = 200;
@@ -135,6 +135,7 @@ export interface StartBotSessionInput {
   botId: string;
   initialPrompt?: string;
   agentIdOverride?: string;
+  requireIdle?: boolean;
 }
 
 export interface StartBotSessionResult {
@@ -193,6 +194,7 @@ export interface BotOrchestrationDrivers {
     preamble: string;
     initialPrompt?: string;
     existingThreadId?: string | null;
+    requireIdle?: boolean;
   }) => Promise<{ threadId: string; workspaceRoot: string; reused?: boolean }>;
   wakeCodexThread: (input: {
     threadId: string;
@@ -722,6 +724,7 @@ const defaultDrivers: BotOrchestrationDrivers = {
     title,
     initialPrompt,
     existingThreadId,
+    requireIdle,
   }) => {
     const ws = useCodexWorkspace.getState();
     const normalizedExisting = normalizeOptionalString(existingThreadId);
@@ -773,6 +776,7 @@ const defaultDrivers: BotOrchestrationDrivers = {
     const trimmedPrompt = normalizeOptionalString(initialPrompt);
     if (trimmedPrompt) {
       const latestWs = useCodexWorkspace.getState();
+      if (requireIdle) assertIdleBotSession(bot, threadId);
       const sendWorkspaceRoot =
         latestWs.threadStates[threadId]?.workspaceRoot || resolvedWorkspaceRoot;
       await latestWs.send(trimmedPrompt, [], undefined, {
@@ -2806,7 +2810,8 @@ function formatLinkedWorkersSummary(workers: readonly WorkerOriginRecord[]): str
 export async function buildActiveBotTurnContext(
   accountScope: string,
   botId?: string | null,
-  mode: 'interactive' | 'ambient' = 'interactive',
+  mode: 'interactive' | 'ambient' | 'private' = 'interactive',
+  reset = false,
 ): Promise<ActiveBotTurnContext> {
   const scope = normalizeScope(accountScope);
   let state = useBotProfiles.getState();
@@ -2844,13 +2849,15 @@ export async function buildActiveBotTurnContext(
   const chief = bot.id === BUILTIN_BUTLER_BOT_ID && resolveButlerAccountScope() === scope;
   const style = chief && mode === 'ambient' ? partnerSoul(scope) : '';
   const identity = buildBotSessionPreamble({
-    bot,
+    bot: { ...bot, name: partnerBotName(scope, bot) },
     soulContent: [style, home?.soulContent].filter(Boolean).join('\n\n'),
-    memoryContent: home?.memoryContent ?? null,
+    memoryContent: bot.id !== BUILTIN_BUTLER_BOT_ID || canUsePreferences(scope) ? home?.memoryContent : null,
     linkedWorkersSummary,
   });
   const pstack = chief && bot.engineKind === 'acp' && !style ? await bundledPstackForAcp(scope) : undefined;
-  const preamble = chief && !style ? await butlerTurnPolicy(scope, pstack, identity, false, bot.engineKind) : identity;
+  const preamble = chief && !style
+    ? await butlerTurnPolicy(scope, pstack, identity, reset, bot.engineKind, mode === 'private')
+    : identity;
 
   return {
     accountScope: scope,
@@ -2900,6 +2907,35 @@ function resolveAcpBotAgentId(
   return chosenId;
 }
 
+export class BotSessionBusyError extends Error {}
+
+const pendingHandoffs = new Set<string>();
+
+// A briefing item is a new assignment, never a steer or a queued follow-up to whatever the Bot is doing.
+function assertIdleBotSession(bot: BotProfileRecord, threadId = bot.activeChatThreadId): void {
+  if (bot.engineKind === 'acp') {
+    const session = bot.activeAcpSessionKey && useAcpAgents.getState().sessions[bot.activeAcpSessionKey];
+    if (session && (['running', 'connecting', 'waiting_approval'].includes(session.status)
+      || session.pendingPermissions.length || session.queuedPrompts?.length)) throw new BotSessionBusyError();
+  } else if (threadId) {
+    const ws = useCodexWorkspace.getState();
+    const thread = ws.threadStates[threadId];
+    if (thread ? (thread.activeTurnId || ['running', 'connecting', 'waiting-input'].includes(thread.status)
+      || thread.queuedMessages.length || thread.pendingRequests.length)
+      : ws.threads.some(t => t.id === threadId && t.status?.type === 'active')) throw new BotSessionBusyError();
+  }
+}
+
+export function showStartedBotSession(started: StartBotSessionResult): void {
+  if (started.targetKind === 'acp_session') {
+    const acp = useAcpAgents.getState();
+    acp.setActiveSession(started.sessionRef);
+    useUI.getState().openAcpHub(acp.sessions[started.sessionRef]?.agentId);
+  } else {
+    useUI.getState().openButlerConversation();
+  }
+}
+
 /**
  * Engine-agnostic Bot session launcher:
  * - Hydrates Bots if empty and refuses missing or paused Bots
@@ -2931,6 +2967,19 @@ export async function startBotSession(
     );
   }
 
+  if (!input.requireIdle) return launchBotSession(scope, bot, input);
+  const key = JSON.stringify([scope, bot.id]);
+  if (pendingHandoffs.has(key)) throw new BotSessionBusyError();
+  assertIdleBotSession(bot);
+  pendingHandoffs.add(key);
+  try {
+    return await launchBotSession(scope, bot, input);
+  } finally {
+    pendingHandoffs.delete(key);
+  }
+}
+
+async function launchBotSession(scope: string, bot: BotProfileRecord, input: StartBotSessionInput): Promise<StartBotSessionResult> {
   const turnContext = await buildActiveBotTurnContext(scope, bot.id);
   const initialPrompt = normalizeOptionalString(input.initialPrompt) ?? undefined;
 
@@ -2939,13 +2988,14 @@ export async function startBotSession(
       await useAcpAgents.getState().hydrate().catch(() => undefined);
     }
     const agentId = resolveAcpBotAgentId(bot, input.agentIdOverride);
+    if (input.requireIdle) assertIdleBotSession(bot);
     useBotProfiles.getState().selectBot(bot.id);
     const started = await activeDrivers.startAcpBotSession({
       accountScope: scope,
       bot,
       agentId,
       homeDir: bot.homeDir,
-      title: bot.name,
+      title: partnerBotName(scope, bot),
       preamble: turnContext.preamble,
       initialPrompt,
       existingSessionKey: bot.activeAcpSessionKey,
@@ -2981,10 +3031,11 @@ export async function startBotSession(
     accountScope: scope,
     bot,
     workspaceRoot: targetWorkspaceRoot,
-    title: bot.name,
+    title: partnerBotName(scope, bot),
     preamble: turnContext.preamble,
     initialPrompt,
     existingThreadId: bot.activeChatThreadId,
+    requireIdle: input.requireIdle,
   });
 
   const latestBot = useBotProfiles.getState().bots.find((item) => item.id === bot.id) ?? bot;
@@ -3343,7 +3394,7 @@ function buildVetoScheduledAttentionItem(
     sourceKind: 'work_card',
     bucket: 'working',
     severity: 'info',
-    title: `${bot.name} · ${record.title}`,
+    title: `${partnerBotName(record.accountScope, bot)} · ${record.title}`,
     summary: `${plan} ${record.summary}`,
     workspaceRoot: bot.linkedWorkspaces[0] ?? null,
     provider: `bot:${bot.slug}`,
@@ -3366,7 +3417,7 @@ function buildVetoReceiptAttentionItem(
     sourceKind: 'work_card',
     bucket: 'done',
     severity: 'info',
-    title: t('agent.reminder.receipt', { bot: bot.name, title: record.title }),
+    title: t('agent.reminder.receipt', { bot: partnerBotName(record.accountScope, bot), title: record.title }),
     summary: t(record.kind === 'external_reply' ? 'agent.reminder.replyReceipt' : 'agent.reminder.publishReceipt'),
     workspaceRoot,
     provider: `bot:${bot.slug}`,

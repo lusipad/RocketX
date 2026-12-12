@@ -20,8 +20,9 @@ import type { ThreadItem } from '../agent/protocol/generated/v2/ThreadItem';
 import type { Turn } from '../agent/protocol/generated/v2/Turn';
 import type { UserInput } from '../agent/protocol/generated/v2/UserInput';
 import { materializeCodexImages } from '../agent/attachments';
-import { partnerRevision } from '../agent/partnerPrompt';
-import { butlerTurnPolicy } from '../agent/partnerTurn';
+import { parseRecalledMemoryBlock } from '../agent/memoryAutoRecall';
+import { canUsePreferences, partnerRevision } from '../agent/partnerPrompt';
+import { butlerTurnPolicy, partnerBotName } from '../agent/partnerTurn';
 import { openCodexThread } from '../agent/codexTransfer';
 import {
   commandRequestMentionsSensitivePath,
@@ -123,7 +124,7 @@ export interface CodexThreadState {
   events: CodexWorkspaceEvent[];
   streamingText: string;
   pendingRequests: CodexPendingRequest[];
-  queuedMessages: Array<{ id: string; text: string; images: CodexImageInput[] }>;
+  queuedMessages: Array<{ id: string; text: string; images: CodexImageInput[]; privateChat?: boolean }>;
 }
 
 interface CodexWorkspaceState {
@@ -144,7 +145,7 @@ interface CodexWorkspaceState {
   streamingText: string;
   composerDraft: string;
   pendingRequests: CodexPendingRequest[];
-  queuedMessages: Array<{ id: string; text: string; images: CodexImageInput[] }>;
+  queuedMessages: CodexThreadState['queuedMessages'];
   models: Model[];
   permissionProfiles: PermissionProfileSummary[];
   skills: SkillMetadata[];
@@ -176,7 +177,7 @@ interface CodexWorkspaceState {
     text: string,
     images?: readonly CodexImageInput[],
     modeOverride?: CodexFollowUpMode,
-    target?: { threadId?: string; workspaceRoot: string; scope: string; onThreadCreated?: (threadId: string) => void; onSubmitted?: () => void },
+    target?: { threadId?: string; workspaceRoot: string; scope: string; privateChat?: boolean; onThreadCreated?: (threadId: string) => void; onSubmitted?: () => void },
   ) => Promise<void>;
   setComposerDraft: (text: string) => void;
   clearComposerDraft: () => void;
@@ -240,6 +241,7 @@ async function resolveActiveBotPreambleForTurn(
   text: string,
   threadWorkspaceRoot: string,
   butlerWorkspaceRoot: string,
+  privateChat = false,
 ): Promise<{ preamble: string; cacheKey: string } | null> {
   if (
     !text
@@ -252,7 +254,7 @@ async function resolveActiveBotPreambleForTurn(
   const thread = useCodexWorkspace.getState().threadStates[threadId];
   const inButlerHome = Boolean(butlerWorkspaceRoot && workspacePathKey(threadWorkspaceRoot) === workspacePathKey(butlerWorkspaceRoot));
   let botState = useBotProfiles.getState();
-  if (!botState.bots.length && inButlerHome && !thread?.backgroundWorker && partnerRevision(currentAccountScope)) {
+  if (!botState.bots.length && inButlerHome && !thread?.backgroundWorker) {
     await botState.hydrateBots(currentAccountScope);
     botState = useBotProfiles.getState();
   }
@@ -273,7 +275,7 @@ async function resolveActiveBotPreambleForTurn(
   const chief = targetBot.id === BUILTIN_BUTLER_BOT_ID && (Boolean(owner) || inButlerHome);
   const revision = chief ? partnerRevision(currentAccountScope) : '';
   let home: BotHomeSnapshot | null = botState.homeByBotId[targetBot.id] ?? null;
-  if (!home && (isCustomBot || revision)) {
+  if (!home && (isCustomBot || chief)) {
     home = await botState.loadBotHome(currentAccountScope, targetBot.id).catch(() => null);
     if (resolveButlerAccountScope() !== currentAccountScope || useBotProfiles.getState().accountScope !== currentAccountScope) {
       throw new Error(t('agent.codexWorkspace.accountSwitchedNotSent'));
@@ -286,14 +288,16 @@ async function resolveActiveBotPreambleForTurn(
   const previous = lastBotPreambleByThread.get(threadId);
   const pstack = chief && (owner || revision || previous) ? currentBundledPstackEntry(currentAccountScope) : undefined;
   if (!revision && !isCustomBot && !hasLoadedHome && !pstack?.enabled && !previous) return null;
-  const cacheKey = JSON.stringify([currentAccountScope, targetBot.id, home?.lastUpdatedAt ?? 0, pstack, revision]);
+  const includeMemory = !chief || canUsePreferences(currentAccountScope);
+  const cacheKey = JSON.stringify([currentAccountScope, targetBot.id, home?.lastUpdatedAt ?? 0, pstack, revision,
+    includeMemory, chief && privateChat]);
   if (previous === cacheKey) return null;
   const identity = isCustomBot || hasLoadedHome ? buildBotSessionPreamble({
-    bot: targetBot,
+    bot: { ...targetBot, name: partnerBotName(currentAccountScope, targetBot) },
     soulContent: home?.soulContent ?? null,
-    memoryContent: home?.memoryContent ?? null,
+    memoryContent: includeMemory ? home?.memoryContent : null,
   }) : '';
-  const preamble = chief ? await butlerTurnPolicy(currentAccountScope, pstack, identity, Boolean(previous)) : identity;
+  const preamble = chief ? await butlerTurnPolicy(currentAccountScope, pstack, identity, Boolean(previous), 'pi_butler', privateChat) : identity;
   if (resolveButlerAccountScope() !== currentAccountScope || useBotProfiles.getState().accountScope !== currentAccountScope) {
     throw new Error(t('agent.codexWorkspace.accountSwitchedNotSent'));
   }
@@ -582,7 +586,9 @@ async function drainQueue(threadId: string): Promise<void> {
   if (thread.status !== 'ready' || thread.queuedMessages.length === 0) return;
   const [next, ...rest] = thread.queuedMessages;
   setThreadState(threadId, (current) => ({ ...current, queuedMessages: rest }));
-  await sendThreadMessage(threadId, next.text, next.images);
+  const text = next.privateChat && !canUsePreferences(resolveButlerAccountScope())
+    ? parseRecalledMemoryBlock(next.text).cleanText : next.text;
+  await sendThreadMessage(threadId, text, next.images, undefined, undefined, { privateChat: next.privateChat });
 }
 
 function onNotification(method: string, value: unknown): void {
@@ -908,7 +914,7 @@ async function sendThreadMessageUnsafe(
   images: readonly CodexImageInput[] = [],
   modeOverride?: CodexFollowUpMode,
   onSubmitted?: () => void,
-  options?: { skipBotPreamble?: boolean },
+  options?: { skipBotPreamble?: boolean; privateChat?: boolean },
 ): Promise<void> {
   const text = value.trim();
   const imageList = [...images];
@@ -918,7 +924,8 @@ async function sendThreadMessageUnsafe(
   const state = useCodexWorkspace.getState();
   const runtime = controller;
   const assertCurrentRuntime = () => {
-    if (!runtime || controller !== runtime || useCodexWorkspace.getState().scope !== scope) {
+    if (!runtime || controller !== runtime || useCodexWorkspace.getState().scope !== scope
+      || controllerBotAccountScope !== resolveButlerAccountScope()) {
       throw new Error(t('agent.codexWorkspace.accountSwitchedNotSent'));
     }
   };
@@ -933,13 +940,13 @@ async function sendThreadMessageUnsafe(
     if (followUp === 'queue' || imageList.length > 0) {
       setThreadState(threadId, (current) => ({
         ...current,
-        queuedMessages: [...current.queuedMessages, { id: id('queued'), text, images: imageList }],
+        queuedMessages: [...current.queuedMessages, { id: id('queued'), text, images: imageList, privateChat: options?.privateChat }],
       }));
       return;
     }
   }
   const botPreambleResult = !options?.skipBotPreamble && text ? await resolveActiveBotPreambleForTurn(
-    threadId, text, thread.workspaceRoot || state.workspaceRoot, state.butlerWorkspaceRoot,
+    threadId, text, thread.workspaceRoot || state.workspaceRoot, state.butlerWorkspaceRoot, options?.privateChat,
   ) : null;
   assertCurrentRuntime();
   const turnText = botPreambleResult ? `${botPreambleResult.preamble}\n\n${text}` : text;
@@ -1012,7 +1019,7 @@ async function sendThreadMessage(
   images: readonly CodexImageInput[] = [],
   modeOverride?: CodexFollowUpMode,
   onSubmitted?: () => void,
-  options?: { skipBotPreamble?: boolean },
+  options?: { skipBotPreamble?: boolean; privateChat?: boolean },
 ): Promise<void> {
   return withControllerOperation(() => sendThreadMessageUnsafe(threadId, value, images, modeOverride, onSubmitted, options));
 }
@@ -1696,7 +1703,7 @@ export const useCodexWorkspace = create<CodexWorkspaceState>((set, get) => ({
     if (!thread || (thread.workspaceRoot && thread.workspaceRoot !== origin.workspaceRoot)) {
       throw new Error(t('agent.codexWorkspace.sessionOrWorkspaceUnavailable'));
     }
-    await sendThreadMessage(threadId, text, imageList, modeOverride, origin.onSubmitted);
+    await sendThreadMessage(threadId, text, imageList, modeOverride, origin.onSubmitted, { privateChat: origin.privateChat });
   },
 
   setComposerDraft: (composerDraft) => set({ composerDraft }),

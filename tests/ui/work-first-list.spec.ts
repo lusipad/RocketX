@@ -1,9 +1,9 @@
 import { expect, test, type Page } from '@playwright/test';
 import { bootAuthenticated } from './support/rocket-chat-mock';
 
-async function mountWorkList(page: Page) {
+async function mountWorkList(page: Page, fromNavigation = false) {
   await bootAuthenticated(page);
-  await page.evaluate(async () => {
+  await page.evaluate(async (fromNavigation) => {
     const load = (path: string) => new Function(`return import(${JSON.stringify(path)})`)();
     const [React, ReactDOM, { default: Board }, { useWorkLedger }, bridge, { useCodexWorkspace }] = await Promise.all([
       load('/node_modules/.vite/deps/react.js'), load('/node_modules/.vite/deps/react-dom_client.js'),
@@ -58,18 +58,67 @@ async function mountWorkList(page: Page) {
         return null;
       },
     } });
+    if (fromNavigation) return;
     document.querySelector<HTMLElement>('#root')!.style.display = 'none';
     const host = document.createElement('div');
     host.id = 'work-first-under-test'; host.style.cssText = 'height:100vh;display:flex';
     document.body.append(host);
     (ReactDOM.default ?? ReactDOM).createRoot(host).render((React.default ?? React).createElement(Board));
-  });
+  }, fromNavigation);
+  if (fromNavigation) {
+    await page.getByRole('navigation', { name: 'RocketX 主导航' }).getByRole('button', { name: /^工作(?:\s|$)/ }).click();
+    return page.locator('.work-first-board');
+  }
   return page.locator('#work-first-under-test');
 }
 
+for (const width of [1360, 390]) test(`工作首页按真实待办数进入处理或查看结果 ${width}`, async ({ page }, testInfo) => {
+  await page.setViewportSize({ width, height: 850 });
+  const board = await mountWorkList(page, true);
+  const brief = board.getByRole('region', { name: '管家简报', exact: true });
+  await expect(board.getByRole('button', { name: '同步工作项状态', exact: true })).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath('work.png') });
+  await expect(brief).toContainText('2 项需要你');
+  await expect(brief).not.toContainText('另有');
+  await expect(brief.locator('[data-portrait="robot"]')).toBeVisible();
+  await expect(board.getByRole('tab', { name: /我的工作/ })).toHaveCSS('white-space', 'nowrap');
+  await expect(board.getByRole('button', { name: '新建工作', exact: true })).toBeInViewport({ ratio: 1 });
+  await expect(board.getByRole('tab', { name: /待分拣/ })).toBeInViewport({ ratio: 1 });
+  expect(await board.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await board.getByRole('button', { name: /^待看结果/ }).click();
+  await expect(board.getByRole('button', { name: '同步工作项状态', exact: true })).toHaveCount(0);
+  await expect(board.getByRole('button', { name: '检查断线恢复结果', exact: true })).toBeVisible();
+  await expect(brief).not.toContainText('同步工作项状态');
+  await board.getByRole('button', { name: /^需我处理/ }).click();
+  await expect(board.getByRole('region', { name: '需要你', exact: true }).locator('[data-card-id]')).toHaveCount(2);
+  await board.getByRole('button', { name: '查找', exact: true }).click();
+  await board.getByRole('searchbox').fill('接收群组');
+  await expect(board.getByRole('list', { name: '检索结果' }).getByRole('button', { name: '确定报告接收范围', exact: true })).toBeVisible();
+  if (width === 390) {
+    await page.setViewportSize({ width: 1360, height: 850 });
+    await expect(page.getByRole('navigation', { name: 'RocketX 主导航' }).getByText('工作', { exact: true })).toBeVisible();
+  }
+});
+
+test('拖动仍在等答复的工作只打开详情，保留问题和待处理状态', async ({ page }) => {
+  await page.setViewportSize({ width: 1300, height: 800 });
+  const board = await mountWorkList(page);
+  await expect(board.locator('[data-card-id="blocked"]')).toBeVisible();
+  await board.locator('.work-control-history').evaluate(node => {
+    const dataTransfer = new DataTransfer();
+    dataTransfer.setData('application/x-rcx-work-card-id', 'blocked');
+    node.dispatchEvent(new DragEvent('drop', { dataTransfer, bubbles: true, cancelable: true }));
+  });
+  await expect(board.getByRole('heading', { name: '确定报告接收范围', exact: true })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(board.getByRole('region', { name: '需要你', exact: true })).toContainText('需要确定报告接收群组');
+  expect(await page.evaluate(() => (window as any).__workFirstCalls.filter((call: any) =>
+    /accept_work|work_(?:card_)?update/.test(call.command)))).toEqual([]);
+});
+
 test('我的工作优先展示实际阻碍，空闲和未知状态不冒充执行，历史完成不冒充验证', async ({ page }) => {
   const board = await mountWorkList(page);
-  await expect(board.getByRole('region', { name: '管家简报', exact: true })).toContainText('1 项最近记录在推进');
+  await expect(board.getByRole('region', { name: '管家简报', exact: true })).toContainText('1 项进行中');
   await expect(board.getByRole('region', { name: '需要你', exact: true })).toContainText('需要确定报告接收群组');
   await expect(board.getByRole('region', { name: '需要你', exact: true })).toContainText('同步工作项状态');
   const active = board.getByRole('region', { name: '正在推进', exact: true });
@@ -251,7 +300,13 @@ test('默认四列看板，原位展开保持卡片坐标，返回保留筛选�
   await page.keyboard.press('Enter');
   await expect(board.getByRole('heading', { name: '确定报告接收范围', exact: true })).toBeVisible();
   await expect(board.getByRole('region', { name: '工作看板', exact: true })).toBeVisible();
-  await expect(target).toHaveCount(0); // The unchanged card is covered by the detail, so it leaves the accessibility tree.
+  // Filtering removes empty columns. Only controls under the detail should be inert.
+  await board.locator('.work-control-detail').evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)));
+  const covered = await targetDom.evaluate(el => {
+    const rect = el.getBoundingClientRect();
+    return !el.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+  });
+  await expect(target).toHaveCount(covered ? 0 : 1);
   const openPosition = (await targetDom.boundingBox())!;
   expect(openPosition.x).toBe(beforeOpen.x);
   expect(openPosition.y).toBe(beforeOpen.y);

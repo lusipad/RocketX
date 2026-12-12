@@ -3,6 +3,7 @@ import { compareLocaleText } from '../i18n/format';
 import type { CalendarEvent } from '../stores/calendar';
 import type { Todo } from '../stores/todos';
 import type { WorkItem } from '../stores/workbench';
+import { containsAnySecret } from './botLookAround';
 import { pinyinMatch, pinyinScore } from './pinyin';
 
 export type WorkSearchResult =
@@ -73,7 +74,22 @@ export interface WorkContextSearchInput {
   query: string;
   workspaceRoot?: string | null;
   projectKey?: string | null;
-  cards: readonly { id: string; title: string; note?: string | null; adoWorkItemId?: number | null; adoProject?: string | null; updatedAt: number; state: { projectKey?: string | null } }[];
+  cards: readonly {
+    id: string;
+    title: string;
+    note?: string | null;
+    adoWorkItemId?: number | null;
+    adoProject?: string | null;
+    updatedAt: number;
+    state: {
+      projectKey?: string | null;
+      waitState?: string;
+      waitReason?: string | null;
+      nextStep?: string | null;
+      goal?: string | null;
+    };
+  }[];
+  customSummaries?: Readonly<Record<string, string>>;
   sessions: readonly { id: string; todoId: string | null; nativeSessionId: string; runtime: string; title?: string | null; workspaceRoot: string; accountScope?: string | null; updatedAt: number }[];
   links: readonly { id: string; todoId: string; externalId: string; title?: string | null; webUrl?: string | null; project?: string | null; lastVerifiedAt: number }[];
   evidences: readonly { id: string; todoId: string; title: string; summary?: string | null; workspaceRoot?: string | null; webUrl?: string | null; stale?: boolean; verifiedAt: number }[];
@@ -105,6 +121,7 @@ export function searchWorkContext(input: WorkContextSearchInput): WorkContextSea
   const sessions = input.sessions.filter((s) => (!s.accountScope || s.accountScope === input.accountScope)
     && (!ws || comparableWorkspace(s.workspaceRoot) === ws));
   const scopedWorkIds = new Set(input.cards.filter((card) => {
+    if (card.state.waitState === 'canceled') return false;
     if (project && (card.state.projectKey ?? card.adoProject ?? '').toLowerCase() !== project) return false;
     return !ws || sessions.some((s) => s.todoId === card.id)
       || Boolean(project && (card.state.projectKey ?? card.adoProject ?? '').toLowerCase() === project);
@@ -116,7 +133,14 @@ export function searchWorkContext(input: WorkContextSearchInput): WorkContextSea
   };
   for (const card of input.cards) {
     if (!scopedWorkIds.has(card.id)) continue;
-    add({ id: `work:${card.id}`, kind: 'work', title: card.title, snippet: [card.adoWorkItemId ? `ADO #${card.adoWorkItemId}` : '', card.note, card.adoProject].filter(Boolean).join(' · '), workId: card.id, sourceRef: `work:${card.id}`, updatedAt: card.updatedAt, stale: false });
+    const fields = new Set([
+      card.adoWorkItemId ? `ADO #${card.adoWorkItemId}` : '',
+      card.state.projectKey, card.adoProject, input.customSummaries?.[card.id],
+      card.state.waitState !== 'none' && card.state.waitReason,
+      card.state.nextStep, card.state.goal, card.note,
+    ]);
+    const snippet = [...fields].filter((field) => field && field !== card.title && !containsAnySecret(field)).join(' · ');
+    add({ id: `work:${card.id}`, kind: 'work', title: card.title, snippet, workId: card.id, sourceRef: `work:${card.id}`, updatedAt: card.updatedAt, stale: false });
   }
   for (const session of sessions) {
     if ((session.todoId && !scopedWorkIds.has(session.todoId)) || (!session.todoId && project)) continue;

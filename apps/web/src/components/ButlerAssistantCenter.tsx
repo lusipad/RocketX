@@ -59,6 +59,7 @@ import type {
 } from '../platform/desktopCommands';
 import { useAcpAgents } from '../stores/acpAgents';
 import { useButlerCognition } from '../stores/butlerCognition';
+import { usePartnerShelf, usePartners } from '../stores/partners';
 import { isMemoryCurrent, isMemoryInWorkspace, useButlerMemory, validateMemoryNoSecrets } from '../stores/butlerMemory';
 import { useButlerSkills } from '../stores/butlerSkills';
 import { useCalendar } from '../stores/calendar';
@@ -134,6 +135,7 @@ export default function ButlerAssistantCenter() {
   const correctMemory = useButlerMemory((state) => state.correctMemory);
   const expireMemory = useButlerMemory((state) => state.expireMemory);
   const accountScope = useButlerMemory((state) => state.accountScope);
+  const { preferences } = usePartnerShelf(accountScope);
   const deleteMemory = useButlerMemory((state) => state.deleteMemory);
   const togglePin = useButlerMemory((state) => state.togglePin);
   const toggleEnabled = useButlerMemory((state) => state.toggleEnabled);
@@ -1553,17 +1555,18 @@ export default function ButlerAssistantCenter() {
               </div>
 
               <div className="flex items-center gap-2">
-                {memories.length > 0 && (
+                {(memories.length > 0 || Object.keys(preferences).length > 0) && (
                   confirmClearScope ? (
                     <div className="flex items-center gap-1 rounded-xl border border-danger/40 bg-danger/10 px-2.5 py-1 text-xs">
                       <span className="text-danger">{t('butler.assistant.confirmClearMemories')}</span>
                       <button
                         type="button"
                         onClick={() =>
-                          void clearScope().then((n) => {
+                          void clearScope(accountScope).then((n) => {
+                            const count = n + usePartners.getState().clearChatPreferences(accountScope);
                             setConfirmClearScope(false);
-                            toast.success(tp(n, 'butler.assistant.clearedMemoriesToastOne', 'butler.assistant.clearedMemoriesToastOther'));
-                          })
+                            toast.success(tp(count, 'butler.assistant.clearedMemoriesToastOne', 'butler.assistant.clearedMemoriesToastOther'));
+                          }).catch(err => toast.error(err))
                         }
                         className="rounded bg-danger px-2 py-0.5 text-xs font-medium text-white"
                       >

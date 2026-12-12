@@ -28,7 +28,7 @@ import {
   summarizeDecisionForHandoff,
   type RoundtableDecisionPayload,
 } from '../lib/hostedAgentAnswer';
-import { buildKetchupFeed } from '../lib/ketchupFeed';
+import { buildKetchupFeed, closedKetchupCardIds } from '../lib/ketchupFeed';
 import { toSendableMessageChunks } from '../lib/messageChunks';
 import { stripQuotePrefix } from '../lib/messageText';
 import { GroupTurnLock } from '../lib/orchestrationFence';
@@ -68,6 +68,7 @@ import {
 import { agentMessageBridgeChanges } from './messageBridge';
 import { redactAgentOutput } from './safety';
 import { SerialCommandQueue } from './session';
+import { createWorkAccountGuard } from './workAccountGuard';
 import { planSafeExecutionWorkspace } from './worktreeLifecycle';
 
 export interface RoomAiReplyResult {
@@ -1946,8 +1947,19 @@ export async function dispatchRocketChatMessageToBot(
           return { dispatched: false, reason: 'no_match' };
         }
         const scopedBots = latestBotState.bots;
-        const suggestions = readScopeMatchedSuggestions(scope);
-        const insights = readScopeMatchedInsights(scope);
+        const current = createWorkAccountGuard(scope).isCurrent();
+        const room = useChat.getState().rooms[roomId];
+        const selfChat = room?.t === 'd' && room.uids?.length === 1 && room.uids[0] === useAuth.getState().user?._id;
+        const ledger = useWorkLedger.getState();
+        const cards = current && ledger.hydrated
+          ? ledger.cards.filter(card => selfChat || (card.rid === roomId && card.state.visibility === 'room_shared'))
+          : [];
+        const cardIds = new Set(cards.map(card => card.id));
+        const inRoom = ({ ref }: { ref?: { rid?: string; todoId?: string } }) => {
+          if (selfChat) return true;
+          if (ref?.rid && ref.rid !== roomId) return false;
+          return ref?.todoId ? cardIds.has(ref.todoId) : ref?.rid === roomId;
+        };
 
         const feed = buildKetchupFeed({
           nowMs,
@@ -1955,8 +1967,9 @@ export async function dispatchRocketChatMessageToBot(
           trustStatsByBotId: trustSlice.trustStatsByBotId,
           optimisticModeByBotId: trustSlice.optimisticModeByBotId,
           vetoActions: trustSlice.vetoActions,
-          suggestions,
-          insights,
+          suggestions: current ? readScopeMatchedSuggestions(scope).filter(inRoom) : [],
+          insights: current ? readScopeMatchedInsights(scope).filter(inRoom) : [],
+          closedCardIds: closedKetchupCardIds(cards),
         });
 
         const liveVetoIds = trustSlice.vetoActions

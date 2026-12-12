@@ -122,7 +122,7 @@ export type BotSuggestionKind =
   | 'next_step';
 
 export type BotSuggestionSeverity = 'high' | 'medium' | 'info';
-export type BotSuggestionStatus = 'open' | 'started' | 'dismissed' | 'vetoed' | 'expired';
+export type BotSuggestionStatus = 'open' | 'started' | 'dismissed' | 'skipped' | 'vetoed' | 'expired';
 
 export interface BotSuggestionRef {
   rid?: string;
@@ -136,6 +136,7 @@ export interface BotSuggestionRef {
   headSha?: string;
   ciChecks?: string[];
   ciObservedAt?: number;
+  ciPassedAt?: number;
 }
 
 export interface BotProactiveSuggestion {
@@ -264,6 +265,7 @@ const VALID_STATUSES: ReadonlySet<string> = new Set<BotSuggestionStatus>([
   'open',
   'started',
   'dismissed',
+  'skipped',
   'vetoed',
   'expired',
 ]);

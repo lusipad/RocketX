@@ -49,8 +49,8 @@ test('默认导航突出管家与我的工作，管理按需展开且没有空�
   const primaryLabels = (await nav.getByRole('button').allTextContents()).map((text) => text.trim());
   expect(primaryLabels).toHaveLength(3);
   expect(primaryLabels[0]).toMatch(/^简报(?:\d+|99\+)?$/);
-  expect(primaryLabels[1]).toMatch(/^同事(?:\d+)?$/);
-  expect(primaryLabels[2]).toMatch(/^护栏(?:\d+)?$/);
+  expect(primaryLabels[1]).toMatch(/^对话$/);
+  expect(primaryLabels[2]).toMatch(/^权限与规则(?:\d+)?$/);
   await expect(surface.getByRole('button', { name: '执行器与会话', exact: true })).toBeHidden();
   await expect(surface.getByText('系统工作区', { exact: true })).toHaveCount(0);
   await expect(surface.getByText('个人项目', { exact: true })).toHaveCount(0);
@@ -68,7 +68,7 @@ test('直接进入管理页时展开对应入口，并保留真实当前历史',
   await expect(surface.getByRole('button', { name: '插件', exact: true })).toHaveAttribute('aria-current', 'page');
   await expect(surface.getByRole('navigation', { name: 'Codex 对话历史' }).getByRole('button', { name: /整理发布说明/ }).first()).toBeVisible();
   await expect(surface.getByRole('region', { name: '项目：临时会话' })).toHaveCount(0);
-  await expect(surface.locator('.work-first-composer-target')).toContainText('发给管家·整理发布说明');
+  await expect(surface.locator('.work-first-composer-target')).toContainText('总管家·整理发布说明');
 });
 
 test('示例只补入草稿并聚焦，发送前保留用户已写的内容', async ({ page }) => {

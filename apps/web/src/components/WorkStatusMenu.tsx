@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Check,
   CheckCircle2,
   ChevronDown,
-  Circle,
   Clock,
   Eye,
   Flag,
@@ -26,7 +26,7 @@ const STATUS_OPTIONS: Array<{
   labelKey: MessageKey;
   dotClass: string;
   pillClass: string;
-  icon: typeof Circle;
+  icon: typeof Check;
 }> = [
   {
     key: 'triage',
@@ -86,6 +86,7 @@ export interface WorkStatusMenuProps {
   isLiveRunning?: boolean;
   isManualLocked?: boolean;
   showDoneCheckbox?: boolean;
+  onReviewBeforeDone?: () => void;
   compact?: boolean;
 }
 
@@ -96,33 +97,62 @@ export default function WorkStatusMenu({
   isLiveRunning = false,
   isManualLocked = false,
   showDoneCheckbox = true,
+  onReviewBeforeDone,
   compact = false,
 }: WorkStatusMenuProps) {
   const t = useT();
   const [open, setOpen] = useState(false);
-  const [openUpward, setOpenUpward] = useState(false);
   const [busy, setBusy] = useState(false);
-  const containerRef = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  const openAtEnd = useRef(false);
 
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (event: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
-        setOpen(false);
-      }
+  useLayoutEffect(() => {
+    const button = trigger.current;
+    const panel = menu.current;
+    if (!open || !button || !panel) return;
+    const position = () => {
+      const rect = button.getBoundingClientRect();
+      const below = window.innerHeight - rect.bottom;
+      const above = below < panel.scrollHeight + 12 && rect.top > below;
+      panel.style.maxHeight = `${(above ? rect.top : below) - 12}px`;
+      panel.style.top = `${above ? rect.top - panel.offsetHeight - 4 : rect.bottom + 4}px`;
+      panel.style.left = `${Math.max(8, Math.min(rect.right - panel.offsetWidth, window.innerWidth - panel.offsetWidth - 8))}px`;
+    };
+    position();
+    const items = Array.from(panel.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+    items.at(openAtEnd.current ? -1 : 0)?.focus();
+    openAtEnd.current = false;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (!button.contains(target) && !panel.contains(target)) setOpen(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
+      if (event.key === 'Escape' || event.key === 'Tab') {
+        if (event.key === 'Escape') event.preventDefault();
         event.stopPropagation();
         setOpen(false);
+        button.focus({ preventScroll: true });
+        return;
       }
+      const index = items.indexOf(document.activeElement as HTMLButtonElement);
+      const next = event.key === 'ArrowDown' ? (index + 1) % items.length
+        : event.key === 'ArrowUp' ? (index + items.length - 1) % items.length
+          : event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : null;
+      if (next === null) return;
+      event.preventDefault();
+      event.stopPropagation();
+      items[next].focus();
     };
-    document.addEventListener('mousedown', onPointerDown, true);
+    document.addEventListener('pointerdown', onPointerDown, true);
     document.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('resize', position);
+    window.addEventListener('scroll', position, true);
     return () => {
-      document.removeEventListener('mousedown', onPointerDown, true);
+      document.removeEventListener('pointerdown', onPointerDown, true);
       document.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('resize', position);
+      window.removeEventListener('scroll', position, true);
     };
   }, [open]);
 
@@ -134,8 +164,12 @@ export default function WorkStatusMenu({
     target: WorkQuickStatusKey | 'unlock_auto' | 'archive_remove',
   ) => {
     if (busy) return;
-    setBusy(true);
     setOpen(false);
+    if (target === 'done' && onReviewBeforeDone) {
+      onReviewBeforeDone();
+      return;
+    }
+    setBusy(true);
     try {
       await manualTransitionWorkCard(card.id, target);
       if (target === 'unlock_auto') {
@@ -186,11 +220,10 @@ export default function WorkStatusMenu({
 
   return (
     <div
-      ref={containerRef}
-      className="work-status-menu relative inline-flex shrink-0 items-center gap-1.5"
+      className="work-status-menu inline-flex shrink-0 items-center gap-1.5"
       onClick={(e) => e.stopPropagation()}
     >
-      {showDoneCheckbox && (
+      {showDoneCheckbox && !onReviewBeforeDone && (
         <button
           type="button"
           disabled={busy}
@@ -201,17 +234,15 @@ export default function WorkStatusMenu({
               : t('agent.workPanel.completeWorkAria', { title: card.title })
           }
           title={isDone ? t('agent.workPanel.reopenWorkTitle') : t('agent.workPanel.completeWorkTitle')}
-          className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full transition disabled:opacity-50 ${
-            isDone
-              ? 'text-emerald-500 hover:text-emerald-600'
-              : 'text-ink-3 hover:bg-fill-hover hover:text-emerald-500'
-          }`}
+          className="inline-flex min-h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 text-xs text-ink-3 transition hover:bg-fill-hover hover:text-ink disabled:opacity-50"
         >
-          {isDone ? <CheckCircle2 size={15} /> : <Circle size={15} />}
+          {isDone ? <RotateCcw size={13} aria-hidden="true" /> : <Check size={13} aria-hidden="true" />}
+          {t(isDone ? 'agent.workPanel.row.reopen' : 'agent.workPanel.row.complete')}
         </button>
       )}
 
       <button
+        ref={trigger}
         type="button"
         disabled={busy}
         aria-haspopup="menu"
@@ -225,15 +256,15 @@ export default function WorkStatusMenu({
             ? t('agent.workPanel.statusLockedTooltip', { status: pillLabel })
             : t('agent.workPanel.changeStatusTooltip')
         }
-        onClick={() => {
-          if (!open && containerRef.current) {
-            const rect = containerRef.current.getBoundingClientRect();
-            setOpenUpward(window.innerHeight - rect.bottom < 290 && rect.top > 290);
-          }
-          setOpen((prev) => !prev);
+        onClick={() => setOpen((prev) => !prev)}
+        onKeyDown={(event) => {
+          if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+          event.preventDefault();
+          openAtEnd.current = event.key === 'ArrowUp';
+          setOpen(true);
         }}
-        className={`inline-flex items-center gap-1.5 rounded-full border text-xs font-medium transition hover:brightness-95 disabled:opacity-50 ${
-          compact ? 'h-5.5 px-2' : 'h-6 px-2.5'
+        className={`inline-flex min-h-7 items-center gap-1.5 rounded-lg border text-xs font-medium transition hover:brightness-95 disabled:opacity-50 ${
+          compact ? 'px-2' : 'px-2.5'
         } ${pillToneClass}`}
       >
         <span
@@ -249,20 +280,19 @@ export default function WorkStatusMenu({
         <ChevronDown size={11} className="opacity-70" aria-hidden="true" />
       </button>
 
-      {open && (
+      {open && createPortal(
         <div
+          ref={menu}
           role="menu"
           aria-label={t('agent.workPanel.statusMenuAria')}
-          className={`absolute left-0 z-40 w-44 rounded-xl border border-line bg-surface-4 p-1.5 text-xs shadow-pop ${
-            openUpward ? 'bottom-full mb-1' : 'top-full mt-1'
-          }`}
+          className="fixed z-50 w-52 max-w-[calc(100vw-16px)] overflow-y-auto overscroll-contain rounded-xl border border-line bg-surface-4 p-1.5 text-xs shadow-pop [&_button]:min-h-8 [&_button:focus-visible]:bg-fill-active"
         >
           <div className="px-2 py-1 text-xs font-medium text-ink-3">
             {t('agent.workPanel.menuHeadingStatus')}
           </div>
           {STATUS_OPTIONS.map((option) => {
             const Icon = option.icon;
-            const selected = option.key === currentStatus && !(hasAttention && !isDone);
+            const selected = option.key === currentStatus;
             return (
               <button
                 key={option.key}
@@ -277,7 +307,7 @@ export default function WorkStatusMenu({
               >
                 <span className="inline-flex items-center gap-2">
                   <Icon size={13} className="shrink-0 opacity-80" aria-hidden="true" />
-                  <span>{t(option.labelKey)}</span>
+                  <span>{t(option.key === 'done' && onReviewBeforeDone ? 'agent.workPanel.row.reviewFirst' : option.labelKey)}</span>
                 </span>
                 {selected && <Check size={12} className="text-primary" aria-hidden="true" />}
               </button>
@@ -332,7 +362,8 @@ export default function WorkStatusMenu({
             <Trash2 size={12} aria-hidden="true" />
             <span>{t('agent.workPanel.removeFromMyWork')}</span>
           </button>
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );

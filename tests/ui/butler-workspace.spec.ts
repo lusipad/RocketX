@@ -515,11 +515,11 @@ async function openWorkspace(page: Page): Promise<void> {
     await mobileNav.click();
     await page.getByRole('dialog', { name: '任务列表', exact: true })
       .getByRole('navigation', { name: 'AI 协作' })
-      .getByRole('button', { name: /^同事/ })
+      .getByRole('button', { name: /^对话$/ })
       .click();
   } else {
     await page.getByRole('navigation', { name: 'AI 协作' })
-      .getByRole('button', { name: /^同事/ })
+      .getByRole('button', { name: /^对话$/ })
       .click();
   }
   await expect(page.getByRole('region', { name: '任务', exact: true })).toBeVisible();
@@ -1662,6 +1662,45 @@ test('app-server 运行中退出会保留部分输出，并从原线程显式刷
     .toContainText('Codex App 已处理：恢复后继续验证候选版本');
   await expect(page.getByRole('heading', { name: 'Pi 本轮已中断' })).toHaveCount(0);
   await expect(page.getByLabel('给管家的要求')).toBeEnabled();
+});
+
+test('对话中确认的称呼只随指定搭档生效，切换搭档会收起旧提示', async ({ page }, testInfo) => {
+  await openWorkspace(page);
+  await page.getByRole('button', { name: '新管家对话', exact: true }).click();
+  await expect(page.getByRole('region', { name: '项目：管家会话' })).toContainText('新任务');
+  await page.evaluate(async () => {
+    const load = (path: string) => new Function(`return import(${JSON.stringify(path)})`)();
+    const { usePartners } = await load('/src/stores/partners.ts');
+    const { useBotProfiles } = await load('/src/stores/botProfiles.ts');
+    const { useButlerMemory, resolveButlerAccountScope } = await load('/src/stores/butlerMemory.ts');
+    const scope = resolveButlerAccountScope();
+    useButlerMemory.getState().setAccountScope(scope);
+    const { createDefaultLocalButlerBot } = await load('/src/lib/botProfiles.ts');
+    const bot = createDefaultLocalButlerBot(scope);
+    useBotProfiles.setState({ accountScope: scope, bots: [bot], activeBotId: bot.id });
+    usePartners.getState().select(scope, 'poteto');
+  });
+  const composer = page.getByLabel('给管家的要求');
+  await composer.fill('叫我主人');
+  await composer.press('Enter');
+  const save = page.getByRole('button', { name: '只让小土豆记住' });
+  await expect(save).toBeVisible();
+  await expect(page.getByRole('button', { name: '所有搭档都记住' })).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath('remember.png') });
+  await save.click();
+  await expect(save).toHaveCount(0);
+  await composer.fill('以后回答请简短一点。');
+  await composer.press('Enter');
+  await expect(save).toBeVisible();
+  const probe = await page.evaluate(async () => {
+    const { usePartners, readPartnerShelf } = await new Function('return import("/src/stores/partners.ts")')();
+    const { resolveButlerAccountScope, useButlerMemory } = await new Function('return import("/src/stores/butlerMemory.ts")')();
+    const scope = resolveButlerAccountScope();
+    usePartners.getState().select(scope, 'matt');
+    return { preferences: readPartnerShelf(scope).preferences, shared: useButlerMemory.getState().memories.length };
+  });
+  await expect(page.getByText('要记住这句话吗？')).toHaveCount(0);
+  expect(probe).toEqual({ preferences: { poteto: '叫我主人' }, shared: 0 });
 });
 
 test('运行中默认 Steer，也可切为 Queue，停止按钮独立可达', async ({ page }) => {

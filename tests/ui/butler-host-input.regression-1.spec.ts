@@ -71,7 +71,7 @@ async function openNativeTask(page: Page): Promise<string[]> {
   });
   await page.getByRole('navigation', { name: 'RocketX 主导航' }).getByRole('button', { name: /^管家$/ }).click();
   await expect(page.getByTestId('ketchup-home-surface')).toBeVisible();
-  const teamButton = page.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^同事/ });
+  const teamButton = page.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^对话$/ });
   if (await teamButton.isVisible()) {
     await teamButton.click();
   } else {

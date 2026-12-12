@@ -30,6 +30,7 @@ import { useCommandUi } from '../stores/commandUi';
 import { useChat } from '../stores/chat';
 import { normalizeSuggestionTitleKey } from '../lib/botLookAround';
 import { closedKetchupCardIds, ketchupDeferralKey } from '../lib/ketchupFeed';
+import { countWorkAttention } from '../lib/workCardDigest';
 import { hasAiParticipantDrag, hasButlerShareDrag } from '../lib/butlerChatBridge';
 import { isOverdue, todayKey, useTodos } from '../stores/todos';
 import { useCalendar, eventsForDate, isEventDone } from '../stores/calendar';
@@ -201,6 +202,7 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
   const workCards = useWorkLedger((s) => s.cards);
   const workSessions = useWorkLedger((s) => s.sessions);
   const workActions = useWorkLedger((s) => s.actions);
+  const workEvidences = useWorkLedger((s) => s.evidences);
   const acpSessions = useAcpAgents((s) => s.sessions);
   const butlerAccountScope = useAuth(() => resolveButlerAccountScope());
   const lookScope = useBotLookAround((s) => s.accountScope);
@@ -298,26 +300,9 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
         })
       : t('nav.rail.butlerProactiveCount', { count: butlerProactiveCount })
     : '';
-  const { workAttentionCount, workActiveCount } = useMemo(() => {
-    let attention = 0;
-    let activeWork = 0;
-    for (const card of workCards) {
-      if (card.done || card.state.stage === 'done' || card.state.waitState === 'canceled') continue;
-      const needsYou =
-        ['waiting_input', 'waiting_approval', 'blocked'].includes(card.state.waitState) ||
-        workActions.some((a) => a.todoId === card.id && a.state === 'awaiting_approval') ||
-        workSessions.some(
-          (s) => s.todoId === card.id && ['waiting_input', 'waiting_approval', 'error'].includes(s.runtimeStatus),
-        );
-      if (needsYou) {
-        attention += 1;
-        activeWork += 1;
-      } else if (card.state.waitState !== 'paused') {
-        activeWork += 1;
-      }
-    }
-    return { workAttentionCount: attention, workActiveCount: activeWork };
-  }, [workActions, workCards, workSessions]);
+  const workAttentionCount = useMemo(() => countWorkAttention({
+    cards: workCards, sessions: workSessions, actions: workActions, evidences: workEvidences,
+  }, butlerAccountScope), [workActions, workCards, workSessions, workEvidences, butlerAccountScope]);
 
   const calendarEvents = useCalendar((s) => s.events);
   const todayEventCount = useMemo(() => {
@@ -337,27 +322,27 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
   );
 
   const [localExpanded, setLocalExpanded] = useState(false);
-  const inBrief = useUI(s => s.module === 'butler-view' && s.butlerView === 'ketchup');
-  const [compactBrief, setCompactBrief] = useState(false);
-  const [briefExpanded, setBriefExpanded] = useState(false);
+  const compactSurface = useUI(s => s.module === 'work-panel' || (s.module === 'butler-view' && s.butlerView === 'ketchup'));
+  const [narrowRail, setNarrowRail] = useState(false);
+  const [expandedHere, setExpandedHere] = useState(false);
   useEffect(() => {
-    if (!inBrief || !window.matchMedia) return;
+    if (!compactSurface || !window.matchMedia) return;
     const narrow = window.matchMedia('(max-width: 640px)');
-    const resize = () => setCompactBrief(narrow.matches);
+    const resize = () => { setNarrowRail(narrow.matches); setExpandedHere(false); };
     resize();
     narrow.addEventListener('change', resize);
     return () => narrow.removeEventListener('change', resize);
-  }, [inBrief]);
+  }, [compactSurface, active]);
   const messagesDragTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => {
     if (messagesDragTimerRef.current) clearTimeout(messagesDragTimerRef.current);
   }, []);
-  const isCollapsed = localMode ? !localExpanded : inBrief && compactBrief ? !briefExpanded : navRailCollapsed;
+  const isCollapsed = localMode ? !localExpanded : compactSurface && narrowRail ? !expandedHere : navRailCollapsed;
   const toggleCollapse = () => {
     if (localMode) {
       setLocalExpanded((v) => !v);
-    } else if (inBrief && compactBrief) {
-      setBriefExpanded(v => !v);
+    } else if (compactSurface && narrowRail) {
+      setExpandedHere(v => !v);
     } else {
       toggleNavRailCollapsed();
     }
@@ -662,22 +647,12 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
                       {todoOpen > 99 ? '99+' : todoOpen}
                     </span>
                   )}
-                  {!isCollapsed && key === 'work-panel' && (workAttentionCount > 0 || workActiveCount > 0) && (
+                  {!isCollapsed && key === 'work-panel' && workAttentionCount > 0 && (
                     <span
-                      className={`ml-auto flex h-4.5 min-w-4.5 items-center justify-center rounded-full px-1.5 text-2xs font-medium ${
-                        workAttentionCount > 0 ? 'bg-warning text-white' : 'bg-fill-active text-ink-2'
-                      }`}
-                      title={
-                        workAttentionCount > 0
-                          ? t('nav.rail.workAttentionCount', { count: workAttentionCount })
-                          : t('nav.rail.workActiveCount', { count: workActiveCount })
-                      }
+                      className="ml-auto flex h-4.5 min-w-4.5 items-center justify-center rounded-full bg-warning px-1.5 text-2xs font-medium text-white"
+                      title={t('nav.rail.workAttentionCount', { count: workAttentionCount })}
                     >
-                      {(workAttentionCount > 0 ? workAttentionCount : workActiveCount) > 99
-                        ? '99+'
-                        : workAttentionCount > 0
-                          ? workAttentionCount
-                          : workActiveCount}
+                      {workAttentionCount > 99 ? '99+' : workAttentionCount}
                     </span>
                   )}
 

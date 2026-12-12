@@ -111,8 +111,8 @@ test('协作区以管家和工作台为主入口，执行器与原有业务入�
   const labels = (await nav.getByRole('button').allTextContents()).map((text) => text.trim());
   expect(labels).toHaveLength(3);
   expect(labels[0]).toMatch(/^简报(?:\d+|99\+)?$/);
-  expect(labels[1]).toMatch(/^同事(?:\d+)?$/);
-  expect(labels[2]).toMatch(/^护栏(?:\d+)?$/);
+  expect(labels[1]).toMatch(/^对话$/);
+  expect(labels[2]).toMatch(/^权限与规则(?:\d+)?$/);
   await nav.getByText('更多功能', { exact: true }).click();
   await nav.getByRole('button', { name: '我的工作', exact: true }).click();
   await expect(nav.getByRole('button', { name: '我的工作', exact: true })).toHaveAttribute('aria-current', 'page');

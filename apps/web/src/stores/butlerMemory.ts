@@ -142,12 +142,24 @@ function saveFallbackStore(scope: string, data: PersistedMemoryFallback): void {
   }
 }
 
+const han = /\p{Script=Han}/u;
+const wordSegmenter = typeof Intl.Segmenter === 'function'
+  ? new Intl.Segmenter('zh', { granularity: 'word' })
+  : null;
+const filler = /^(?:请问|帮我|一下|这个|那个|怎样|这样|什么|怎么|如何|需要|确认|可以|能否|是否|应该|一下子|我们|你们|他们|我的|还有|告诉|哪些|哪个|之前|之后|今天|明天|现在|时候|有关|相关)$/u;
+
 function tokenizeQuery(query: string): string[] {
-  return query
-    .toLowerCase()
-    .split(/[\s,，。；;:/\\|()\[\]{}"'<>]+/)
-    .map((token) => token.trim())
-    .filter((token) => token.length >= 2);
+  const text = query.toLowerCase();
+  const words = wordSegmenter && han.test(text)
+    ? Array.from(wordSegmenter.segment(text), (word) => word.isWordLike ? word.segment : '')
+    : text.split(/[\s,，。；;:/\\|()\[\]{}"'<>？！?!]+/);
+  return [...new Set(words.filter((word) => word.length >= 2 && !filler.test(word)))];
+}
+
+function isSelectedMemoryScope(scope: string): boolean {
+  const auth = useAuth.getState();
+  // The vault can be read by explicit scope during bootstrap, before a principal exists.
+  return (!auth.user && !auth.localMode && auth.status === 'boot') || scope === resolveButlerAccountScope();
 }
 
 export interface ButlerMarkdownVaultEntry {
@@ -183,7 +195,7 @@ export function getActiveButlerSoulMemoryPreamble(scope?: string): string {
     const state = useButlerMemory.getState();
     const activeScope = state.accountScope || resolveButlerAccountScope();
     const targetScope = scope?.trim() || activeScope;
-    if (targetScope !== activeScope || state.memoryPaused) return '';
+    if (targetScope !== activeScope || targetScope !== resolveButlerAccountScope() || state.memoryPaused) return '';
     const cached = state.getMarkdownVault(activeScope);
     if (!cached) return '';
     return buildButlerSoulMemoryPreamble(cached.soulContent, cached.memoryContent);
@@ -196,26 +208,15 @@ export function formatMemoryRecallPromptBlock(
   entries: readonly ButlerMemoryEntry[],
   options?: MemoryRecallPromptOptions,
 ): string {
-  let cachedVault: ButlerMarkdownVaultEntry | null = null;
-  const needsCachedSoul = options?.soulMarkdown === undefined;
-  const needsCachedMemory = options?.memoryMarkdown === undefined;
-  if (options?.includeCachedVault !== false && (needsCachedSoul || needsCachedMemory)) {
-    try {
-      const state = useButlerMemory.getState();
-      const activeScope = state.accountScope || resolveButlerAccountScope();
-      const targetScope = options?.accountScope?.trim() || activeScope;
-      if (targetScope === activeScope && !state.memoryPaused) {
-        cachedVault = state.getMarkdownVault(activeScope);
-      }
-    } catch {
-      cachedVault = null;
-    }
-  }
-
-  const resolvedSoul = needsCachedSoul ? cachedVault?.soulContent : options?.soulMarkdown;
-  const resolvedMemory = needsCachedMemory ? cachedVault?.memoryContent : options?.memoryMarkdown;
+  const current = useButlerMemory.getState();
+  const scope = options?.accountScope?.trim() || current.accountScope;
+  if (current.memoryPaused || current.accountScope !== scope || !isSelectedMemoryScope(scope)) return '';
+  const cachedVault = options?.includeCachedVault === false ? null : current.getMarkdownVault(scope);
+  const resolvedSoul = options?.soulMarkdown === undefined ? cachedVault?.soulContent : options.soulMarkdown;
+  const resolvedMemory = options?.memoryMarkdown === undefined ? cachedVault?.memoryContent : options.memoryMarkdown;
   const preamble = buildButlerSoulMemoryPreamble(resolvedSoul, resolvedMemory);
-  const currentEntries = entries.filter((entry) => isMemoryCurrent(entry));
+  const currentEntries = entries.filter((entry) =>
+    (!entry.accountScope || entry.accountScope === scope) && isMemoryCurrent(entry));
   const memoryBlock = currentEntries.length === 0
     ? ''
     : [
@@ -712,21 +713,19 @@ export const useButlerMemory = create<ButlerMemoryState>((set, get) => ({
 
   recallRelevantMemories: async (options) => {
     const state = get();
-    if (state.memoryPaused) return [];
+    if (state.memoryPaused || !isSelectedMemoryScope(state.accountScope)) return [];
 
     const scope = state.accountScope;
+    const assertGeneration = captureButlerAccountGeneration();
     const limit = Math.max(1, Math.min(20, options.limit ?? 6));
     const normalizedWs = normalizeWorkspacePath(options.workspaceRoot);
     const tokens = tokenizeQuery(options.query ?? '');
+    const chinese = han.test(options.query ?? '');
 
     const candidates = state.memories.filter((entry) => {
       if (entry.accountScope !== scope) return false;
       if (!isMemoryCurrent(entry) || !isMemoryInWorkspace(entry, options.workspaceRoot)) return false;
       if (options.category && entry.category !== options.category) return false;
-      if (normalizedWs && entry.workspaceRoot) {
-        const entryWs = normalizeWorkspacePath(entry.workspaceRoot);
-        if (entryWs && entryWs !== normalizedWs) return false;
-      }
       return true;
     });
 
@@ -738,17 +737,14 @@ export const useButlerMemory = create<ButlerMemoryState>((set, get) => ({
         if (normalizedWs && entryWs === normalizedWs) score += 30;
         else if (!entryWs) score += 8;
 
-        if (tokens.length > 0) {
+        if (tokens.length > 0 || chinese) {
           const haystack = `${entry.title} ${entry.content} ${entry.tags.join(' ')}`.toLowerCase();
           let tokenHits = 0;
           for (const token of tokens) {
             if (haystack.includes(token)) tokenHits += 1;
           }
-          if (tokenHits === 0 && !entry.pinned && (!normalizedWs || entryWs !== normalizedWs)) {
-            score -= 20;
-          } else {
-            score += tokenHits * 15;
-          }
+          if (!tokenHits && !entry.pinned && (chinese || !entryWs)) return { entry, score: 0 };
+          score += tokenHits * 15;
         }
         return { entry, score };
       })
@@ -765,7 +761,7 @@ export const useButlerMemory = create<ButlerMemoryState>((set, get) => ({
 
     set((current) => {
       const nextMemories = current.memories.map((entry) =>
-        idSet.has(entry.id)
+        entry.accountScope === scope && idSet.has(entry.id)
           ? { ...entry, recallCount: entry.recallCount + 1, lastRecalledAt: now }
           : entry,
       );
@@ -778,12 +774,21 @@ export const useButlerMemory = create<ButlerMemoryState>((set, get) => ({
       return { memories: nextMemories };
     });
 
+    if (!isSelectedMemoryScope(scope) || get().accountScope !== scope || get().memoryPaused) return [];
     if (isTauriRuntime()) {
       await butlerMemoryMarkRecalled(recalledIds, scope).catch(() => undefined);
     }
 
-    if (get().accountScope !== scope || get().memoryPaused) return [];
-    return get().memories.filter((entry) => idSet.has(entry.id) && isMemoryCurrent(entry) && isMemoryInWorkspace(entry, options.workspaceRoot));
+    try {
+      assertGeneration();
+    } catch {
+      return [];
+    }
+    if (!isSelectedMemoryScope(scope) || get().accountScope !== scope || get().memoryPaused) return [];
+    const latest = new Map(get().memories.filter((entry) => entry.accountScope === scope && idSet.has(entry.id))
+      .map((entry) => [entry.id, entry]));
+    return recalledIds.map((id) => latest.get(id)).filter((entry): entry is ButlerMemoryEntry =>
+      !!entry && isMemoryCurrent(entry) && isMemoryInWorkspace(entry, options.workspaceRoot));
   },
 }));
 

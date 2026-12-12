@@ -4,12 +4,12 @@ import { openOrResumeWorkSession, parseWorkSessionProviderMeta } from '../agent/
 import { manualTransitionWorkCard, reconcileAutoTrackedCardStages, runWorkPanelSyncCycle } from '../agent/workPanelTracker';
 import { runWorkIntelligencePipeline } from '../agent/workIntelligenceRuntime';
 import { formatRemoteRadarForButlerReview } from '../agent/workRemoteRadar';
-import type { NativeWorkSessionRecord, WorkCardWaitState } from '../platform/desktopCommands';
+import type { NativeWorkSessionRecord } from '../platform/desktopCommands';
 import type { NativeWorkSnapshot } from '../platform/nativeWorkRuntime';
 import { handoffToButlerTask } from '../lib/butlerTaskHandoff';
 import { isTauriRuntime } from '../lib/http';
 import { findWorkResultReply, pendingInvestigation, unresolvedWorkDelivery } from '../lib/nativeWorkResult';
-import { distillWorkCardDigest, extractConciseSentences, resolveQuickStatusFromCard, type WorkPanelViewMode, type WorkQuickStatusKey } from '../lib/workCardDigest';
+import { distillWorkCardDigest, extractConciseSentences, resolveQuickStatusFromCard, workCardSignals, type WorkPanelViewMode, type WorkQuickStatusKey } from '../lib/workCardDigest';
 import { buildCardEntityFootprint, buildTriageInboxItems, remoteWorkIncidentKey } from '../lib/workIntelligence';
 import { buildRemoteRadarSummary, formatRemoteCardPulseText } from '../lib/workRemoteRadar';
 import { workContextPathKey } from '../lib/workContext';
@@ -87,7 +87,7 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
   const butlerMemories = useButlerMemory((state) => state.memories);
   const memoryPaused = useButlerMemory((state) => state.memoryPaused);
 
-  const [waitFilter, setWaitFilter] = useState<'all' | 'attention' | WorkCardWaitState>('all');
+  const [waitFilter, setWaitFilter] = useState<'all' | 'attention' | 'results' | 'waiting_external' | 'paused'>('all');
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
   const [multiSelectedIds, setMultiSelectedIds] = useState<string[]>([]);
   const [resultEntry, setResultEntry] = useState<WorkEntry | null>(null);
@@ -415,17 +415,7 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
     const resultReply = findWorkResultReply(snapshot, card);
     const uncertain = session && unresolvedWorkDelivery(snapshot?.commands ?? actions, card.id, session.id);
     const stopped = (snapshot?.runtimeStatus ?? session?.runtimeStatus) === 'interrupted' || (!snapshot && session?.runtimeStatus === 'stopped');
-    const latestEvidence = evidences.filter((evidence) => evidence.todoId === card.id && !evidence.stale
-      && (evidence.requirementsVersion ?? 0) === (card.state.requirementsVersion ?? 0) && (evidence.contentVersion ?? 0) === (card.state.contentVersion ?? 0))
-      .sort((a, b) => b.verifiedAt - a.verifiedAt)[0];
-    const verifiedRecord = Boolean(latestEvidence && ['test_run', 'ci_build', 'diff_check', 'manual_ack'].includes(latestEvidence.kind));
-    const observedIssue = cardSessions.find((item) => {
-      if (['waiting_input', 'waiting_approval'].includes(item.runtimeStatus)) return true;
-      if (item.runtimeStatus !== 'error') return false;
-      const recovered = verifiedRecord && latestEvidence.passed && latestEvidence.verifiedAt > item.updatedAt
-        && cardSessions.some((newer) => newer.updatedAt > item.updatedAt && ['idle', 'ended', 'running'].includes(newer.runtimeStatus));
-      return !recovered;
-    });
+    const { latestEvidence, verifiedRecord, observedIssue } = workCardSignals(card, cardSessions, evidences);
     const manualLock = manualOverrides[card.id];
     const remotePulse = remoteRadar.cardPulses[card.id];
     const brief = preparedBriefs[card.id];
@@ -521,8 +511,10 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
     });
     const provenance = group !== 'stopped' && !reason && !pendingStart && !snapshot?.admissionWait && !waiting
       && (evidenceLabel || (group === 'results' ? completionNote : null));
+    const manualReview = manualLock && card.state.stage === 'verifying' && card.state.waitState === 'none';
+    const reviewBeforeDone = !card.done && (attention || (liveRunning && !manualReview));
     const quickStatus = resolveQuickStatusFromCard(card, {
-      hasLiveRunning: liveRunning,
+      hasLiveRunning: liveRunning && !manualReview,
       hasAttention: attention,
       isStopped: group === 'stopped',
       group,
@@ -532,7 +524,7 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
     return {
       card, cardSessions, session, nativeProfile, observationKey, snapshot, latestEvidence, verifiedRecord, observedIssue, pending,
       group, project, source, hasDisplaySource, digest, provenance, statusBadgeText, updatedAt, roots, gitBrief, entityFootprint, decision, reason,
-      resultReply, uncertain, opening, attention, liveRunning, quickStatus, isManualLocked: Boolean(manualLock),
+      resultReply, uncertain, opening, attention, liveRunning, quickStatus, reviewBeforeDone, isManualLocked: Boolean(manualLock),
     };
   }).sort((a, b) => b.updatedAt - a.updatedAt || compareLocaleText(a.card.id, b.card.id, locale)), [
     boardCards, sessions, links, evidences, actions, nativeSnapshots, nativeEventVersions, startTrials, selectedAccountScope, manualOverrides, customSummaries, cardCompletionNotes, gitBriefs, remoteRadar, preparedBriefs, locale, t,
@@ -542,24 +534,27 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
   const counts = {
     all: rows.length,
     attention: rows.filter((row) => row.group === 'attention').length,
+    results: rows.filter((row) => row.group === 'results').length,
     waiting_external: rows.filter((row) => row.card.state.waitState === 'waiting_external').length,
     paused: rows.filter((row) => row.card.state.waitState === 'paused').length,
   };
-  const filteredRows = rows.filter((row) => waitFilter === 'all' || (waitFilter === 'attention' ? row.group === 'attention' : row.card.state.waitState === waitFilter));
+  const filteredRows = rows.filter(row => waitFilter === 'all' || (waitFilter === 'attention' || waitFilter === 'results'
+    ? row.group === waitFilter : row.card.state.waitState === waitFilter));
   const visibleGroups = WORK_GROUPS.map((group) => ({ ...group, label: t(group.labelKey), rows: filteredRows.filter((row) => row.group === group.key) }))
-    .filter((group) => group.rows.length > 0 || (effectiveLayout === 'kanban' && group.key !== 'stopped'));
+    .filter((group) => group.rows.length > 0 || (waitFilter === 'all' && effectiveLayout === 'kanban' && group.key !== 'stopped'));
   if (effectiveLayout === 'list') {
     const priority = ['attention', 'results', 'active', 'saved', 'stopped'];
     visibleGroups.sort((first, second) => priority.indexOf(first.key) - priority.indexOf(second.key));
   }
   const selectedCard = cards.find((card) => card.id === selectedCardId) ?? null;
   const activeCount = rows.filter((row) => row.group === 'active' && row.card.state.waitState !== 'waiting_external').length;
-  const resultsCount = rows.filter((row) => row.group === 'results').length;
   const queuedCount = rows.filter((row) => row.snapshot?.admissionWait && row.snapshot.admissionWait.reason !== 'recovery_required').length;
-  const featured = rows.find((row) => row.group === 'attention' && row.decision) ?? rows.find((row) => row.group === 'attention') ?? rows.find((row) => row.group === 'results');
+  const featured = filteredRows.find(row => row.group === 'attention' && row.decision)
+    ?? filteredRows.find(row => row.group === 'attention') ?? filteredRows.find(row => row.group === 'results');
   const rawFeatureText = featured && (featured.reason || featured.latestEvidence?.summary || featured.latestEvidence?.title || featured.resultReply?.text || featured.card.state.nextStep || featured.digest || featured.card.title);
   const featureText = rawFeatureText ? extractConciseSentences(rawFeatureText, { maxSentences: 2, maxChars: 120 }) || rawFeatureText : '';
-  const viewResult = (row: (typeof rows)[number]) => selectWork(row.card.id, row.latestEvidence ? 'evidence' : 'reply', row.resultReply?.turnId ?? undefined, row.snapshot?.sessionId);
+  const viewResult = (row: (typeof rows)[number]) => selectWork(row.card.id,
+    row.latestEvidence ? 'evidence' : row.resultReply ? 'reply' : undefined, row.resultReply?.turnId ?? undefined, row.snapshot?.sessionId);
   const featureAction = featured?.uncertain ? t('agent.kanban.featureAction.verifyDelivery') : featured?.decision?.method === 'item/tool/requestUserInput' ? t('agent.kanban.featureAction.answerQuestion')
     : featured?.decision || featured?.pending.length ? t('agent.kanban.featureAction.viewRequest') : featured?.group === 'results' ? t('agent.kanban.featureAction.viewResult') : t('agent.kanban.featureAction.viewBlocker');
   const openFeatured = () => {
@@ -598,7 +593,13 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
     event.preventDefault(); setDropGroupKey(null);
     if (!targetStatus) return;
     const cardId = event.dataTransfer.getData('application/x-rcx-work-card-id');
-    if (!cardId) return;
+    const row = filteredRows.find(item => item.card.id === cardId);
+    if (!row) return;
+    if (targetStatus === 'done' && row.reviewBeforeDone) {
+      selectWork(cardId);
+      toast.info(t('agent.workPanel.row.reviewFirst'));
+      return;
+    }
     void manualTransitionWorkCard(cardId, targetStatus).catch((error) => toast.error(error instanceof Error ? error.message : String(error)));
   };
 
@@ -674,7 +675,7 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
       group={row.group} project={row.project} source={row.source} hasDisplaySource={row.hasDisplaySource} digest={row.digest}
       customSummary={customSummaries[row.card.id]} provenance={row.provenance} statusBadgeText={row.statusBadgeText} updatedAt={row.updatedAt}
       roots={row.roots} gitBrief={row.gitBrief} entityFootprint={row.entityFootprint} preparedBrief={preparedBriefs[row.card.id]}
-      quickStatus={row.quickStatus} hasAttention={row.attention} isLiveRunning={row.liveRunning}
+      quickStatus={row.quickStatus} hasAttention={row.attention} isLiveRunning={row.liveRunning} reviewBeforeDone={row.reviewBeforeDone}
       isManualLocked={row.isManualLocked} selected={selectedCardId === row.card.id}
       multiSelected={multiSelectedIds.includes(row.card.id)} onToggleMultiSelect={() => toggleMultiSelect(row.card.id)}
       viewMode={effectiveLayout} actingSessionId={actingSessionId}
@@ -686,19 +687,17 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
   return (
     <div ref={boardRoot} className="work-first-board relative flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-surface-3">
       <header className="rcx-glass-header flex h-[52px] min-h-[52px] shrink-0 items-center justify-between gap-3 border-b border-line px-5 lg:px-6">
-        <div className="flex min-w-0 items-center gap-2.5">
+        <div className="flex h-full min-w-0 items-center gap-2.5">
           {!standalone && butlerSidebarCollapsed ? <button type="button" onClick={toggleButlerSidebarCollapsed} title={t('agent.kanban.expandSidebarTitle')} aria-label={t('agent.kanban.expandSidebarAria')} className="rounded-lg p-1.5 text-ink-3 transition hover:bg-fill-hover hover:text-ink active:scale-[0.96]"><PanelLeft size={16} /></button> : null}
           <h1 className="sr-only">{t('agent.kanban.headerTitle')}</h1>
-          <div role="tablist" aria-label={t('agent.workPanel.surfaceTabsAria')} className="inline-flex items-center rounded-lg border border-line bg-surface-2 p-0.5">
+          <div role="tablist" aria-label={t('agent.workPanel.surfaceTabsAria')} className="work-surface-tabs">
             <button
               type="button"
               role="tab"
               aria-selected={activeSurface === 'my-work'}
               onClick={() => { setActiveSurface('my-work'); setPoolOpen(false); }}
-              className={`inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-xs font-semibold transition ${activeSurface === 'my-work' ? 'bg-surface-4 text-ink shadow-raise' : 'text-ink-3 hover:text-ink'}`}
             >
               <span>{t('agent.kanban.headerTitle')}</span>
-              <span className="rounded-full bg-fill-2 px-1.5 py-0.5 text-2xs font-medium tabular-nums text-ink-2">{boardCards.length}</span>
             </button>
             <button
               type="button"
@@ -709,7 +708,6 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
                 setPoolOpen(false);
                 if (!remoteRadar.fetchedAt) void runWorkPanelSyncCycle({ forceRemote: true });
               }}
-              className={`inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-xs font-semibold transition ${activeSurface === 'triage' ? 'bg-surface-4 text-ink shadow-raise' : 'text-ink-3 hover:text-ink'}`}
             >
               <span>{t('agent.workPanel.triage.tabLabel')}</span>
               {actionableTriageCount > 0 ? (
@@ -722,8 +720,8 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
         </div>
         {!poolOpen && !selectedCard && (
           <div className="work-board-entry-actions">
-            <button type="button" className="work-first-secondary-button" onClick={() => setPoolOpen(true)}><History size={14} />{t('agent.kanban.addExistingSession')}</button>
-            <button type="button" aria-expanded={newWorkOpen} className="work-first-primary-button" onClick={() => { if (activeSurface !== 'my-work') setActiveSurface('my-work'); showNewWork(!newWorkOpen); }}><Plus size={14} />{t('agent.kanban.newWorkBtn')}</button>
+            <button type="button" className="work-first-secondary-button" title={t('agent.kanban.addExistingSession')} aria-label={t('agent.kanban.addExistingSession')} onClick={() => setPoolOpen(true)}><History size={15} /><span>{t('agent.kanban.addExistingSession')}</span></button>
+            <button type="button" aria-expanded={newWorkOpen} className="work-first-primary-button" aria-label={t('agent.kanban.newWorkBtn')} onClick={() => { if (activeSurface !== 'my-work') setActiveSurface('my-work'); showNewWork(!newWorkOpen); }}><Plus size={15} /><span>{t('agent.kanban.newWorkBtn')}</span></button>
           </div>
         )}
       </header>
@@ -756,9 +754,9 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
             <>
               {!newWorkOpen && rows.length > 0 && (
                 <WorkInspectionStrip
-                  activeCount={activeCount} queuedCount={queuedCount} attentionCount={counts.attention} resultsCount={resultsCount}
+                  activeCount={activeCount} queuedCount={queuedCount} attentionCount={counts.attention} resultsCount={counts.results}
                   waitingExternalCount={counts.waiting_external} syncing={trackerSyncing || scanningSessions} preInvestigatingCount={preInvestigatingCount}
-                  showFeatured={viewMode === 'kanban' || compactLayout || (waitFilter !== 'all' && waitFilter !== 'attention')}
+                  showFeatured={waitFilter === 'all' && (viewMode === 'kanban' || compactLayout || !!featured?.decision)}
                   featured={featured ? { group: featured.group, cardTitle: featured.card.title, verifiedRecord: featured.verifiedRecord, text: featureText, actionLabel: featureAction, onOpen: openFeatured } : null}
                   onSyncNow={() => void runWorkPanelSyncCycle({ forceGit: true, forceRemote: true })}
                   onAskButlerReview={handleAskButlerReview}
@@ -775,10 +773,11 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
                 />
               )}
               <div className="work-first-toolbar">
-                <nav aria-label={t('agent.kanban.filterAria')} className="work-first-filter-track flex flex-wrap items-center gap-0.5">
+                <nav aria-label={t('agent.kanban.filterAria')} className="work-first-filter-track">
                   {[
                     { key: 'all' as const, labelKey: 'agent.kanban.filter.all' as const, count: counts.all },
                     { key: 'attention' as const, labelKey: 'agent.kanban.filter.attention' as const, count: counts.attention },
+                    { key: 'results' as const, labelKey: 'agent.kanban.filter.results' as const, count: counts.results },
                     { key: 'waiting_external' as const, labelKey: 'agent.kanban.filter.waitingExternal' as const, count: counts.waiting_external },
                     { key: 'paused' as const, labelKey: 'agent.kanban.filter.paused' as const, count: counts.paused },
                   ].map((item) => <button key={item.key} type="button" aria-pressed={waitFilter === item.key} onClick={() => setWaitFilter(item.key)} className="work-first-filter">{t(item.labelKey)}{item.count > 0 ? <span className="work-first-filter-count">{item.count}</span> : null}</button>)}
@@ -790,13 +789,13 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
                       <button type="button" aria-pressed={viewMode === 'kanban'} onClick={() => { setViewMode('kanban'); if (groupsScroller.current) groupsScroller.current.scrollTop = 0; }} className={`inline-flex h-6.5 items-center gap-1 rounded-md px-2 text-xs transition ${viewMode === 'kanban' ? 'bg-surface-4 font-medium text-ink shadow-raise' : 'text-ink-3 hover:text-ink'}`}><SquareKanban size={13} aria-hidden="true" /><span>{t('agent.workPanel.viewKanban')}</span></button>
                     </div>
                   )}
-                  <button type="button" onClick={() => setSearchOpen((value) => !value)} aria-expanded={searchOpen} aria-controls="work-first-search" className="work-first-view-button"><Search size={14} />{t('agent.kanban.searchBtn')}</button>
+                  <button type="button" onClick={() => setSearchOpen((value) => !value)} aria-expanded={searchOpen} aria-controls="work-first-search" className="work-first-view-button" aria-label={t('agent.kanban.searchBtn')} title={t('agent.kanban.searchBtn')}><Search size={15} /><span>{t('agent.kanban.searchBtn')}</span></button>
                 </div>
               </div>
               <div ref={searchContainer} id="work-first-search" hidden={!searchOpen} className="px-5 pb-3 lg:px-6"><WorkContextSearch compact onSelectWork={selectWork} /></div>
               {orphanActions.length > 0 && <div role="status" className="px-5 pb-3 text-xs text-warning lg:px-6">{t('agent.kanban.orphanActionsNotice', { count: orphanActions.length })}<button type="button" className="ml-2 text-primary" onClick={() => void hydrate()}>{t('agent.kanban.rereadBtn')}</button></div>}
               <div ref={groupsScroller} className="work-first-groups min-h-0 flex-1 overflow-y-auto">
-                <div role="region" aria-label={t('agent.kanban.boardAria')} className="work-control-columns" data-layout={effectiveLayout}>
+                <div role="region" aria-label={t('agent.kanban.boardAria')} className="work-control-columns" data-layout={effectiveLayout} data-filtered={waitFilter !== 'all' || undefined}>
                   {visibleGroups.map((group) => {
                     const groupRows = group.rows;
                     const canDrop = Boolean(group.dropTarget && effectiveLayout === 'kanban');
@@ -813,7 +812,7 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
                     );
                   })}
                 </div>
-                {(filteredRows.some((row) => row.group === 'history') || effectiveLayout === 'kanban') && (
+                {(filteredRows.some((row) => row.group === 'history') || (effectiveLayout === 'kanban' && waitFilter === 'all')) && (
                   <details className="work-control-history" data-drop-active={dropGroupKey === 'history' || undefined}
                     onDragOver={effectiveLayout === 'kanban' ? (e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; if (dropGroupKey !== 'history') setDropGroupKey('history'); } : undefined}
                     onDragLeave={effectiveLayout === 'kanban' ? () => { if (dropGroupKey === 'history') setDropGroupKey(null); } : undefined}

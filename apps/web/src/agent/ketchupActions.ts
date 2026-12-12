@@ -19,7 +19,10 @@ import { getServerBase } from '../lib/client';
 import type { BotVetoActionRecord, VetoActionKind } from '../lib/botTrustLadder';
 import {
   buildPotetoGoalPrompt,
+  canDeferKetchupItem,
+  canReplyToDecision,
   isVetoReasonTag,
+  ketchupSessionKey,
   type ActionableVetoReasonTag,
   type DecisionItem,
   type GoalLaunchMode,
@@ -47,9 +50,11 @@ import { useVetoFeedback } from '../stores/vetoFeedback';
 import { recordBotDecisionCheckpoint } from './botHarnessTrailRuntime';
 import { executeBotSuggestion } from './botLookAroundRuntime';
 import {
+  BotSessionBusyError,
   drainReadyVetoActions,
   resolveBotProfileByRef,
   sanitizeStrictLocalWorkspaceRoot,
+  showStartedBotSession,
   startBotSession,
 } from './botOrchestrationRuntime';
 import { refreshMessageFollowups } from './messageFollowup';
@@ -437,6 +442,7 @@ async function navigateToSessionKey(
   const acp = useAcpAgents.getState();
   const acpSession = acp.sessions[sessionKey];
   if (acpSession) {
+    if (acpSession.accountScope && acpSession.accountScope !== fence.scope) return;
     acp.setActiveSession(acpSession.sessionKey);
     useUI.getState().openAcpHub(acpSession.agentId);
     return;
@@ -474,11 +480,20 @@ export async function approveDecisionItem(input: {
   accountScope: string;
   item: DecisionItem;
   quickChoice?: string;
+  replyText?: string;
   confirmIrreversible?: boolean;
 }): Promise<KetchupActionResult> {
   const item = input?.item;
   if (!item) {
     return { ok: false, reason: 'invalid_item' };
+  }
+
+  const reply = input.replyText?.trim();
+  if (input.replyText !== undefined) {
+    if (!reply || reply.length > 400 || input.quickChoice !== undefined || !canReplyToDecision(item)) {
+      return { ok: false, reason: 'invalid_reply' };
+    }
+    if (containsAnySecret(reply)) return { ok: false, reason: 'contains_secret' };
   }
 
   if (
@@ -632,7 +647,6 @@ export async function approveDecisionItem(input: {
             evidence: `suggestion:${suggestionId}`,
             result: 'executed',
           });
-          useUI.getState().openButlerConversation();
           return { ok: true, navigated: true };
         }
         return {
@@ -661,12 +675,17 @@ export async function approveDecisionItem(input: {
 
       const cognition = useButlerCognition.getState();
       const matchedInsight = cognition.insights.find((ins) => ins.id === insightId);
+      if (reply && (cognition.accountScope !== scope || matchedInsight?.kind !== 'decision'
+        || matchedInsight.status !== 'unread' || matchedInsight.createdAt !== item.createdAt)) {
+        return { ok: false, reason: 'stale_decision' };
+      }
       const matchedActionPrompt = rawChoice
         ? matchedInsight?.suggestedActions?.find((act) => act.label.trim() === rawChoice)?.prompt
         : undefined;
 
-      const candidatePrompt =
-        (typeof matchedActionPrompt === 'string' && matchedActionPrompt.trim())
+      const candidatePrompt = reply
+        ? [quoteBrief(item.title, item.summary), t('agent.ketchup.replyPrompt', { reply })].join('\n\n')
+        : (typeof matchedActionPrompt === 'string' && matchedActionPrompt.trim())
         || rawChoice
         || (typeof item.askPrompt === 'string' && item.askPrompt.trim())
         || (typeof item.summary === 'string' && item.summary.trim())
@@ -675,19 +694,21 @@ export async function approveDecisionItem(input: {
       const safePrompt = containsAnySecret(candidatePrompt)
         ? sanitizePromptLine(item.title, 200)
         : candidatePrompt;
+      if (reply && safePrompt !== candidatePrompt) return { ok: false, reason: 'contains_secret' };
       const botId = normalizeSafeBotId(item.botId) || resolveDefaultBotId(scope);
 
       try {
-        await startBotSession({
+        const started = await startBotSession({
           accountScope: scope,
           botId,
+          requireIdle: true,
           ...(safePrompt ? { initialPrompt: safePrompt } : {}),
         });
         if (!fence.isValid()) {
           return { ok: false, reason: 'account_scope_mismatch' };
         }
         cognition.markInsightFeedback(insightId, 'acted');
-        useUI.getState().openButlerConversation();
+        showStartedBotSession(started);
         logKetchupTrailCheckpoint({
           scope,
           botId,
@@ -698,10 +719,12 @@ export async function approveDecisionItem(input: {
           result: 'executed',
         });
         return { ok: true, navigated: true };
-      } catch {
+      } catch (error) {
         if (!fence.isValid()) {
           return { ok: false, reason: 'account_scope_mismatch' };
         }
+        if (error instanceof BotSessionBusyError) return { ok: false, reason: 'session_busy' };
+        if (reply) return { ok: false, reason: 'reply_failed' };
         selectBotIfPresentInScope(scope, botId);
         if (safePrompt && !containsAnySecret(safePrompt)) useCodexWorkspace.getState().setComposerDraft(safePrompt);
         useUI.getState().openButlerConversation();
@@ -720,7 +743,7 @@ export async function approveDecisionItem(input: {
 
     case 'away_decision': {
       const followupKey = normalizeOptionalId(item.followupKey);
-      const choice = typeof input.quickChoice === 'string' ? input.quickChoice.trim() : '';
+      const choice = reply ?? input.quickChoice?.trim() ?? '';
 
       if (choice) {
         if (containsAnySecret(choice)) {
@@ -751,7 +774,7 @@ export async function approveDecisionItem(input: {
           botId: normalizeSafeBotId(item.botId) || BUILTIN_BUTLER_BOT_ID,
           phase: 'approve',
           decision: safeTrailDecisionLabel(item.title, `Answer decision ${followupKey}`),
-          why: `choice:${choice}`,
+          why: reply ? 'manual_reply' : `choice:${choice}`,
           evidence: `followup:${followupKey}`,
           result: 'executed',
         });
@@ -766,7 +789,7 @@ export async function approveDecisionItem(input: {
     }
 
     case 'attention': {
-      const sessionKey = normalizeOptionalId(item.sessionKey);
+      const sessionKey = ketchupSessionKey(item.sessionKey);
       const cardId = normalizeOptionalId(item.cardId);
       if (sessionKey) {
         await navigateToSessionKey(sessionKey, fence, item.botId);
@@ -810,6 +833,10 @@ export async function vetoDecisionItemWithReason(input: {
   }
 
   const botId = normalizeSafeBotId(item.botId) || BUILTIN_BUTLER_BOT_ID;
+  const skipOnly = input.reasonTag === 'skip_only';
+  if (skipOnly && item.sourceKind !== 'veto' && !canDeferKetchupItem(item)) {
+    return { ok: false, reason: 'cannot_skip' };
+  }
   const safeNote = sanitizeOptionalNoteForReason(input.note);
   const reasonText = safeNote
     ? `${input.reasonTag}: ${safeNote}`
@@ -830,6 +857,7 @@ export async function vetoDecisionItemWithReason(input: {
         return { ok: false, reason: 'account_scope_mismatch' };
       }
       markLinkedSuggestionsForVeto(scope, vetoActionId, 'vetoed', item.suggestionId);
+      if (skipOnly) break;
       try {
         useBotTrust.getState().recordBotOutcome(scope, botId, 'vetoed');
       } catch {
@@ -844,9 +872,8 @@ export async function vetoDecisionItemWithReason(input: {
         return { ok: false, reason: 'missing_suggestion_id' };
       }
       try {
-        useBotLookAround.getState().markSuggestionStatus(scope, suggestionId, 'dismissed', {
-          skipTitleSuppression: input.reasonTag === 'skip_only',
-        });
+        const updated = useBotLookAround.getState().markSuggestionStatus(scope, suggestionId, skipOnly ? 'skipped' : 'dismissed');
+        if (!updated) return { ok: false, reason: 'suggestion_unavailable' };
       } catch (error) {
         return { ok: false, error: formatSafeError(error, 'dismiss_suggestion_failed') };
       }
@@ -861,7 +888,7 @@ export async function vetoDecisionItemWithReason(input: {
       if (resolveButlerAccountScope() !== scope) {
         return { ok: false, reason: 'account_scope_mismatch' };
       }
-      useButlerCognition.getState().markInsightFeedback(insightId, input.reasonTag === 'skip_only' ? 'acknowledged' : 'dismissed');
+      useButlerCognition.getState().markInsightFeedback(insightId, skipOnly ? 'acknowledged' : 'dismissed');
       break;
     }
 
@@ -873,7 +900,7 @@ export async function vetoDecisionItemWithReason(input: {
       if (resolveButlerAccountScope() !== scope) {
         return { ok: false, reason: 'account_scope_mismatch' };
       }
-      if (input.reasonTag === 'skip_only') {
+      if (skipOnly) {
         useKetchupLater.getState().defer(scope, item);
         return { ok: true, reason: 'deferred', clusterCount: 0, reachedEscalationThreshold: false };
       }
@@ -923,6 +950,8 @@ export async function vetoDecisionItemWithReason(input: {
     return { ok: false, reason: 'account_scope_mismatch' };
   }
 
+  if (skipOnly) return { ok: true, clusterCount: 0, reachedEscalationThreshold: false };
+
   try {
     const recorded = useVetoFeedback.getState().recordFeedback(scope, {
       botId,
@@ -970,7 +999,7 @@ export async function vetoDecisionItemWithReason(input: {
  */
 export async function openDecisionOrigin(input: {
   accountScope: string;
-  item: DecisionItem;
+  item: DecisionItem | ShippedOutcomeItem;
 }): Promise<void> {
   const item = input?.item;
   if (!item) return;
@@ -1000,13 +1029,13 @@ export async function openDecisionOrigin(input: {
     return;
   }
 
-  const sessionKey = normalizeOptionalId(item.sessionKey);
+  const sessionKey = ketchupSessionKey(item.sessionKey);
   if (sessionKey) {
     await navigateToSessionKey(sessionKey, fence, item.botId);
     return;
   }
 
-  if (item.sourceKind === 'attention') {
+  if ('sourceKind' in item && item.sourceKind === 'attention') {
     useAgentAttention.getState().setDrawerOpen(true);
     return;
   }
@@ -1037,7 +1066,7 @@ export async function openRunningItemContext(input: {
   const fence = createScopeFence(scope);
   if (!fence.isValid()) return;
 
-  const sessionKey = normalizeOptionalId(item.sessionKey);
+  const sessionKey = ketchupSessionKey(item.sessionKey);
   const cardId = normalizeOptionalId(item.cardId);
 
   if (item.source === 'acp') {
@@ -1113,15 +1142,16 @@ export async function dispatchPotetoGoal(input: {
   const botId = normalizeSafeBotId(input.botId) || resolveDefaultBotId(scope);
 
   try {
-    await startBotSession({
+    const started = await startBotSession({
       accountScope: scope,
       botId,
+      requireIdle: true,
       initialPrompt: built.prompt,
     });
     if (!fence.isValid()) {
       return { ok: false, reason: 'account_scope_mismatch' };
     }
-    useUI.getState().openButlerConversation();
+    showStartedBotSession(started);
     logKetchupTrailCheckpoint({
       scope,
       botId,
@@ -1133,6 +1163,7 @@ export async function dispatchPotetoGoal(input: {
     });
     return { ok: true, navigated: true };
   } catch (error) {
+    if (error instanceof BotSessionBusyError) return { ok: false, reason: 'session_busy' };
     return { ok: false, error: formatSafeError(error, 'start_bot_session_failed') };
   }
 }

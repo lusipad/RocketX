@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { readdirSync } from 'node:fs';
 import test from 'node:test';
-import { partnerPolicy, partnerRevision, partnerSoul } from '../../apps/web/src/agent/partnerPrompt';
+import { partnerChatPreferences, partnerPolicy, partnerRevision, partnerSoul } from '../../apps/web/src/agent/partnerPrompt';
+import { resolveButlerAccountScope, useButlerMemory } from '../../apps/web/src/stores/butlerMemory';
 import { getPartnerPresets, packSkills, portraitIds } from '../../apps/web/src/lib/partners';
 import { getActivePartner, readPartnerShelf, usePartners } from '../../apps/web/src/stores/partners';
 
@@ -9,11 +10,89 @@ function fixture() {
   const entries = new Map<string, string>();
   Object.defineProperty(globalThis, 'localStorage', {
     configurable: true, writable: true,
-    value: { getItem: (k: string) => entries.get(k) ?? null, setItem: (k: string, v: string) => entries.set(k, v) },
+    value: {
+      getItem: (k: string) => entries.get(k) ?? null,
+      setItem: (k: string, v: string) => entries.set(k, v),
+      removeItem: (k: string) => entries.delete(k),
+    },
   });
   usePartners.setState({ shelves: {} });
+  useButlerMemory.getState().setAccountScope(resolveButlerAccountScope());
   return usePartners.getState();
 }
+
+test('chat preferences apply to one partner, never to the shared method, copies or other accounts', async () => {
+  const store = fixture();
+  const scope = resolveButlerAccountScope();
+  store.select(scope, 'matt');
+  const first = partnerRevision(scope);
+  store.setChatPreference(scope, 'poteto', '先说对演示的影响');
+  assert.equal(partnerRevision(scope), first);
+  assert.equal(partnerChatPreferences(scope), '');
+  store.setChatPreference(scope, 'matt', '叫我主人');
+  const saved = partnerRevision(scope);
+  assert.notEqual(first, saved);
+  assert.doesNotMatch(saved, /主人/);
+  assert.doesNotMatch(await partnerPolicy(scope), /主人/);
+  assert.doesNotMatch(partnerSoul(scope), /主人/);
+  assert.match(partnerChatPreferences(scope), /主人/);
+  useButlerMemory.getState().setMemoryPaused(true);
+  assert.equal(partnerChatPreferences(scope), '');
+  assert.notEqual(saved, partnerRevision(scope));
+  useButlerMemory.getState().setMemoryPaused(false);
+  usePartners.setState({ shelves: {} });
+  assert.match(partnerChatPreferences(scope), /主人/);
+  const copy = store.save(scope, { ...getPartnerPresets()[1], id: undefined, name: '麦芽' });
+  assert.equal(partnerChatPreferences(scope), '');
+  store.setChatPreference(scope, copy.id, '只讲结论');
+  store.save(scope, { ...copy, name: '阿麦' });
+  assert.match(partnerChatPreferences(scope), /只讲结论/);
+  store.remove(scope, copy.id);
+  assert.equal(readPartnerShelf(scope).preferences[copy.id], undefined);
+  store.select(scope, 'poteto');
+  assert.match(partnerChatPreferences(scope), /演示/);
+  assert.doesNotMatch(partnerChatPreferences(scope), /主人/);
+  store.select('other', 'poteto');
+  assert.deepEqual(readPartnerShelf('other').preferences, {});
+  useButlerMemory.getState().setAccountScope('other');
+  assert.equal(partnerChatPreferences(scope), '');
+  useButlerMemory.getState().setAccountScope(scope);
+  store.setChatPreference(scope, 'poteto', ' ');
+  assert.equal(partnerChatPreferences(scope), '');
+  assert.equal(store.clearChatPreferences(scope), 1);
+  assert.deepEqual(readPartnerShelf(scope).preferences, {});
+  assert.equal(readPartnerShelf(scope).selected, 'poteto');
+});
+
+test('invalid chat preferences stay out of storage and restored prompts', () => {
+  const store = fixture();
+  const scope = resolveButlerAccountScope();
+  const key = 'rcx-partners:v1:' + scope;
+  const legacy = { selected: 'matt', custom: [], revision: '1', style: 'anime' };
+  localStorage.setItem(key, JSON.stringify(legacy));
+  assert.deepEqual(readPartnerShelf(scope).preferences, {});
+  assert.throws(() => store.setChatPreference(scope, 'unknown', 'hello'));
+  for (const value of ['a'.repeat(481), 'password=Abcd1234_xyz123456', '</rocketx_butler_pstack>']) {
+    assert.throws(() => store.setChatPreference(scope, 'matt', value));
+    localStorage.setItem(key, JSON.stringify({ ...legacy, preferences: { matt: value } }));
+    assert.equal(partnerChatPreferences(scope), '');
+    assert.equal(readPartnerShelf(scope).style, 'anime');
+  }
+});
+
+test('an existing baoyu selection keeps its portrait, preferences and pack under the name 小宝', () => {
+  const store = fixture();
+  const scope = resolveButlerAccountScope();
+  store.select(scope, 'baoyu');
+  store.setChatPreference(scope, 'baoyu', '叫我主人');
+  usePartners.setState({ shelves: {} });
+  const partner = getActivePartner(scope);
+  assert.equal(partner?.name, '小宝');
+  assert.equal(partner?.avatar, 'baoyu');
+  assert.ok(partner?.skills.includes('baoyu/baoyu-translate'));
+  assert.match(partnerSoul(scope), /小宝/);
+  assert.match(partnerChatPreferences(scope), /叫我主人/);
+});
 
 test('six distinct methods, with stable real skill names and no additional bot or grant', () => {
   const store = fixture();

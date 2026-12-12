@@ -1,6 +1,7 @@
 import { agentDeviceId } from './device';
 import { registerAcpHostBridge, type AcpSessionLedgerSyncInput } from './acp/acpHostBridge';
 import {
+  buildActiveBotTurnContext,
   emitWorkerMailboxCallback,
   bundledPstackForAcp,
   lookupWorkerOrigin,
@@ -239,13 +240,17 @@ export function installAcpButlerWiring(): void {
   wired = true;
   registerAcpHostBridge({
     resolveAccountScope: resolveButlerAccountScope,
-    butlerMethodForSession: (sessionKey, accountScope, hadMethod) => {
+    butlerMethodForSession: (sessionKey, accountScope, hadMethod, privateChat) => {
       const ownsSession = () => {
         const profiles = useBotProfiles.getState();
         return profiles.accountScope === accountScope && profiles.bots.some((bot) =>
           bot.id === BUILTIN_BUTLER_BOT_ID && bot.engineKind === 'acp' && bot.activeAcpSessionKey === sessionKey);
       };
       if (!ownsSession()) return undefined;
+      if (privateChat) {
+        return buildActiveBotTurnContext(accountScope, BUILTIN_BUTLER_BOT_ID, 'private', hadMethod)
+          .then(({ preamble }) => ownsSession() && resolveButlerAccountScope() === accountScope ? preamble : undefined);
+      }
       return bundledPstackForAcp(accountScope).then(async (entry) => {
         if (!ownsSession()) return undefined;
         const policy = await butlerTurnPolicy(accountScope, entry, '', Boolean(entry || hadMethod), 'acp');

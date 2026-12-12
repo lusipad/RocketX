@@ -30,8 +30,8 @@ test('管家页保留普通对话与 AI 托管，并明确私人房间 AI 不属
   assert.match(history, /aria-label=\{t\('butler\.history\.hosted\.listAria'\)\}/, '托管会话应作为同一导航中的一段');
   assert.match(zhCN['butler.history.hosted.listAria'], /AI 托管会话/);
   assert.ok(enUS['butler.history.hosted.listAria'].trim());
-  assert.match(history, /t\('butler\.history\.onboardingNotice'\)/, '导航应明确个人对话与共享托管的边界');
-  assert.match(zhCN['butler.history.onboardingNotice'], /私人房间 AI 会话同样仅你可见/);
+  assert.match(history, /t\('butler\.history\.onboardingNotice'\)/, '导航应保留未配置模型时的引导提示');
+  assert.match(zhCN['butler.history.onboardingNotice'], /配置模型后，即可让管家处理任务/);
   assert.ok(enUS['butler.history.onboardingNotice'].trim());
   assert.doesNotMatch(page, /ButlerHostingOverview/, '管家主区不应再渲染重复托管 transcript');
 });

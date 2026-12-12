@@ -143,6 +143,13 @@ function normalizeOptionalId(value: string | null | undefined): string | undefin
   return cleaned;
 }
 
+// Use the same bound as persisted suggestion references. A prefix could open a different session.
+export function ketchupSessionKey(value?: string | null): string | undefined {
+  if (!value || typeof value !== 'string' || value.length > 256 || containsAnySecret(value)
+    || ['__proto__', 'prototype', 'constructor'].includes(value)) return undefined;
+  return value === sanitizeSingleLine(value, 256) ? value : undefined;
+}
+
 function safeTimestamp(value: number | null | undefined, fallback: number): number {
   if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
     return Math.floor(value);
@@ -157,12 +164,13 @@ function safeNonNegativeInt(value: unknown): number | undefined {
   return Math.floor(value);
 }
 
-function safeUnredactedTitleKey(rawTitle: string | null | undefined): string {
+function safeUnredactedTitleKey(rawTitle: string | null | undefined, rid?: string | null): string {
   if (typeof rawTitle !== 'string') return '';
   if (containsAnySecret(rawTitle)) return '';
   const cleaned = sanitizeSingleLine(rawTitle, MAX_TITLE_CHARS);
   if (!cleaned || containsAnySecret(cleaned)) return '';
-  return normalizeSuggestionTitleKey(cleaned);
+  const key = normalizeSuggestionTitleKey(cleaned);
+  return key && rid ? JSON.stringify([rid, key]) : key;
 }
 
 function escapeGoalFenceTags(value: string): string {
@@ -179,6 +187,13 @@ function escapeGoalFenceTags(value: string): string {
 // ---------------------------------------------------------------------------
 
 export type BotTrustBadgeCode = 'L1' | 'L2' | 'L3' | 'L4';
+
+export const BOT_ACTION_MODES = {
+  L1: { label: 'agent.bots.permission.readonly', hint: 'agent.bots.permission.readonlyDesc' },
+  L2: { label: 'agent.bots.permission.confirm', hint: 'agent.bots.permission.confirmDesc' },
+  L3: { label: 'agent.bots.trust.tier.optimistic_veto', hint: 'agent.bots.trust.optimisticToggleHint' },
+  L4: { label: 'agent.bots.permission.autonomous', hint: 'agent.bots.permission.autonomousDesc' },
+} as const;
 
 export function trustTierToBadgeCode(tier: BotTrustTier): BotTrustBadgeCode {
   switch (tier) {
@@ -573,7 +588,9 @@ export interface ShippedOutcomeItem {
   diffRemoved?: number;
   reviewerLabel?: string;
   canRollback: boolean;
-  source: 'veto_executed' | 'away_delivered' | 'work_card_done';
+  source: 'veto_executed' | 'away_delivered' | 'work_card_done' | 'ci_handoff' | 'ci_passed';
+  sessionKey?: string;
+  linkUrl?: string;
   vetoKind?: VetoActionKind;
   vetoActionId?: string;
   cardId?: string;
@@ -964,7 +981,7 @@ function parseVetoMetadata(record: BotVetoActionRecord): ParsedVetoMetadata {
     }
     if (!isPlainRecord(parsed)) continue;
     meta.suggestionId ??= normalizeOptionalId(readStringField(parsed, ['suggestionId']));
-    meta.sessionKey ??= normalizeOptionalId(readStringField(parsed, ['sessionKey']));
+    meta.sessionKey ??= ketchupSessionKey(readStringField(parsed, ['sessionKey']));
     meta.cardId ??= normalizeOptionalId(readStringField(parsed, ['cardId', 'todoId']));
     meta.rid ??= normalizeOptionalId(readStringField(parsed, ['rid']));
     meta.rootId ??= normalizeOptionalId(readStringField(parsed, ['rootId']));
@@ -1189,6 +1206,11 @@ export function canDeferKetchupItem(item: DecisionItem): boolean {
     (item.sourceKind === 'suggestion' || item.sourceKind === 'insight' || item.sourceKind === 'away_decision');
 }
 
+export function canReplyToDecision(item: DecisionItem): boolean {
+  return item.category === 'followup' && canDeferKetchupItem(item) &&
+    ((item.sourceKind === 'insight' && !!item.insightId) || (item.sourceKind === 'away_decision' && !!item.followupKey));
+}
+
 export function ketchupDeferralKey(item: Pick<DecisionItem, 'id' | 'createdAt'>): string {
   return JSON.stringify([item.id, item.createdAt]);
 }
@@ -1270,7 +1292,7 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
     if (keys.suggestionId && seenSuggestionIds.has(keys.suggestionId)) return true;
     if (keys.sessionKey && seenSessionKeys.has(keys.sessionKey)) return true;
     if (keys.cardId && seenCardIds.has(keys.cardId)) return true;
-    if (keys.titleKey && seenTitleKeys.has(keys.titleKey)) return true;
+    if (!keys.cardId && !keys.sessionKey && keys.titleKey && seenTitleKeys.has(keys.titleKey)) return true;
     return false;
   };
 
@@ -1314,7 +1336,7 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
         : undefined);
 
     const linkUrl = pickSafeLinkUrl(primarySuggestion?.linkUrl, evidence.linkUrl, meta.linkUrl);
-    const sessionKey = normalizeOptionalId(primarySuggestion?.ref?.sessionKey ?? meta.sessionKey);
+    const sessionKey = ketchupSessionKey(primarySuggestion?.ref?.sessionKey ?? meta.sessionKey);
     const cardId = normalizeOptionalId(primarySuggestion?.ref?.todoId ?? meta.cardId);
     const rid = normalizeOptionalId(primarySuggestion?.ref?.rid ?? meta.rid);
     const rootId = normalizeOptionalId(meta.rootId);
@@ -1368,13 +1390,13 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
 
     decisions.push(item);
 
-    const titleKeys = [safeUnredactedTitleKey(v.title)];
+    const titleKeys = [safeUnredactedTitleKey(v.title, rid)];
     for (const absorbed of absorbedList) {
       seenSuggestionIds.add(absorbed.id);
       if (absorbed.dedupeKey) seenDedupeKeys.add(absorbed.dedupeKey);
-      const absorbedTitleKey = safeUnredactedTitleKey(absorbed.title);
+      const absorbedTitleKey = safeUnredactedTitleKey(absorbed.title, absorbed.ref?.rid);
       if (absorbedTitleKey) titleKeys.push(absorbedTitleKey);
-      const absorbedSession = normalizeOptionalId(absorbed.ref?.sessionKey);
+      const absorbedSession = ketchupSessionKey(absorbed.ref?.sessionKey);
       if (absorbedSession) seenSessionKeys.add(absorbedSession);
       const absorbedCard = normalizeOptionalId(absorbed.ref?.todoId);
       if (absorbedCard) seenCardIds.add(absorbedCard);
@@ -1394,7 +1416,7 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
   // 2. Remaining open proactive suggestions.
   for (const s of openSuggestions) {
     if (!s.id || (s.ref?.todoId && closed.has(s.ref.todoId))) continue;
-    const titleKey = safeUnredactedTitleKey(s.title);
+    const titleKey = safeUnredactedTitleKey(s.title, s.ref?.rid);
     const vetoActionId = normalizeOptionalId(s.vetoActionId);
     const id = `suggestion:${s.id}`;
     const dedupeKey = s.dedupeKey ? `suggestion:${s.dedupeKey}` : id;
@@ -1404,7 +1426,7 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
         dedupeKey,
         vetoActionId,
         suggestionId: s.id,
-        titleKey,
+        titleKey: s.dedupeKey ? undefined : titleKey,
       }) ||
       (s.dedupeKey ? seenDedupeKeys.has(s.dedupeKey) : false)
     ) {
@@ -1419,7 +1441,7 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
     const linkUrl = pickSafeLinkUrl(s.linkUrl);
     const askPrompt = sanitizeOptionalSecretDrop(s.ask, MAX_ASK_PROMPT_CHARS, true);
     const workspaceRoot = sanitizeOptionalSecretDrop(s.workspaceRoot, MAX_WORKSPACE_ROOT_CHARS);
-    const sessionKey = normalizeOptionalId(s.ref?.sessionKey);
+    const sessionKey = ketchupSessionKey(s.ref?.sessionKey);
     const cardId = normalizeOptionalId(s.ref?.todoId);
     const rid = normalizeOptionalId(s.ref?.rid);
 
@@ -1471,7 +1493,7 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
     const requestId = normalizeOptionalId(a.requestId);
     const vetoActionId = normalizeOptionalId(a.vetoActionId);
     const suggestionId = normalizeOptionalId(a.suggestionId);
-    const sessionKey = normalizeOptionalId(
+    const sessionKey = ketchupSessionKey(
       a.sessionKey ??
         (a.targetView === 'acp-hub' || a.targetView === 'conversation' ? a.targetId : undefined),
     );
@@ -1568,25 +1590,19 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
     if (!entry || !entry.id) continue;
     const vetoActionId = normalizeOptionalId(entry.vetoActionId);
     const suggestionId = normalizeOptionalId(entry.suggestionId);
-    const sessionKey = normalizeOptionalId(entry.sessionKey);
+    const sessionKey = ketchupSessionKey(entry.sessionKey);
     const cardId = normalizeOptionalId(entry.cardId);
-    const titleKey = safeUnredactedTitleKey(entry.title);
+    const titleKey = safeUnredactedTitleKey(entry.title, entry.origin?.rid);
     const followupKey = normalizeOptionalId(entry.recordKey);
     if (!followupKey && cardId && closed.has(cardId)) continue;
     const id = `away:${entry.id}`;
     const dedupeKey = followupKey ? `followup:${followupKey}` : id;
 
-    if (
-      hasDuplicateKey({
-        id,
-        dedupeKey,
-        vetoActionId,
-        suggestionId,
-        sessionKey,
-        cardId,
-        titleKey,
-      })
-    ) {
+    // Each unanswered follow-up has its own identity, even on a shared card.
+    if (hasDuplicateKey({
+      id, dedupeKey, vetoActionId, suggestionId,
+      ...(followupKey ? {} : { sessionKey, cardId, titleKey }),
+    })) {
       continue;
     }
 
@@ -1640,11 +1656,9 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
     });
   }
 
-  // 5. Proactive Butler insights (unread / acknowledged, excluding silent_log).
+  // 5. Only outstanding insights may occupy a decision slot or suppress a newer request.
   for (const ins of input.insights ?? []) {
-    if (!ins || !ins.id) continue;
-    if (ins.level === 'silent_log') continue;
-    if (ins.status === 'dismissed' || ins.status === 'acted') continue;
+    if (!ins?.id || ins.level === 'silent_log' || ins.status !== 'unread') continue;
 
     const firstActionSession = ins.suggestedActions?.find((act) => act.sessionKey)?.sessionKey;
     const refVetoActionId = normalizeOptionalId(ins.ref?.vetoActionId);
@@ -1662,10 +1676,10 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
       (topActionId !== undefined && seenVetoIds.has(topActionId)) ||
       suggestedActionMatchesVeto;
     const suggestionId = normalizeOptionalId(ins.ref?.suggestionId);
-    const sessionKey = normalizeOptionalId(ins.ref?.sessionKey ?? firstActionSession);
+    const sessionKey = ketchupSessionKey(ins.ref?.sessionKey ?? firstActionSession);
     const cardId = normalizeOptionalId(ins.ref?.todoId);
     if (cardId && closed.has(cardId)) continue;
-    const titleKey = safeUnredactedTitleKey(ins.title);
+    const titleKey = safeUnredactedTitleKey(ins.title, ins.ref?.rid);
     const id = `insight:${ins.id}`;
     const dedupeKey = id;
 
@@ -1741,7 +1755,7 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
       ...(askPrompt !== undefined ? { askPrompt } : {}),
       ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
       createdAt: safeTimestamp(ins.createdAt, safeNow),
-      seen: ins.status === 'acknowledged',
+      seen: false,
     });
 
     if (isDecisionKind) registerDecisionKeys({
@@ -1775,7 +1789,7 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
 
   for (const r of input.runningSessions ?? []) {
     if (!r || !r.id) continue;
-    const sessionKey = normalizeOptionalId(r.sessionKey);
+    const sessionKey = ketchupSessionKey(r.sessionKey);
     const cardId = normalizeOptionalId(r.cardId);
     const titleKey = safeUnredactedTitleKey(r.title);
     if (
@@ -1823,6 +1837,28 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
   const seenShippedCardIds = new Set<string>();
   const seenShippedTitleKeys = new Set<string>();
   const seenShippedIds = new Set<string>();
+
+  // A handoff records where work went. Only a later matching check can turn it green.
+  for (const s of input.suggestions ?? []) {
+    if (s?.kind !== 'ci_failed' || s.status !== 'started') continue;
+    const sessionKey = ketchupSessionKey(s.ref?.sessionKey);
+    const passedAt = safeTimestamp(s.ref?.ciPassedAt, 0);
+    const passed = passedAt > Math.max(s.ref?.ciObservedAt ?? s.createdAt, s.resolvedAt ?? 0) && passedAt <= safeNow;
+    const completedAt = passed ? passedAt : safeTimestamp(s.resolvedAt, 0);
+    if (completedAt < shippedCutoff || !completedAt || (!passed && (!sessionKey || seenRunSessions.has(sessionKey)))) continue;
+    const id = `shipped:ci:${s.id}`;
+    if (seenShippedIds.has(id) || (s.vetoActionId && seenShippedVetoIds.has(s.vetoActionId))) continue;
+    const bot = resolveBot(s.botId);
+    const title = sanitizeAndRedact(s.title, MAX_TITLE_CHARS);
+    if (!title) continue;
+    shipped.push({
+      id, title, summary: '', completedAt, botId: bot.botId, botEmoji: bot.botEmoji,
+      source: passed ? 'ci_passed' : 'ci_handoff', canRollback: false,
+      sessionKey, linkUrl: pickSafeLinkUrl(s.linkUrl),
+    });
+    seenShippedIds.add(id);
+    if (s.vetoActionId) seenShippedVetoIds.add(s.vetoActionId);
+  }
 
   for (const v of input.vetoActions ?? []) {
     if (!v || v.status !== 'executed' || !v.id) continue;

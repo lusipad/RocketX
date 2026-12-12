@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { visibleButlerPrompt } from '../lib/botProfiles';
+import { BUILTIN_BUTLER_BOT_ID, visibleButlerPrompt } from '../lib/botProfiles';
 import {
   AlertTriangle,
   Bot,
@@ -65,6 +65,9 @@ import PullAiToChatButton from './PullAiToChatButton';
 import WorkDiffDrawer from './WorkDiffDrawer';
 import { useAuth } from '../stores/auth';
 import { resolveButlerAccountScope } from '../stores/butlerMemory';
+import { useBotProfiles } from '../stores/botProfiles';
+import { useChiefIdentity } from './useChiefIdentity';
+import PartnerAvatar from './PartnerAvatar';
 import { useAgentComposerDraft, useAgentComposerDrafts, type AgentComposerRequest } from '../stores/agentComposerDrafts';
 import AgentComposerFeedback from './AgentComposerFeedback';
 import LocalVoiceControls from './LocalVoiceControls';
@@ -184,6 +187,12 @@ export default function AcpWorkspaceSurface() {
     () => (activeSessionKey ? sessionsMap[activeSessionKey] || null : null),
     [activeSessionKey, sessionsMap],
   );
+  const botScope = useAuth(() => resolveButlerAccountScope());
+  const chief = useChiefIdentity(botScope);
+  const isChief = useBotProfiles(s => s.accountScope === botScope && !!activeSession
+    && (!activeSession.accountScope || activeSession.accountScope === botScope)
+    && s.bots.some(bot => bot.id === BUILTIN_BUTLER_BOT_ID && bot.engineKind === 'acp'
+      && bot.activeAcpSessionKey === activeSession.sessionKey));
 
   const unadoptedCount = useMemo(
     () => discovered.filter((cand) => !cand.alreadyRegistered).length,
@@ -541,7 +550,7 @@ export default function AcpWorkspaceSurface() {
         throw new Error(t('agent.codexWorkspace.sessionOrWorkspaceUnavailable'));
       }
       submitted = true;
-      await sendPrompt(session.sessionKey, request.text, request.options);
+      await sendPrompt(session.sessionKey, request.text, { ...request.options, privateChat: true });
       useAgentComposerDrafts.getState().finish(composerKey, request.id);
     } catch (err) {
       useAgentComposerDrafts.getState().finish(composerKey, request.id, err, submitted);
@@ -652,6 +661,7 @@ export default function AcpWorkspaceSurface() {
                   <span className={`h-1.5 w-1.5 rounded-full ${statusBadgeMeta(activeSession.status, t).dotClass}`} />
                   {statusBadgeMeta(activeSession.status, t).label}
                 </span>
+                {isChief && <span className="inline-flex items-center gap-1"><PartnerAvatar {...chief} size={20} />{chief.name}</span>}
                 <span className="font-medium text-ink-2">{activeSession.agentName}</span>
                 <span className="truncate font-mono text-xs text-ink-3">{activeSession.workspaceRoot}</span>
               </div>
@@ -1335,10 +1345,10 @@ export default function AcpWorkspaceSurface() {
                           <div key={msg.id} className="space-y-2">
                             <div className="flex items-center justify-between gap-2 text-xs text-ink-3">
                               <span className="inline-flex items-center gap-2 font-medium text-ink">
-                                <span className="inline-flex h-5 w-5 items-center justify-center rounded-md border border-line bg-surface-4 text-ink-2">
+                                {isChief ? <PartnerAvatar {...chief} size={22} /> : <span className="inline-flex h-5 w-5 items-center justify-center rounded-md border border-line bg-surface-4 text-ink-2">
                                   <Bot size={12} aria-hidden="true" />
-                                </span>
-                                <span>{activeSession.agentName}</span>
+                                </span>}
+                                <span>{isChief ? chief.name : activeSession.agentName}</span>
                               </span>
                               <span className="tabular-nums">{formatSessionTime(msg.timestamp, locale)}</span>
                             </div>
@@ -1595,7 +1605,7 @@ export default function AcpWorkspaceSurface() {
                                 acpExternalLocked
                               }
                               onClick={() => {
-                                enqueuePrompt(activeSession.sessionKey, composerText);
+                                enqueuePrompt(activeSession.sessionKey, composerText, { injectMemory, privateChat: true });
                                 setComposerText('');
                               }}
                               className="inline-flex h-[30px] items-center rounded-[8px] border border-line bg-surface-2 px-3 text-xs font-medium text-ink-2 transition hover:border-line-hover hover:bg-fill-hover hover:text-ink active:scale-[0.97] disabled:opacity-45"

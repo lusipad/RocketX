@@ -7,16 +7,20 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { Dispatch, SetStateAction } from 'react';
-import type { MemoryCandidate } from '../agent/memoryAutoRecall';
+import { mergePartnerPreference, type MemoryCandidate } from '../agent/memoryAutoRecall';
+import { canUsePreferences } from '../agent/partnerPrompt';
 import { useT } from '../i18n';
 import { writeButlerShareDrag } from '../lib/butlerChatBridge';
 import type { ButlerProactiveInsight } from '../stores/butlerCognition';
 import { useButlerMemory, type ButlerMemoryEntry } from '../stores/butlerMemory';
+import { getActivePartner, readPartnerShelf, usePartners } from '../stores/partners';
 import { toast } from '../stores/toast';
 import { useUI } from '../stores/ui';
 import ShareToRoomButton from './ShareToRoomButton';
 
 export interface ButlerMemoryNoticesProps {
+  accountScope: string;
+  partnerId: string | null;
   recalledMemories: ButlerMemoryEntry[];
   setRecalledMemories: Dispatch<SetStateAction<ButlerMemoryEntry[]>>;
   recalledExpanded: boolean;
@@ -28,6 +32,8 @@ export interface ButlerMemoryNoticesProps {
 }
 
 export function ButlerMemoryNotices({
+  accountScope,
+  partnerId,
   recalledMemories,
   setRecalledMemories,
   recalledExpanded,
@@ -38,6 +44,7 @@ export function ButlerMemoryNotices({
   workspaceRoot,
 }: ButlerMemoryNoticesProps) {
   const t = useT();
+  const partner = partnerId && memoryCandidate?.category === 'preference' ? getActivePartner(accountScope) : null;
 
   return (
     <>
@@ -122,18 +129,35 @@ export function ButlerMemoryNotices({
       ) : null}
       {memoryCandidate && !memoryPaused ? (
         <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/30 bg-primary/5 px-2.5 py-1.5 text-xs">
-          <div className="flex min-w-0 items-center gap-1.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
             <Brain size={12} className="shrink-0 text-primary" aria-hidden="true" />
             <span className="font-medium text-ink">{t('butler.memoryRecall.candidatePrompt')}</span>
-            <span className="truncate text-ink-2">{memoryCandidate.content}</span>
+            <span className="break-words text-ink-2">{memoryCandidate.content}</span>
           </div>
-          <div className="flex shrink-0 items-center gap-1">
+          <div className="flex flex-wrap items-center gap-1">
+            {partner && (
+              <button type="button" className="max-w-full break-words rounded bg-primary px-2 py-1 text-xs font-medium text-white hover:bg-primary-hover"
+                onClick={() => {
+                  const shelf = readPartnerShelf(accountScope);
+                  if (shelf.selected !== partner.id || !canUsePreferences(accountScope)) return;
+                  const value = mergePartnerPreference(shelf.preferences[partner.id] ?? '', memoryCandidate);
+                  try {
+                    usePartners.getState().setChatPreference(accountScope, partner.id, value);
+                    onDismissCandidate();
+                    toast.success(t('partner.preferenceSaved'));
+                  } catch (error) { toast.error(error); }
+                }}>
+                {t('partner.rememberHere', { name: partner.name })}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
+                if (!canUsePreferences(accountScope)) return;
                 const candidate = memoryCandidate;
                 onDismissCandidate();
                 void useButlerMemory.getState().upsertMemory({
+                  accountScope,
                   category: candidate.category,
                   title: candidate.title,
                   content: candidate.content,
@@ -145,9 +169,9 @@ export function ButlerMemoryNotices({
                   toast.success(t('butler.assistant.memorySaved'));
                 }).catch((err) => toast.error(err, t('butler.assistant.memorySaveFailed')));
               }}
-              className="rounded bg-primary px-2 py-0.5 text-xs font-medium text-white hover:bg-primary-hover"
+              className={`rounded px-2 py-1 text-xs font-medium ${partner ? 'text-primary hover:bg-primary-light' : 'bg-primary text-white hover:bg-primary-hover'}`}
             >
-              {t('butler.memoryRecall.saveCandidate')}
+              {t(partner ? 'partner.rememberShared' : 'butler.memoryRecall.saveCandidate')}
             </button>
             <button
               type="button"

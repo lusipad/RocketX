@@ -13,7 +13,7 @@ import {
   Settings,
   Share2,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { t, useI18n, useT } from '../i18n';
 import {
   formatChatMessagesForButlerPrompt,
@@ -30,6 +30,9 @@ import { useCoalescedStoreProjection } from '../lib/useCodexStreamingText';
 import { useAcpAgents } from '../stores/acpAgents';
 import { useAuth } from '../stores/auth';
 import { useButlerCognition } from '../stores/butlerCognition';
+import { resolveButlerAccountScope } from '../stores/butlerMemory';
+import { ChiefSpeaker, useThreadChief } from './useChiefIdentity';
+import PartnerAvatar from './PartnerAvatar';
 import { useButlerRoomBindings } from '../stores/butlerRoomBindings';
 import { useChat } from '../stores/chat';
 import { type CodexWorkspaceMessage, useCodexWorkspace } from '../stores/codexWorkspace';
@@ -221,6 +224,7 @@ function CodexRoomMessage({
   streaming?: boolean;
 }) {
   const t = useT();
+  const chief = useContext(ChiefSpeaker);
   return (
     <article
       data-speaker={entry.role}
@@ -235,7 +239,9 @@ function CodexRoomMessage({
       }}
       className={`codex-native-message group relative${streaming ? ' is-streaming' : ''}`}
     >
-      <span>{entry.role === 'assistant' ? 'Pi' : t('butler.speaker.you')}</span>
+      <span>{entry.role === 'assistant' ? chief
+        ? <><PartnerAvatar {...chief} size={20} /> {chief.name}</>
+        : 'Pi' : t('butler.speaker.you')}</span>
       <div className="butler-conversation-markdown">
         {entry.text
           ? entry.role === 'assistant'
@@ -275,6 +281,8 @@ function CodexRoomConversation({ rid, roomName, scope }: { rid: string; roomName
   const models = useCodexWorkspace((state) => state.models);
   const selectedModel = useCodexWorkspace((state) => state.selectedModel);
   const [threadId, setThreadId] = useState(() => roomThreadId(scope, rid));
+  const botScope = useAuth(() => resolveButlerAccountScope());
+  const chief = useThreadChief(botScope, threadId);
   const threadView = useRoomCodexThreadProjection(threadId);
   const thread = threadView.thread;
   const messages = thread?.messages ?? (threadView.activeThreadId === threadId ? threadView.globalMessages : []);
@@ -646,15 +654,16 @@ function CodexRoomConversation({ rid, roomName, scope }: { rid: string; roomName
           </div>
         ) : messages.length === 0 && !streamingText && !running ? (
           <div className="flex h-full flex-col items-center justify-center px-4 text-center">
-            <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-primary-light text-primary">
+            {chief ? <PartnerAvatar {...chief} size={44} /> : <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-primary-light text-primary">
               <MessageCircle size={21} aria-hidden="true" />
-            </span>
+            </span>}
             <h3 className="mt-3 text-sm font-semibold text-ink">{t('butler.roomPanel.emptyTitle')}</h3>
             <p className="mt-1 max-w-72 text-xs leading-5 text-ink-3">
               {t('butler.roomPanel.emptyDesc')}
             </p>
           </div>
         ) : (
+          <ChiefSpeaker.Provider value={chief}>
           <div className="codex-native-transcript-inner" aria-live="polite">
             {visibleMessages.map((entry) => <CodexRoomMessage key={entry.id} entry={entry} />)}
             {activeAssistantMessage ? (
@@ -666,7 +675,7 @@ function CodexRoomConversation({ rid, roomName, scope }: { rid: string; roomName
               />
             ) : running ? (
               <article data-speaker="assistant" className="codex-native-message is-streaming" role="status">
-                <span>Codex</span>
+                <span>{chief?.name ?? 'Codex'}</span>
                 <div className="flex items-center gap-2 text-ink-3">
                   <Loader2 size={14} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
                   {t('butler.roomPanel.thinking')}
@@ -674,6 +683,7 @@ function CodexRoomConversation({ rid, roomName, scope }: { rid: string; roomName
               </article>
             ) : null}
           </div>
+          </ChiefSpeaker.Provider>
         )}
       </div>
 

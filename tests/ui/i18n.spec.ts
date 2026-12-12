@@ -99,11 +99,11 @@ test.describe('en-US authenticated multi-module coverage', () => {
     expect(await visibleUiTextWithoutSelfLabels(page)).not.toMatch(CJK_RE);
 
     const butlerNav = page.getByRole('complementary', { name: 'AI Butler navigation' });
-    await butlerNav.getByRole('button', { name: /^Harness/ }).click();
+    await butlerNav.getByRole('button', { name: /^Permissions/ }).click();
     await expect(page.getByTestId('harness-surface')).toBeVisible();
     expect(await visibleUiTextWithoutSelfLabels(page)).not.toMatch(CJK_RE);
 
-    const teamBtn = butlerNav.getByRole('button', { name: /^Team/ });
+    const teamBtn = butlerNav.getByRole('button', { name: /^Conversations$/ });
     if (await teamBtn.isVisible()) {
       await teamBtn.click();
     } else {
@@ -123,13 +123,13 @@ test.describe('en-US authenticated multi-module coverage', () => {
       useUI.setState({ aiRuntimeProvider: 'pi', butlerView: 'ketchup' });
     });
     const collabNav = page.getByRole('navigation', { name: 'AI collaboration' });
-    await expect(collabNav.getByRole('button', { name: /^Team/ })).toBeVisible();
-    await collabNav.getByRole('button', { name: /^Team/ }).click();
+    await expect(collabNav.getByRole('button', { name: /^Conversations$/ })).toBeVisible();
+    await collabNav.getByRole('button', { name: /^Conversations$/ }).click();
     await expect(
       page.getByText(/Hand off tasks to Butler in Desktop|What can I take care of for you/).first(),
     ).toBeVisible();
     expect(await visibleUiTextWithoutSelfLabels(page)).not.toMatch(CJK_RE);
-    await collabNav.getByRole('button', { name: /^Harness/ }).click();
+    await collabNav.getByRole('button', { name: /^Permissions/ }).click();
     await expect(page.getByTestId('harness-surface')).toBeVisible();
     expect(await visibleUiTextWithoutSelfLabels(page)).not.toMatch(CJK_RE);
 

@@ -62,7 +62,7 @@ async function mountBoard(page: Page) {
     const host = document.getElementById('root')!; host.style.cssText = 'display:flex;height:100vh;overflow:hidden';
     (dom.default ?? dom).createRoot(host).render((react.default ?? react).createElement(component.default));
   });
-  await expect(page.getByRole('region', { name: '管家简报', exact: true })).toContainText('2 项最近记录在推进');
+  await expect(page.getByRole('region', { name: '管家简报', exact: true })).toContainText('2 项进行中');
 }
 
 test('窄窗简报在首屏显示具体阻碍，一次打开对应工作并保留筛选', async ({ page }) => {
@@ -84,9 +84,9 @@ test('卡片控制只作用对应工作，等待后台回执后才更新列，�
   const commands = await page.evaluate(() => (window as any).__controlCalls.filter((call: any) => call.command === 'butler_native_work_submit'));
   expect(commands).toHaveLength(1);
   expect(commands[0].args.input.command).toMatchObject({ todoId: 'work-a', sessionId: 'session-a', nativeTurnId: 'turn-a', intent: { kind: 'interrupt' } });
-  await expect(page.getByRole('region', { name: '管家简报', exact: true })).toContainText('2 项最近记录在推进');
+  await expect(page.getByRole('region', { name: '管家简报', exact: true })).toContainText('2 项进行中');
   await page.evaluate(() => { const runtime = window as any; Object.assign(runtime.__controlSnapshots['session-a'], { connectionStatus: 'unknown', runtimeStatus: 'unknown', cursor: 2 }); runtime.__emitControlUpdate('a'); });
-  await expect(page.getByRole('region', { name: '管家简报', exact: true })).toContainText('1 项最近记录在推进');
+  await expect(page.getByRole('region', { name: '管家简报', exact: true })).toContainText('1 项进行中');
   await expect(page.getByRole('region', { name: '待开始', exact: true })).toContainText('执行状态未核实');
   await expect(page.getByRole('region', { name: '正在推进', exact: true })).toContainText('排查下载速度异常');
   await expect(page.getByRole('region', { name: '正在推进', exact: true })).not.toContainText('修复登录状态丢失');
@@ -191,7 +191,7 @@ test('空项目首条要求已登记时显示等待并移除重复开始入口�
   await expect(card).toContainText('调查要求已保存，等待执行');
   await expect(card.getByRole('button', { name: '开始处理', exact: true })).toHaveCount(0);
   const brief = page.getByRole('region', { name: '管家简报' });
-  await expect(brief).toContainText('1 项最近记录在推进');
+  await expect(brief).toContainText('1 项进行中');
   await page.evaluate(() => {
     const runtime = window as any; runtime.__controlSnapshots['session-a'].commands[0].state = 'dispatched';
     runtime.__emitControlUpdate('a');
@@ -214,7 +214,7 @@ test('原端等待执行名额留在待开始并显示实际原因，不当作�
   await expect(queued.getByRole('button', { name: '开始处理' })).toHaveCount(0);
   await expect(page.getByRole('region', { name: '管家简报' })).toContainText('1 项排队中');
   await expect(page.getByRole('region', { name: '结果待看', exact: true })).not.toContainText('修复登录状态丢失');
-  await expect(page.getByRole('region', { name: '管家简报', exact: true })).toContainText('1 项最近记录在推进');
+  await expect(page.getByRole('region', { name: '管家简报', exact: true })).toContainText('1 项进行中');
   expect(await page.evaluate(() => (window as any).__controlCalls.filter((call: any) => call.command === 'butler_native_work_submit'))).toEqual([]);
 });
 
@@ -275,7 +275,7 @@ test('筛选隐藏的工作不继续使用旧原生快照覆盖新账本的未�
     Object.assign(runtime.__controlSnapshots['session-a'], { runtimeStatus: 'unknown', connectionStatus: 'unknown', cursor: 2 });
     runtime.__emitControlUpdate('a');
   });
-  await expect(page.getByRole('region', { name: '管家简报', exact: true })).toContainText('1 项最近记录在推进');
+  await expect(page.getByRole('region', { name: '管家简报', exact: true })).toContainText('1 项进行中');
   expect(await page.evaluate(() => (window as any).__controlCalls.filter((call: any) => call.command === 'butler_native_work_snapshot').length)).toBe(reads);
   await page.evaluate(async () => {
     const { useWorkLedger } = await new Function('return import("/src/stores/workLedger.ts")')();
@@ -286,7 +286,7 @@ test('筛选隐藏的工作不继续使用旧原生快照覆盖新账本的未�
         stale: false, requirementsVersion: 2, contentVersion: 4, verifiedAt: Date.now(), createdAt: Date.now() }],
     }));
   });
-  await expect(page.getByRole('region', { name: '管家简报', exact: true })).toContainText('暂无已知执行中的工作');
+  await expect(page.getByRole('region', { name: '管家简报', exact: true })).not.toContainText(/\d+ 项进行中/);
   await expect(page.getByRole('region', { name: '管家简报', exact: true })).toContainText('2 项结果可看');
   await page.evaluate(async () => {
     const { useWorkLedger } = await new Function('return import("/src/stores/workLedger.ts")')();
@@ -295,7 +295,7 @@ test('筛选隐藏的工作不继续使用旧原生快照覆盖新账本的未�
       ? { ...session, runtimeStatus: 'waiting_approval', updatedAt: session.updatedAt + 1 } : session) }));
   });
   await expect(page.getByRole('region', { name: '需要你', exact: true })).toContainText('排查下载速度异常');
-  await expect(page.getByRole('region', { name: '管家简报', exact: true })).toContainText('暂无已知执行中的工作');
+  await expect(page.getByRole('region', { name: '管家简报', exact: true })).not.toContainText(/\d+ 项进行中/);
 });
 
 test('旧保存成功仍绑定冻结目录，但不能关闭或清空后来填写的新工作草稿', async ({ page }) => {

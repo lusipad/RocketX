@@ -127,7 +127,7 @@ test('Issue #402: slow pi_runtime_probe never blocks Calendar/To-Dos and restore
   // While pi_runtime_probe is still pending, Butler lands on Ketchup and conversation view shows non-blocking probing message
   await butlerBtn.click();
   await expect(page.getByTestId('ketchup-home-surface')).toBeVisible({ timeout: 5000 });
-  await page.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^同事/ }).click();
+  await page.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^对话$/ }).click();
   await expect(page.getByText('正在准备本地 AI 运行时…')).toBeVisible({ timeout: 5000 });
 
   // Clicking 日历 immediately displays restored calendar event even before pi_runtime_probe finishes
@@ -154,7 +154,7 @@ test('Issue #402: slow pi_runtime_probe never blocks Calendar/To-Dos and restore
   });
   await nav.getByRole('button', { name: /管家/ }).click();
   await expect(page.getByTestId('ketchup-home-surface')).toBeVisible({ timeout: 5000 });
-  await page.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^同事/ }).click();
+  await page.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^对话$/ }).click();
   await expect(page.getByText('正在准备本地 AI 运行时…')).toHaveCount(0);
   expect(pageErrors).toEqual([]);
 });

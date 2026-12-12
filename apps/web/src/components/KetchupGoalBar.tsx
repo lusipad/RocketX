@@ -4,14 +4,14 @@ import {
   Loader2,
   MessageCircleQuestion,
   SendHorizontal,
+  SlidersHorizontal,
   Zap,
 } from 'lucide-react';
 import { dispatchPotetoGoal } from '../agent/ketchupActions';
-import { useT, type MessageKey, type TranslateFn } from '../i18n';
+import { useT, type MessageKey } from '../i18n';
 import { containsAnySecret } from '../lib/botLookAround';
 import {
   BUILTIN_BUTLER_BOT_ID,
-  isDefaultBuiltinBotName,
   type BotProfileRecord,
 } from '../lib/botProfiles';
 import {
@@ -21,6 +21,8 @@ import {
   type GoalLaunchMode,
 } from '../lib/ketchupFeed';
 import { toast } from '../stores/toast';
+import { useChiefIdentity } from './useChiefIdentity';
+import PartnerAvatar from './PartnerAvatar';
 
 export interface KetchupGoalBarProps {
   accountScope: string;
@@ -41,12 +43,6 @@ function ModeIcon({ mode }: { mode: GoalLaunchMode }) {
   return <CheckCheck size={12} aria-hidden="true" />;
 }
 
-function localizedBotName(bot: BotProfileRecord, t: TranslateFn): string {
-  return bot.isBuiltin && isDefaultBuiltinBotName(bot.name)
-    ? t('agent.bots.templates.butlerChief.name')
-    : bot.name;
-}
-
 function isImeComposing(event: KeyboardEvent<HTMLInputElement>): boolean {
   return event.nativeEvent.isComposing || event.keyCode === 229;
 }
@@ -58,8 +54,10 @@ export function KetchupGoalBar({
   onSelectBot,
 }: KetchupGoalBarProps) {
   const t = useT();
+  const chief = useChiefIdentity(accountScope);
   const [goal, setGoal] = useState('');
   const [predicate, setPredicate] = useState('');
+  const [optionsOpen, setOptionsOpen] = useState(false);
   const [mode, setMode] = useState<GoalLaunchMode>('autonomous');
   const [localBotId, setLocalBotId] = useState(activeBotId);
   const [submitting, setSubmitting] = useState(false);
@@ -127,6 +125,8 @@ export function KetchupGoalBar({
 
       if (result.reason === 'contains_secret') {
         toast.show({ kind: 'error', message: t('agent.ketchup.toastGoalSecret') });
+      } else if (result.reason === 'session_busy') {
+        toast.info(t('agent.ketchup.busyGoal'));
       } else if (result.reason === 'empty_goal') {
         toast.info(t('agent.ketchup.toastGoalEmpty'));
       } else {
@@ -161,8 +161,8 @@ export function KetchupGoalBar({
       data-testid="ketchup-goal-bar"
       className="sticky bottom-0 z-10 shrink-0 bg-gradient-to-t from-surface-2 via-surface-2/95 to-transparent px-4 pb-4 pt-3 sm:px-7"
     >
-      <div className="mx-auto flex w-full max-w-[860px] flex-col gap-2 rounded-2xl border border-line-strong bg-surface-4 p-2.5 shadow-card transition focus-within:border-primary/60 focus-within:ring-1 focus-within:ring-primary/20">
-        <div className="flex flex-wrap items-center gap-2 px-1">
+      <div className="mx-auto flex w-full max-w-[820px] flex-col gap-2 rounded-2xl border border-line-strong bg-surface-4 p-2.5 shadow-card transition focus-within:border-primary/60 focus-within:ring-1 focus-within:ring-primary/20">
+        <div className="flex items-center gap-2 pl-1">
           <input
             type="text"
             data-testid="ketchup-goal-input"
@@ -173,12 +173,22 @@ export function KetchupGoalBar({
             onKeyDown={handleInputKeyDown}
             placeholder={t('agent.ketchup.goalPlaceholder')}
             aria-label={t('agent.ketchup.goalPlaceholder')}
-            className="min-w-0 flex-[1_1_128px] bg-transparent py-1 text-sm text-ink placeholder:text-ink-3 focus:outline-none disabled:opacity-60"
+            className="min-w-0 flex-1 bg-transparent py-1 text-sm text-ink placeholder:text-ink-3 focus:outline-none disabled:opacity-60"
           />
+          {visibleBots.length <= 1 && (
+            <button type="button" title={t('agent.ketchup.goalOptions')} aria-expanded={optionsOpen}
+              aria-label={`${t('agent.ketchup.goalOptions')} · ${t(MODE_LABEL_KEYS[mode])}`}
+              onClick={() => setOptionsOpen(open => !open)}
+              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2 text-xs text-ink-2 hover:bg-fill-hover aria-expanded:bg-primary-light aria-expanded:text-primary">
+              <SlidersHorizontal size={14} aria-hidden="true" />
+              <span className="@max-[420px]/brief:sr-only">{t(MODE_LABEL_KEYS[mode])}</span>
+              {predicate.trim() && <span className="h-1.5 w-1.5 rounded-full bg-primary" />}
+            </button>
+          )}
           <button
             type="button"
             data-testid="ketchup-goal-submit"
-            disabled={submitting}
+            disabled={submitting || !goal.trim()}
             onClick={() => void handleSubmit()}
             className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-primary px-3 text-xs font-semibold text-white transition hover:bg-primary-hover active:bg-primary-active disabled:cursor-not-allowed disabled:opacity-60"
           >
@@ -191,7 +201,7 @@ export function KetchupGoalBar({
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line-soft pt-2">
+        <div className={`${optionsOpen || visibleBots.length > 1 ? 'flex' : 'hidden'} flex-wrap items-center justify-between gap-2 border-t border-line-soft pt-2`}>
           <div className="flex flex-wrap items-center gap-2">
             <div
               role="radiogroup"
@@ -223,6 +233,7 @@ export function KetchupGoalBar({
               })}
             </div>
 
+            {visibleBots.length > 1 && effectiveBotId === BUILTIN_BUTLER_BOT_ID ? <PartnerAvatar {...chief} size={22} /> : null}
             {visibleBots.length > 1 ? (
               <select
                 value={effectiveBotId}
@@ -233,7 +244,7 @@ export function KetchupGoalBar({
               >
                 {visibleBots.map((bot) => (
                   <option key={bot.id} value={bot.id}>
-                    {`${bot.avatarEmoji || '🤖'} ${localizedBotName(bot, t)}`}
+                    {bot.id === BUILTIN_BUTLER_BOT_ID ? chief.name : `${bot.avatarEmoji || '🤖'} ${bot.name}`}
                   </option>
                 ))}
               </select>

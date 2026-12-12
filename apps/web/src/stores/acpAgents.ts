@@ -213,7 +213,7 @@ export interface AcpManagedSessionState {
   error: string | null;
   modes: AcpSessionModeState | null;
   models: AcpSessionModelState | null;
-  queuedPrompts?: Array<{ id: string; text: string }>;
+  queuedPrompts?: Array<{ id: string; text: string; options?: Omit<SendAcpPromptOptions, 'steer'> }>;
   availableCommands: AcpAvailableCommand[];
   plan: AcpPlanEntry[];
   messages: AcpChatMessage[];
@@ -445,6 +445,7 @@ export interface ResumeLocalSessionInput {
 
 export interface SendAcpPromptOptions {
   injectMemory?: boolean;
+  privateChat?: boolean;
   steer?: boolean;
 }
 
@@ -479,7 +480,7 @@ export interface AcpAgentsState {
   cancelTurn: (sessionKey: string) => Promise<void>;
   setMode: (sessionKey: string, modeId: string) => Promise<void>;
   setModel: (sessionKey: string, modelId: string) => Promise<void>;
-  enqueuePrompt: (sessionKey: string, text: string) => string;
+  enqueuePrompt: (sessionKey: string, text: string, options?: Omit<SendAcpPromptOptions, 'steer'>) => string;
   removeQueuedPrompt: (sessionKey: string, queueId: string) => void;
   resolvePermission: (
     sessionKey: string,
@@ -1340,10 +1341,10 @@ export const useAcpAgents = create<AcpAgentsState>((set, get) => {
       const visibleText = visibleButlerPrompt(trimmed);
       const previousMethod = appliedButlerMethods.get(controller);
       const policyRequest = visibleText === trimmed && canUsePersonalMemory()
-        ? getAcpHostBridge().butlerMethodForSession?.(sessionKey, accountScope, Boolean(previousMethod))
+        ? getAcpHostBridge().butlerMethodForSession?.(sessionKey, accountScope, Boolean(previousMethod), options.privateChat && options.injectMemory)
         : undefined;
-      // The initial Bot prompt also carries its identity. Compare only the method across later direct sends.
-      const methodKey = (wrapped: string) => wrapped.split(/\n\n<rocketx_bot_identity>|<\/rocketx_butler_pstack>/u, 1)[0].trimEnd();
+      // Private turns include Bot Home. A later method-only turn can reuse that same prefix.
+      const methodKey = (wrapped: string) => wrapped.split('</rocketx_butler_pstack>', 1)[0].trimEnd();
       let nextMethod = visibleText !== trimmed ? methodKey(trimmed) : undefined;
       if (policyRequest) {
         const policy = await policyRequest;
@@ -1353,8 +1354,11 @@ export const useAcpAgents = create<AcpAgentsState>((set, get) => {
         const current = get().sessions[sessionKey];
         if (current?.status === 'running' || current?.status === 'waiting_approval') throw new Error(t('agent.acp.error.sessionBusy'));
         if (policy && canUsePersonalMemory()) {
-          nextMethod = methodKey(policy);
-          if (nextMethod !== previousMethod) promptText = `${policy}\n\n${promptText}`;
+          const key = methodKey(policy);
+          if (key !== previousMethod && !previousMethod?.startsWith(key + '\n\n<rocketx_bot_identity>')) {
+            nextMethod = key;
+            promptText = `${policy}\n\n${promptText}`;
+          }
         }
       }
 
@@ -1431,7 +1435,7 @@ export const useAcpAgents = create<AcpAgentsState>((set, get) => {
               queuedPrompts: (prev.queuedPrompts ?? []).slice(1),
             }));
             queueMicrotask(() => {
-              void get().sendPrompt(sessionKey, nextQueued.text, options).catch(() => undefined);
+              void get().sendPrompt(sessionKey, nextQueued.text, nextQueued.options).catch(() => undefined);
             });
           }
         }
@@ -1532,13 +1536,13 @@ export const useAcpAgents = create<AcpAgentsState>((set, get) => {
       }));
     },
 
-    enqueuePrompt: (sessionKey, text) => {
+    enqueuePrompt: (sessionKey, text, options) => {
       const trimmed = text.trim();
       const id = `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       if (!trimmed) return id;
       updateSession(sessionKey, (prev) => ({
         ...prev,
-        queuedPrompts: [...(prev.queuedPrompts ?? []), { id, text: trimmed }],
+        queuedPrompts: [...(prev.queuedPrompts ?? []), { id, text: trimmed, options }],
         updatedAt: Date.now(),
       }));
       return id;

@@ -1,4 +1,4 @@
-import { useState, type DragEvent } from 'react';
+import { useId, useState, type DragEvent } from 'react';
 import { ArrowRight, Check, GitBranch, GitPullRequest, History, Pencil, Sparkles, X } from 'lucide-react';
 import { parseWorkSessionProviderMeta } from '../agent/superAgentBridge';
 import { useI18n, type ResolvedLocale } from '../i18n';
@@ -51,6 +51,7 @@ export interface WorkPanelRowProps {
   preparedBrief?: PreparedWorkBrief | null;
   quickStatus: WorkQuickStatusKey;
   hasAttention: boolean;
+  reviewBeforeDone: boolean;
   isLiveRunning: boolean;
   isManualLocked: boolean;
   selected: boolean;
@@ -84,6 +85,7 @@ export default function WorkPanelRow({
   preparedBrief,
   quickStatus,
   hasAttention,
+  reviewBeforeDone,
   isLiveRunning,
   isManualLocked,
   selected,
@@ -100,16 +102,16 @@ export default function WorkPanelRow({
   const setCustomSummary = useWorkPanelView((state) => state.setCustomSummary);
   const [editingSummary, setEditingSummary] = useState(false);
   const [summaryDraft, setSummaryDraft] = useState('');
+  const rowId = useId();
+  const summary = digest.trim() === card.title.trim() ? '' : digest;
 
-  const isCodexNative = Boolean(
-    session && nativeProfile && parseWorkSessionProviderMeta(session).provider === 'codex',
-  );
-  const actionLabel =
-    group === 'attention'
-      ? t('agent.kanban.action.reviewAndHandle')
-      : group === 'results'
-        ? t('agent.kanban.action.viewResult')
-        : t('agent.kanban.action.openWork');
+  const sessionMeta = session && parseWorkSessionProviderMeta(session);
+  const isCodexNative = Boolean(nativeProfile && sessionMeta?.provider === 'codex');
+  const showAction = !isCodexNative && (group === 'attention' || group === 'results');
+  const sessionLabel = session && sessionMeta && t('agent.kanban.sessionSourceBtn', {
+    action: t(session.controlMode === 'readonly' ? 'agent.kanban.sessionActionView' : 'agent.kanban.sessionActionOpen'),
+    label: sessionMeta.label,
+  });
 
   const onDragStart = (event: DragEvent<HTMLElement>) => {
     event.dataTransfer.setData('application/x-rcx-work-card-id', card.id);
@@ -134,6 +136,7 @@ export default function WorkPanelRow({
       onDragStart={viewMode === 'kanban' ? onDragStart : undefined}
       className="work-first-row group"
       data-selected={selected}
+      data-checked={multiSelected}
       data-tone={
         group === 'attention'
           ? 'attention'
@@ -144,30 +147,23 @@ export default function WorkPanelRow({
               : 'default'
       }
     >
-      <div className="work-first-row-status flex items-center gap-1">
+      <div className="work-first-row-status">
         {onToggleMultiSelect && !card.done && (
           <label
             onClick={(e) => e.stopPropagation()}
             onDragStart={(e) => e.stopPropagation()}
-            className="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded transition hover:bg-fill-hover"
+            title={t('agent.workPanel.delegateBar.selectCardAria', { title: card.title })}
+            className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg transition hover:bg-fill-hover"
           >
             <input
               type="checkbox"
               checked={multiSelected}
               onChange={onToggleMultiSelect}
               aria-label={t('agent.workPanel.delegateBar.selectCardAria', { title: card.title })}
-              className="h-3.5 w-3.5 cursor-pointer rounded border-line accent-primary opacity-55 transition group-hover:opacity-100 checked:opacity-100"
+              className="h-4 w-4 cursor-pointer rounded border-line accent-primary"
             />
           </label>
         )}
-        <WorkStatusMenu
-          card={card}
-          currentStatus={quickStatus}
-          hasAttention={hasAttention}
-          isLiveRunning={isLiveRunning}
-          isManualLocked={isManualLocked}
-          compact={viewMode === 'kanban'}
-        />
       </div>
 
       <button
@@ -175,6 +171,7 @@ export default function WorkPanelRow({
         data-work-id={card.id}
         aria-label={card.title}
         aria-pressed={selected}
+        aria-describedby={[summary && `${rowId}-summary`, showAction && `${rowId}-action`].filter(Boolean).join(' ') || undefined}
         onClick={() => (group === 'results' && onViewResult ? onViewResult() : onSelect())}
         className="work-first-row-main text-left"
       >
@@ -218,15 +215,7 @@ export default function WorkPanelRow({
               </span>
             )}
         </span>
-        {digest && (
-          <span
-            className={`work-first-row-summary ${
-              group === 'attention' ? 'text-ink' : ''
-            }`}
-          >
-            {digest}
-          </span>
-        )}
+        {summary && <span id={`${rowId}-summary`} className="work-first-row-summary">{summary}</span>}
         <span className="work-first-row-meta">
           <span className="font-medium text-ink-2" title={roots.join('\n')}>
             {project}
@@ -263,8 +252,8 @@ export default function WorkPanelRow({
               {t('agent.workPanel.dirtyFilesChip', { count: gitBrief.dirtyCount })}
             </span>
           )}
-          {hasDisplaySource && <span>{source}</span>}
-          {provenance && (
+          {hasDisplaySource && source !== project && <span>{source}</span>}
+          {provenance && provenance !== summary && (
             <span className={group === 'results' ? 'font-medium text-emerald-600 dark:text-emerald-400' : ''}>
               {provenance}
             </span>
@@ -278,15 +267,38 @@ export default function WorkPanelRow({
             {formatSessionRelativeTime(updatedAt, locale, t)}
           </time>
         </span>
-        {!isCodexNative && viewMode === 'kanban' && (
-          <span className="work-first-row-action">
-            {actionLabel}
+        {showAction && (
+          <span id={`${rowId}-action`} className="work-first-row-action">
+            {t(group === 'attention' ? 'agent.kanban.action.reviewAndHandle' : 'agent.kanban.action.viewResult')}
             <ArrowRight size={13} aria-hidden="true" />
           </span>
         )}
       </button>
 
-      {editingSummary ? (
+      <div className="work-first-row-quick">
+        <WorkStatusMenu
+          card={card}
+          currentStatus={quickStatus}
+          hasAttention={hasAttention}
+          isLiveRunning={isLiveRunning}
+          isManualLocked={isManualLocked}
+          onReviewBeforeDone={reviewBeforeDone ? onSelect : undefined}
+          compact={viewMode === 'kanban'}
+        />
+        {!editingSummary && (
+          <button
+            type="button"
+            onClick={startEditSummary}
+            aria-label={t('agent.workPanel.editSummaryBtnAria', { title: card.title })}
+            title={t('agent.workPanel.editSummaryBtnTitle')}
+            className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-ink-3 transition hover:bg-fill-hover hover:text-ink"
+          >
+            <Pencil size={13} aria-hidden="true" />
+          </button>
+        )}
+      </div>
+
+      {editingSummary && (
         <form
           className="work-first-row-summary-editor"
           onClick={(e) => e.stopPropagation()}
@@ -326,18 +338,6 @@ export default function WorkPanelRow({
             <X size={12} />
           </button>
         </form>
-      ) : (
-        <div className="work-first-row-quick" onClick={(e) => e.stopPropagation()}>
-          <button
-            type="button"
-            onClick={startEditSummary}
-            aria-label={t('agent.workPanel.editSummaryBtnAria', { title: card.title })}
-            title={t('agent.workPanel.editSummaryBtnTitle')}
-            className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-ink-3 opacity-0 transition group-hover:opacity-100 focus:opacity-100 hover:bg-fill-hover hover:text-ink"
-          >
-            <Pencil size={12} aria-hidden="true" />
-          </button>
-        </div>
       )}
 
       {isCodexNative && session && (
@@ -358,16 +358,11 @@ export default function WorkPanelRow({
           disabled={actingSessionId === session.id}
           className="work-first-row-source"
           onClick={() => onOpenSession(session)}
-          title={session.workspaceRoot}
+          title={[sessionLabel, session.workspaceRoot].filter(Boolean).join('\n')}
+          aria-label={sessionLabel}
         >
           <History size={13} aria-hidden="true" />
-          {t('agent.kanban.sessionSourceBtn', {
-            action:
-              session.controlMode === 'readonly'
-                ? t('agent.kanban.sessionActionView')
-                : t('agent.kanban.sessionActionOpen'),
-            label: parseWorkSessionProviderMeta(session).label,
-          })}
+          <span>{sessionLabel}</span>
         </button>
       )}
     </article>

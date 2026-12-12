@@ -20,7 +20,8 @@
 
 import { tsMs } from '@rcx/rc-client';
 import { getLocale, t, tp } from '../i18n';
-import { partnerSoul } from './partnerPrompt';
+import { canUsePreferences, partnerSoul } from './partnerPrompt';
+import { partnerBotName } from './partnerTurn';
 import {
   buildBotLookAroundPrompt,
   classifyRadarCandidateForProactiveTriage,
@@ -86,10 +87,12 @@ import { useWorkPanelView } from '../stores/workPanelView';
 import type { CodexPermissionPreset } from './AppServerController';
 import { recordBotDecisionCheckpoint } from './botHarnessTrailRuntime';
 import {
+  BotSessionBusyError,
   buildActiveBotTurnContext,
   resolveBotProfileByRef,
   sanitizeStrictLocalWorkspaceRoot,
   scheduleVetoedBotAction,
+  showStartedBotSession,
   startBotSession,
 } from './botOrchestrationRuntime';
 import { runCodexAutomation } from './codexAutomation';
@@ -184,7 +187,7 @@ export interface ExecuteBotSuggestionInput {
 
 export interface ExecuteBotSuggestionResult {
   ok: boolean;
-  reason?: 'not_found' | 'already_resolved' | 'bot_paused' | 'missing_workspace' | 'error';
+  reason?: 'not_found' | 'already_resolved' | 'bot_paused' | 'missing_workspace' | 'session_busy' | 'error';
   botId?: string;
   vetoActionId?: string;
   sessionRef?: string;
@@ -245,13 +248,11 @@ interface PreScanContext {
   chatLines: string[];
   blockedCardLines: string[];
   suggestionsAdded: number;
-  highSeverityAdded: number;
-  firstHighSuggestionTitle: string | null;
+  highSuggestions: BotProactiveSuggestion[];
   newDecisions: BotProactiveSuggestion[];
   vetosEnqueued: number;
   firstVetoTitle: string | null;
   firstVetoDelaySeconds: number | null;
-  vetoNotified: boolean;
   abortedByScopeSwitch: boolean;
 }
 
@@ -546,7 +547,7 @@ const DEFAULT_DRIVERS: BotLookAroundRuntimeDrivers = {
       signal: input.signal,
     });
   },
-  runAcpReadOnlyLookAround: async ({ bot, agentId, workspaceRoot, prompt, signal }) => {
+  runAcpReadOnlyLookAround: async ({ accountScope, bot, agentId, workspaceRoot, prompt, signal }) => {
     if (!getDrivers().isDesktop()) {
       throw new EngineUnavailableError('ACP desktop runtime unavailable in web mode.');
     }
@@ -558,7 +559,7 @@ const DEFAULT_DRIVERS: BotLookAroundRuntimeDrivers = {
       agentId,
       workspaceRoot,
       autonomyMode: 'readonly',
-      title: t('agent.reminder.checkName', { name: bot.name }),
+      title: t('agent.reminder.checkName', { name: partnerBotName(accountScope, bot) }),
     });
     const onAbort = () => {
       void useAcpAgents.getState().cancelTurn(session.sessionKey).catch(() => undefined);
@@ -653,17 +654,18 @@ function fireAutoVetoDesktopToast(
     delaySeconds: number;
     nowMs: number;
   },
-): boolean {
+): void {
   if (!canFireProactiveDesktopToast(drivers, input.nowMs)) {
-    return false;
+    return;
   }
   const zh = getLocale() === 'zh-CN';
   const delay = input.delaySeconds % 60 === 0
     ? `${input.delaySeconds / 60} ${zh ? '分钟' : 'min'}`
     : `${input.delaySeconds} ${zh ? '秒' : 'sec'}`;
+  const name = partnerBotName(input.scope, input.bot);
   const rawTitle = zh
-    ? `${input.bot.name} · ${delay}后会在单独的副本里尝试修复，开始前可以取消`
-    : `${input.bot.name} · A fix will start in a separate copy in ${delay}. You can cancel before then.`;
+    ? `${name} · ${delay}后会在单独的副本里尝试修复，开始前可以取消`
+    : `${name} · A fix will start in a separate copy in ${delay}. You can cancel before then.`;
   const rawBody = input.count === 1 ? input.firstTitle : zh
     ? `共 ${input.count} 项。${input.firstTitle}`
     : `${input.count} fixes. ${input.firstTitle}`;
@@ -675,7 +677,7 @@ function fireAutoVetoDesktopToast(
     || containsAnySecret(title)
     || containsAnySecret(body)
   ) {
-    return false;
+    return;
   }
   void drivers
     .notify({
@@ -696,7 +698,6 @@ function fireAutoVetoDesktopToast(
       },
     })
     .catch(() => undefined);
-  return true;
 }
 
 function fireHighSeveritySuggestionToast(
@@ -715,9 +716,10 @@ function fireHighSeveritySuggestionToast(
     return;
   }
   const zh = getLocale() === 'zh-CN';
+  const name = partnerBotName(input.scope, input.bot);
   const rawTitle = input.workTitle || (zh
-    ? `${input.bot.name} · ${input.count} 项工作需要关注`
-    : `${input.bot.name} · ${input.count} work ${input.count === 1 ? 'update' : 'updates'}`);
+    ? `${name} · ${input.count} 项工作需要关注`
+    : `${name} · ${input.count} work ${input.count === 1 ? 'update' : 'updates'}`);
   const rawBody =
     input.count > 1
       ? (zh ? `${input.firstTitle}（另有 ${input.count - 1} 项）` : `${input.firstTitle} (+${input.count - 1} more)`)
@@ -1142,7 +1144,7 @@ function isRadarCandidateResolvedInScope(
     (item) =>
       (item.botId === botId || item.kind === 'ci_failed')
       && item.dedupeKey === dedupeKey
-      && (item.status === 'vetoed' || item.status === 'started' || item.status === 'dismissed'),
+      && (item.status === 'vetoed' || item.status === 'started' || item.status === 'dismissed' || item.status === 'skipped'),
   );
 }
 
@@ -1155,22 +1157,27 @@ function sameCiTarget(item: BotProactiveSuggestion, next: RemoteWorkItemCandidat
   return next.kind === 'ci_build' && previous.ciChecks?.length === 1 && next.ciChecks?.[0] === previous.ciChecks[0];
 }
 
-function supersededCi(item: BotProactiveSuggestion, radar: RemoteRadarSummary): boolean {
+function ciResolution(item: BotProactiveSuggestion, radar: RemoteRadarSummary): 'superseded' | { passedAt: number } | null {
   const previous = item.ref;
-  if (item.kind !== 'ci_failed' || !item.dedupeKey.startsWith('radar:ci_failed:') || !previous) return false;
-  const at = previous.ciObservedAt ?? item.createdAt;
+  if (item.kind !== 'ci_failed' || !item.dedupeKey.startsWith('radar:ci_failed:') || !previous) return null;
+  const at = Math.max(previous.ciObservedAt ?? item.createdAt, item.resolvedAt ?? 0);
   const githubPr = `${previous.repo}#${previous.prNumber}`;
   const checks = previous.ciChecks ?? (previous.provider === 'github' && previous.externalId === `github_pr:${githubPr}`
     ? [`github:pr:${githubPr}`] : []);
-  if (checks.length && checks.every((key) =>
-    radar.passedCiChecks?.some((pass) => pass.key === key && pass.at > at))) return true;
-  return radar.items.some((next) => {
+  const passes = checks.map((key) => radar.passedCiChecks?.find((pass) =>
+    pass.key === key && Number.isFinite(pass.at) && pass.at > at)?.at ?? 0);
+  if (passes.length && passes.every(Boolean) && !radar.items.some((next) =>
+    next.anomaly === 'ci_failed' && sameCiTarget(item, next))) {
+    return { passedAt: Math.max(...passes) };
+  }
+  const replaced = radar.items.some((next) => {
     if (!sameCiTarget(item, next) || (next.ciObservedAt ?? 0) < (previous.ciObservedAt ?? 0)) return false;
     if (next.ciObservedAt && next.headSha && previous.headSha && next.headSha !== previous.headSha) return true;
     if (next.anomaly !== 'ci_failed') return false;
     const decision = classifyRadarCandidateForProactiveTriage(next);
     return decision.actionable && decision.dedupeKey !== item.dedupeKey;
   });
+  return replaced ? 'superseded' : null;
 }
 
 async function cancelObsoleteCiFix(scope: string, item: BotProactiveSuggestion, veto: BotVetoActionRecord): Promise<void> {
@@ -1185,7 +1192,15 @@ async function cancelObsoleteCiFix(scope: string, item: BotProactiveSuggestion, 
 async function retireObsoleteCi(scope: string, radar: RemoteRadarSummary, nowMs: number, current: () => boolean) {
   for (const item of useBotLookAround.getState().suggestions) {
     if (!current()) return;
-    if (item.status !== 'open' || !supersededCi(item, radar)) continue;
+    if (item.status !== 'open' && (item.status !== 'started' || item.ref?.ciPassedAt)) continue;
+    const resolution = ciResolution(item, radar);
+    if (!resolution) continue;
+    if (item.status === 'started') {
+      const store = useBotLookAround.getState();
+      if (resolution === 'superseded') store.markSuggestionStatus(scope, item.id, 'expired', { nowMs });
+      else store.markSuggestionStatus(scope, item.id, 'started', { nowMs, ciPassedAt: resolution.passedAt });
+      continue;
+    }
     if (item.vetoActionId) {
       const trust = useBotTrust.getState();
       if (trust.accountScope !== scope) continue;
@@ -1403,7 +1418,7 @@ async function triageSingleRadarCandidateForBot(input: {
             if (isScopeFenceValid(scope, epoch, initialAuthScope)) {
               if (isCi) {
                 try {
-                  if (supersededCi(suggestion, drivers.readRemoteRadar())) {
+                  if (ciResolution(suggestion, drivers.readRemoteRadar())) {
                     await cancelObsoleteCiFix(scope, suggestion, createdVeto);
                     if (isScopeFenceValid(scope, epoch, initialAuthScope)) {
                       useBotLookAround.getState().markSuggestionStatus(scope, suggestion.id, 'expired', { nowMs });
@@ -1727,13 +1742,11 @@ async function runDeterministicPreScan(input: PreScanInput): Promise<PreScanCont
     chatLines: [],
     blockedCardLines: [],
     suggestionsAdded: 0,
-    highSeverityAdded: 0,
-    firstHighSuggestionTitle: null,
+    highSuggestions: [],
     newDecisions: [],
     vetosEnqueued: 0,
     firstVetoTitle: null,
     firstVetoDelaySeconds: null,
-    vetoNotified: false,
     abortedByScopeSwitch: false,
   };
 
@@ -1788,10 +1801,7 @@ async function runDeterministicPreScan(input: PreScanInput): Promise<PreScanCont
       if (triaged.addedSuggestion) {
         ctx.suggestionsAdded += 1;
         if (triaged.addedSuggestion.severity === 'high') {
-          ctx.highSeverityAdded += 1;
-          if (!ctx.firstHighSuggestionTitle) {
-            ctx.firstHighSuggestionTitle = radarNotice(triaged.addedSuggestion);
-          }
+          ctx.highSuggestions.push(triaged.addedSuggestion);
         }
       }
       if (triaged.vetoEnqueued) {
@@ -1831,20 +1841,14 @@ async function runDeterministicPreScan(input: PreScanInput): Promise<PreScanCont
     for (const item of added) {
       if (item.dedupeKey.startsWith('ledger:decision:')) {
         ctx.newDecisions.push(item);
-        ctx.highSeverityAdded += 1;
-        continue;
-      }
-      if (item.severity === 'high') {
-        ctx.highSeverityAdded += 1;
-        if (!ctx.firstHighSuggestionTitle) {
-          ctx.firstHighSuggestionTitle = radarNotice(item);
-        }
+      } else if (item.severity === 'high') {
+        ctx.highSuggestions.push(item);
       }
     }
   }
 
   if (ctx.vetosEnqueued > 0 && ctx.firstVetoTitle && isScopeFenceValid(scope, epoch, initialAuthScope)) {
-    ctx.vetoNotified = fireAutoVetoDesktopToast(drivers, {
+    fireAutoVetoDesktopToast(drivers, {
       scope,
       expectedAuthScope: initialAuthScope,
       bot,
@@ -1923,10 +1927,7 @@ async function executeRunBotLookAround(
 
   let runCommitted = false;
   let suggestionsAdded = 0;
-  let highSeverityAdded = 0;
-  let firstHighSuggestionTitle: string | null = null;
   let vetosEnqueued = 0;
-  let vetoNotified = false;
   let summaryLine: string | null = null;
   let errorText: string | null = null;
   let engineNote: string | null = null;
@@ -1980,10 +1981,7 @@ async function executeRunBotLookAround(
     });
 
     suggestionsAdded += preScan.suggestionsAdded;
-    highSeverityAdded += preScan.highSeverityAdded;
-    firstHighSuggestionTitle = preScan.firstHighSuggestionTitle;
     vetosEnqueued += preScan.vetosEnqueued;
-    vetoNotified = preScan.vetoNotified;
 
     if (epoch !== runtimeEpoch) {
       runCommitted = true;
@@ -2072,13 +2070,13 @@ async function executeRunBotLookAround(
         bot.id,
       );
       const prompt = buildBotLookAroundPrompt({
-        botName: bot.name,
+        botName: partnerBotName(scope, bot),
         botPurpose: bot.purpose,
         soulExcerpt: [
           bot.id === BUILTIN_BUTLER_BOT_ID && scope === initialAuthScope ? partnerSoul(scope) : '',
           home?.soulContent,
         ].filter(Boolean).join('\n\n'),
-        memoryExcerpt: home?.memoryContent ?? '',
+        memoryExcerpt: bot.id !== BUILTIN_BUTLER_BOT_ID || canUsePreferences(scope) ? home?.memoryContent ?? '' : '',
         focus: setting.focus,
         nowMs,
         radarLines: preScan.radarLines,
@@ -2124,7 +2122,7 @@ async function executeRunBotLookAround(
             const aiRes = await drivers.runCodexAutomation({
               workspaceRoot: deepWorkspaceRoot,
               text: prompt,
-              name: t('agent.reminder.checkName', { name: bot.name }),
+              name: t('agent.reminder.checkName', { name: partnerBotName(scope, bot) }),
               ...(bot.modelOverride ? { model: bot.modelOverride } : {}),
               permissionPreset: 'ask',
               allowedDynamicTools: LOOK_AROUND_ALLOWED_DYNAMIC_TOOLS,
@@ -2148,10 +2146,7 @@ async function executeRunBotLookAround(
             if (!item) continue;
             suggestionsAdded += 1;
             summaryLine ??= item.title;
-            if (item.severity === 'high') {
-              highSeverityAdded += 1;
-              firstHighSuggestionTitle ??= radarNotice(item);
-            }
+            if (item.severity === 'high') preScan.highSuggestions.push(item);
           }
         }
       } catch (error) {
@@ -2190,6 +2185,8 @@ async function executeRunBotLookAround(
 
     // Model synthesis can take minutes. Check the original turn again before interrupting the user.
     let decisionTitle: string | undefined;
+    let highSeverityAdded = 0;
+    let firstHighSuggestionTitle: string | undefined;
     for (const item of preScan.newDecisions) {
       if (!isScopeFenceValid(scope, epoch, initialAuthScope)) break;
       const workId = item.ref!.todoId!;
@@ -2206,14 +2203,29 @@ async function executeRunBotLookAround(
         if (current?.status === 'open' && (!card || card.done || complete || facts?.historyStatus === 'read')) {
           store.markSuggestionStatus(scope, item.id, 'expired', { nowMs: drivers.now() });
         }
-        highSeverityAdded -= 1;
         suggestionsAdded -= 1;
         continue;
       }
+      highSeverityAdded += 1;
       if (!decisionTitle) {
-        decisionTitle = safeUntrustedText(card.title, 120) || bot.name;
+        decisionTitle = safeUntrustedText(card.title, 120) || partnerBotName(scope, bot);
         firstHighSuggestionTitle = item.why;
         summaryLine = item.why;
+      }
+    }
+    // A radar poll may have retired the failure or queued its repair during synthesis.
+    // The countdown covers only that suggestion, not unrelated permission requests.
+    if (isScopeFenceValid(scope, epoch, initialAuthScope)) {
+      const live = useBotLookAround.getState().suggestions;
+      for (const item of preScan.highSuggestions) {
+        const current = live.find((s) => s.id === item.id);
+        if (current?.status !== 'open') {
+          suggestionsAdded -= 1;
+          continue;
+        }
+        if (current.vetoActionId) continue;
+        highSeverityAdded += 1;
+        firstHighSuggestionTitle ??= radarNotice(current);
       }
     }
     if (!summaryLine && (suggestionsAdded > 0 || vetosEnqueued > 0)) {
@@ -2227,7 +2239,7 @@ async function executeRunBotLookAround(
 
     if (autoPaused && canWriteButlerCognition(scope)) {
       try {
-        const insightTitle = sanitizeLine(t('agent.reminder.paused', { name: bot.name }), 140);
+        const insightTitle = sanitizeLine(t('agent.reminder.paused', { name: partnerBotName(scope, bot) }), 140);
         const insightSummary = t('agent.reminder.pausedWhy', { count: LOOK_FAILURES_TO_PAUSE });
         if (!containsAnySecret(insightTitle) && !containsAnySecret(insightSummary)) {
           useButlerCognition.getState().surfaceInsight({
@@ -2243,8 +2255,7 @@ async function executeRunBotLookAround(
     }
 
     if (
-      !vetoNotified
-      && highSeverityAdded > 0
+      highSeverityAdded > 0
       && firstHighSuggestionTitle
       && (input.trigger === 'schedule' || input.trigger === 'onboarding')
       && isScopeFenceValid(scope, epoch, initialAuthScope)
@@ -2638,14 +2649,16 @@ export async function executeBotSuggestion(
         accountScope: scope,
         botId: suggestion.botId,
         initialPrompt: suggestion.ask,
+        requireIdle: true,
       });
       if (epoch === runtimeEpoch) {
         useBotLookAround.getState().markSuggestionStatus(scope, suggestion.id, 'started', {
           nowMs: normalizeTimestamp(undefined, drivers),
+          ...(suggestion.kind === 'ci_failed' ? { sessionKey: started.sessionRef } : {}),
         });
       }
       if (isScopeFenceValid(scope, epoch, initialAuthScope)) {
-        useUI.getState().openButlerConversation();
+        showStartedBotSession(started);
         useAgentAttention.getState().setDrawerOpen(false);
       }
       return {
@@ -2654,6 +2667,7 @@ export async function executeBotSuggestion(
         sessionRef: started.sessionRef,
       };
     } catch (error) {
+      if (error instanceof BotSessionBusyError) return { ok: false, reason: 'session_busy', botId: suggestion.botId };
       return {
         ok: false,
         reason: 'error',
@@ -2767,11 +2781,14 @@ function pickTargetBotForRadarCandidate(
     }
   }
 
-  // 2. Otherwise active non-paused bot, built-in butler, or first non-paused bot.
+  // Opening another project's bot must not transfer CI ownership to it.
+  const fallback = candidate.anomaly === 'ci_failed' && (candidateRootKey || expectedRepo)
+    ? activeBots.filter((bot) => bot.isBuiltin || bot.id === BUILTIN_BUTLER_BOT_ID || !bot.linkedWorkspaces.length)
+    : activeBots;
   return (
-    activeBots.find((bot) => bot.id === activeBotId)
-    ?? activeBots.find((bot) => bot.id === BUILTIN_BUTLER_BOT_ID || bot.isBuiltin)
-    ?? activeBots[0]
+    fallback.find((bot) => bot.id === activeBotId)
+    ?? fallback.find((bot) => bot.id === BUILTIN_BUTLER_BOT_ID || bot.isBuiltin)
+    ?? fallback[0]
     ?? null
   );
 }

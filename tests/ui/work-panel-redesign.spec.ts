@@ -131,7 +131,7 @@ test('一级「工作」入口一键直达：默认紧凑列表、简短一两�
   // 4. 验证顶部轻量「管家简报」呈现在推进统计与巡检入口，且闲置数小时的任务不会误报停滞噪音条
   const briefRegion = page.getByRole('region', { name: '管家简报' });
   await expect(briefRegion).toBeVisible();
-  await expect(briefRegion.getByRole('button', { name: 'AI 巡检分析' })).toBeVisible();
+  await expect(briefRegion.getByRole('button', { name: '请管家分析' })).toBeVisible();
   await expect(page.getByText('「清理历史日志归档任务」已停滞')).toHaveCount(0);
 
   // 5. 验证行内直接点击状态胶囊修改状态，并支持一键勾选完成（即使是有验收条件的受跟进卡片）

@@ -1,17 +1,19 @@
 import { useEffect, useMemo } from 'react';
-import { Loader2, Plus, SlidersHorizontal } from 'lucide-react';
-import { useT, type MessageKey, type TranslateFn } from '../i18n';
+import { Loader2, Settings } from 'lucide-react';
+import { useT, type TranslateFn } from '../i18n';
 import { startOfLocalDayMs, type BotLookAroundRunRecord } from '../lib/botLookAround';
-import { isDefaultBuiltinBotName } from '../lib/botProfiles';
+import { BUILTIN_BUTLER_BOT_ID } from '../lib/botProfiles';
 import {
+  BOT_ACTION_MODES,
   deriveBotTrustTier,
+  ketchupDeferralKey,
   trustTierToBadgeCode,
-  type BotTrustBadgeCode,
 } from '../lib/ketchupFeed';
 import { selectOpenSuggestions, useBotLookAround } from '../stores/botLookAround';
 import { useBotProfiles } from '../stores/botProfiles';
 import { useBotTrust } from '../stores/botTrust';
-import { useActivePartner } from '../stores/partners';
+import { useKetchupLater } from '../stores/ketchupLater';
+import { useChiefIdentity } from './useChiefIdentity';
 import PartnerAvatar from './PartnerAvatar';
 
 export interface BotRosterStripProps {
@@ -23,26 +25,6 @@ export interface BotRosterStripProps {
 const DEFAULT_AVATAR_COLOR = '#6366f1';
 const DEFAULT_LOCAL_SCOPE = 'local-user@local';
 const DAY_MS = 24 * 60 * 60 * 1000;
-
-const TIER_LABEL_KEY: Record<BotTrustBadgeCode, MessageKey> = {
-  L1: 'agent.harness.botTier.L1',
-  L2: 'agent.harness.botTier.L2',
-  L3: 'agent.harness.botTier.L3',
-  L4: 'agent.harness.botTier.L4',
-};
-
-function tierPillClass(code: BotTrustBadgeCode): string {
-  switch (code) {
-    case 'L4':
-      return 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300';
-    case 'L3':
-      return 'bg-primary-light text-primary';
-    case 'L2':
-      return 'bg-warning/15 text-warning';
-    case 'L1':
-      return 'bg-fill-2 text-ink-3';
-  }
-}
 
 function pad2(value: number): string {
   return String(value).padStart(2, '0');
@@ -73,7 +55,7 @@ export function BotRosterStrip({
 }: BotRosterStripProps) {
   const t = useT();
   const normalizedScope = accountScope.trim() || DEFAULT_LOCAL_SCOPE;
-  const partner = useActivePartner(normalizedScope);
+  const chief = useChiefIdentity(normalizedScope);
   const storeAccountScope = useBotProfiles((s) => s.accountScope);
   const bots = useBotProfiles((s) => s.bots);
   const activeBotId = useBotProfiles((s) => s.activeBotId);
@@ -85,6 +67,7 @@ export function BotRosterStrip({
   const botStatesById = useBotLookAround((s) => s.botStatesById);
   const runningByBotId = useBotLookAround((s) => s.runningByBotId);
   const hydrateLookAround = useBotLookAround((s) => s.hydrate);
+  const deferredUntil = useKetchupLater(s => s.byScope.get(normalizedScope));
 
   const trustScope = useBotTrust((s) => s.accountScope);
   const vetoActions = useBotTrust((s) => s.vetoActions);
@@ -110,57 +93,33 @@ export function BotRosterStrip({
     if (lookMatchesScope) {
       for (const item of selectOpenSuggestions(lookSuggestions)) {
         if (item.vetoActionId && liveVetoIds.has(item.vetoActionId)) continue;
+        const key = ketchupDeferralKey({ id: 'suggestion:' + item.id, createdAt: item.createdAt });
+        if (!item.vetoActionId && (deferredUntil?.get(key) ?? 0) > Date.now()) continue;
         sugCounts[item.botId] = (sugCounts[item.botId] ?? 0) + 1;
       }
     }
     return { openSuggestionCountByBot: sugCounts, pendingVetoCountByBot: vetoCounts };
-  }, [lookMatchesScope, lookSuggestions, trustMatchesScope, vetoActions, normalizedScope]);
+  }, [lookMatchesScope, lookSuggestions, trustMatchesScope, vetoActions, normalizedScope, deferredUntil]);
 
   useEffect(() => {
     void hydrateBots(accountScope).catch(() => undefined);
     hydrateLookAround(normalizedScope);
   }, [accountScope, normalizedScope, hydrateBots, hydrateLookAround]);
 
+  const multiple = visibleBots.length > 1;
   return (
-    <section
-      aria-label={t('agent.bots.rosterAria')}
-      className={
-        compact
-          ? 'px-2 py-1.5'
-          : 'border-b border-line-soft bg-surface-2/60 px-2.5 py-2'
-      }
-    >
-      {!compact ? (
-        <div className="mb-1.5 flex items-center justify-between gap-2">
-          <span className="truncate text-xs font-medium text-ink-3">
-            {t('agent.bots.rosterHeading')}
-          </span>
-          <button
-            type="button"
-            onClick={() => onOpenStudio(activeBotId)}
-            aria-label={t('agent.bots.openStudioAria')}
-            title={t('agent.bots.openStudioAria')}
-            className="inline-flex h-5 items-center gap-1 rounded-md px-1.5 text-xs text-ink-3 transition hover:bg-fill-hover hover:text-ink"
-          >
-            <SlidersHorizontal size={11} aria-hidden="true" />
-            <span>{t('agent.bots.openStudioBtn')}</span>
-          </button>
-        </div>
-      ) : null}
-
-      <div className="flex items-center gap-1.5">
-        <div
-          role="list"
-          className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto py-0.5 [scrollbar-width:none]"
-        >
+    <section aria-label={t('agent.bots.rosterAria')} className={compact ? 'px-2 py-1.5' : 'p-2.5'}>
+      {visibleBots.length === 0 && (
+        <button type="button" onClick={() => onOpenStudio()} className="flex w-full items-center gap-2 rounded-lg p-2 text-xs text-ink-2 hover:bg-fill-hover">
+          <Settings size={15} aria-hidden="true" />{t('agent.bots.openStudioAria')}
+        </button>
+      )}
+      <div role="list" className="flex max-h-44 flex-col gap-1 overflow-y-auto">
           {visibleBots.map((bot) => {
             const isActive = bot.id === activeBotId;
             const dotColor = bot.avatarColor?.trim() || DEFAULT_AVATAR_COLOR;
-            const chiefPartner = bot.isBuiltin ? partner : null;
-            const displayName = chiefPartner?.name ?? (
-              bot.isBuiltin && isDefaultBuiltinBotName(bot.name)
-                ? t('agent.bots.templates.butlerChief.name')
-                : bot.name);
+            const isChief = bot.id === BUILTIN_BUTLER_BOT_ID;
+            const displayName = isChief ? chief.name : bot.name;
             const isLooking = lookMatchesScope && Boolean(runningByBotId[bot.id]);
             const openCount = openSuggestionCountByBot[bot.id] ?? 0;
             const pendingVetoCount = pendingVetoCountByBot[bot.id] ?? 0;
@@ -175,7 +134,7 @@ export function BotRosterStrip({
               deriveBotTrustTier(bot.permissionMode, optimisticMode),
             );
             const trustStats = trustMatchesScope ? trustStatsByBotId[bot.id] : undefined;
-            const tierTitlePart = t(TIER_LABEL_KEY[tierCode]);
+            const mode = BOT_ACTION_MODES[tierCode];
             const statsSuffix =
               trustStats && (trustStats.deliveries > 0 || trustStats.vetoes > 0)
                 ? ` · ${t('agent.harness.botStatsLine', {
@@ -193,103 +152,48 @@ export function BotRosterStrip({
                     time: formatRosterLookTime(lastLookAt, Date.now(), t),
                   })
                 : '';
-            const pillTitle = `${baseTitle} · ${tierTitlePart}${statsSuffix}${lookSuffix}`;
+            const pillTitle = `${baseTitle} · ${t(mode.hint)}${statsSuffix}${lookSuffix}`;
 
+            const settingsLabel = t('agent.bots.configureBotAria', { name: displayName });
             return (
-              <div
-                key={bot.id}
-                role="listitem"
-                className={`group flex shrink-0 items-center rounded-full border transition ${
-                  isActive
-                    ? 'border-primary/45 bg-surface-4 text-ink shadow-raise ring-1 ring-primary/15'
-                    : 'border-line bg-surface-3/85 text-ink-2 hover:border-line-hover hover:bg-surface-4 hover:text-ink'
-                } ${bot.paused && !isActive ? 'opacity-75' : ''}`}
-              >
-                <button
-                  type="button"
-                  aria-pressed={isActive}
-                  title={pillTitle}
-                  onClick={() => selectBot(bot.id)}
-                  onDoubleClick={() => onOpenStudio(bot.id)}
-                  className={`flex items-center gap-1.5 rounded-l-full py-1 pl-2 pr-1 text-left transition active:scale-[0.98] ${
-                    compact ? 'h-7' : 'h-7'
-                  }`}
-                >
-                  {isLooking ? (
-                    <Loader2
-                      size={10}
-                      className="shrink-0 animate-spin text-primary motion-reduce:animate-none"
-                      aria-hidden="true"
-                    />
-                  ) : (
-                    <span
-                      className="h-2 w-2 shrink-0 rounded-full"
-                      style={{ backgroundColor: dotColor }}
-                      aria-hidden="true"
-                    />
-                  )}
-                  <span className="shrink-0 text-xs leading-none" aria-hidden="true">
-                    {chiefPartner ? <PartnerAvatar avatar={chiefPartner.avatar} size={19} variant={chiefPartner.style} /> : bot.avatarEmoji}
+              <div key={bot.id} role="listitem"
+                className={`flex min-w-0 shrink-0 items-center rounded-xl ${multiple && isActive ? 'bg-surface-4 shadow-raise' : 'hover:bg-fill-hover'}`}>
+                <button type="button" title={pillTitle} aria-label={multiple ? undefined : settingsLabel}
+                  aria-pressed={multiple ? isActive : undefined}
+                  onClick={() => multiple ? selectBot(bot.id) : onOpenStudio(bot.id)}
+                  onDoubleClick={multiple ? () => onOpenStudio(bot.id) : undefined}
+                  className="flex min-w-0 flex-1 items-center gap-2.5 rounded-xl px-2 py-2 text-left">
+                  <span className="relative flex shrink-0 items-center justify-center text-lg" aria-hidden="true">
+                    {isChief ? <PartnerAvatar {...chief} size={36} /> : (
+                      <span className="flex h-9 w-9 items-center justify-center rounded-full" style={{ backgroundColor: `color-mix(in srgb, ${dotColor} 12%, transparent)` }}>
+                        {bot.avatarEmoji}
+                      </span>
+                    )}
+                    {isLooking && <Loader2 size={14} className="absolute -bottom-0.5 -right-0.5 animate-spin rounded-full bg-surface text-primary motion-reduce:animate-none" />}
                   </span>
-                  <span
-                    className={`${compact ? 'max-w-[68px]' : 'max-w-[84px]'} truncate text-xs font-medium`}
-                  >
-                    {displayName}
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-sm font-semibold text-ink">{displayName}</span>
+                    <span data-testid="bot-roster-tier-badge" className={`block truncate text-xs ${bot.paused || tierCode === 'L4' ? 'text-warning' : 'text-ink-3'}`}>
+                      {bot.paused ? t('agent.bots.pausedBadge') : t(mode.label)}
+                    </span>
                   </span>
-                  <span
-                    data-testid="bot-roster-tier-badge"
-                    aria-label={tierTitlePart}
-                    className={`shrink-0 rounded-full px-1 py-0.5 text-2xs font-semibold leading-none tabular-nums ${tierPillClass(tierCode)}`}
-                  >
-                    {tierCode}
-                  </span>
-                  {badgeCount > 0 ? (
-                    <span
-                      data-testid="bot-roster-proactive-badge"
-                      aria-label={t('agent.bots.upNext.rosterBadgeAria', { count: badgeCount })}
-                      className={`shrink-0 rounded-full px-1.5 py-0.5 text-2xs font-medium tabular-nums ${
-                        pendingVetoCount > 0
-                          ? 'bg-warning/15 text-warning'
-                          : 'bg-primary-light text-primary'
-                      }`}
-                    >
+                  {multiple && badgeCount > 0 && (
+                    <span data-testid="bot-roster-proactive-badge" aria-label={t('agent.bots.upNext.rosterBadgeAria', { count: badgeCount })}
+                      className="shrink-0 rounded-full bg-primary-light px-1.5 py-0.5 text-2xs font-semibold tabular-nums text-primary">
                       {badgeCount > 99 ? '99+' : badgeCount}
                     </span>
-                  ) : null}
-                  {bot.paused ? (
-                    <span className="shrink-0 rounded-full bg-warning/15 px-1.5 py-0.5 text-2xs font-medium text-warning">
-                      {t('agent.bots.pausedBadge')}
-                    </span>
-                  ) : null}
+                  )}
+                  {!multiple && <Settings size={16} aria-hidden="true" className="shrink-0 text-ink-3" />}
                 </button>
-
-                <button
-                  type="button"
-                  onClick={() => onOpenStudio(bot.id)}
-                  aria-label={t('agent.bots.configureBotAria', { name: displayName })}
-                  title={t('agent.bots.configureBotAria', { name: displayName })}
-                  className={`mr-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full transition ${
-                    isActive
-                      ? 'text-ink-3 hover:bg-fill-hover hover:text-ink'
-                      : 'text-ink-4 opacity-70 hover:bg-fill-hover hover:text-ink hover:opacity-100'
-                  }`}
-                >
-                  <SlidersHorizontal size={10} aria-hidden="true" />
-                </button>
+                {multiple && (
+                  <button type="button" aria-label={settingsLabel} title={settingsLabel} onClick={() => onOpenStudio(bot.id)}
+                    className="mr-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-ink-3 hover:bg-fill-hover hover:text-ink">
+                    <Settings size={15} aria-hidden="true" />
+                  </button>
+                )}
               </div>
             );
           })}
-        </div>
-
-        <button
-          type="button"
-          onClick={() => onOpenStudio(activeBotId)}
-          aria-label={t('agent.bots.createBotAria')}
-          title={t('agent.bots.openStudioAria')}
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-line bg-surface-4 text-ink-2 shadow-raise transition hover:border-primary/40 hover:text-primary active:scale-[0.97]"
-        >
-          <Plus size={13} aria-hidden="true" />
-        </button>
       </div>
     </section>
   );
