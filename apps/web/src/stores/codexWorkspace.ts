@@ -20,6 +20,8 @@ import type { ThreadItem } from '../agent/protocol/generated/v2/ThreadItem';
 import type { Turn } from '../agent/protocol/generated/v2/Turn';
 import type { UserInput } from '../agent/protocol/generated/v2/UserInput';
 import { materializeCodexImages } from '../agent/attachments';
+import { partnerRevision } from '../agent/partnerPrompt';
+import { butlerTurnPolicy } from '../agent/partnerTurn';
 import { openCodexThread } from '../agent/codexTransfer';
 import {
   commandRequestMentionsSensitivePath,
@@ -38,7 +40,6 @@ import { createGitCheckpoint } from '../platform/desktopCommands';
 import {
   BUILTIN_BUTLER_BOT_ID,
   buildBotSessionPreamble,
-  buildButlerPstackPolicy,
   type BotHomeSnapshot,
   type ButlerPstackEntry,
 } from '../lib/botProfiles';
@@ -112,6 +113,7 @@ export interface CodexRequestResolution {
 export interface CodexThreadState {
   workspaceRoot: string;
   ownerBotId?: string;
+  backgroundWorker?: boolean;
   runtimeSelection?: CodexRuntimeSelection;
   status: CodexWorkspaceStatus;
   error: string | null;
@@ -246,47 +248,55 @@ async function resolveActiveBotPreambleForTurn(
   ) {
     return null;
   }
-  const botState = useBotProfiles.getState();
   const currentAccountScope = resolveButlerAccountScope();
-  if (botState.bots.length === 0 || botState.accountScope !== currentAccountScope) return null;
-
-  const ownerId = useCodexWorkspace.getState().threadStates[threadId]?.ownerBotId;
+  const thread = useCodexWorkspace.getState().threadStates[threadId];
+  const inButlerHome = Boolean(butlerWorkspaceRoot && workspacePathKey(threadWorkspaceRoot) === workspacePathKey(butlerWorkspaceRoot));
+  let botState = useBotProfiles.getState();
+  if (!botState.bots.length && inButlerHome && !thread?.backgroundWorker && partnerRevision(currentAccountScope)) {
+    await botState.hydrateBots(currentAccountScope);
+    botState = useBotProfiles.getState();
+  }
+  if (!botState.bots.length || botState.accountScope !== currentAccountScope) return null;
+  const ownerId = thread?.ownerBotId;
   const owner = ownerId
     ? botState.bots.find((bot) => bot.id === ownerId)
     : botState.bots.find((bot) => bot.activeChatThreadId === threadId);
+  if (!owner && (ownerId || thread?.backgroundWorker)) return null;
   let targetBot = owner;
   if (!targetBot) {
-    const inNonButlerWorkspace = Boolean(
-      butlerWorkspaceRoot
-      && threadWorkspaceRoot
-      && workspacePathKey(threadWorkspaceRoot) !== workspacePathKey(butlerWorkspaceRoot),
-    );
-    if (inNonButlerWorkspace) return null;
+    if (butlerWorkspaceRoot && threadWorkspaceRoot && !inButlerHome) return null;
     targetBot = botState.bots.find((bot) => bot.id === botState.activeBotId);
   }
   if (!targetBot) return null;
 
   const isCustomBot = !targetBot.isBuiltin && targetBot.id !== BUILTIN_BUTLER_BOT_ID;
+  const chief = targetBot.id === BUILTIN_BUTLER_BOT_ID && (Boolean(owner) || inButlerHome);
+  const revision = chief ? partnerRevision(currentAccountScope) : '';
   let home: BotHomeSnapshot | null = botState.homeByBotId[targetBot.id] ?? null;
-  if (!home && isCustomBot) {
+  if (!home && (isCustomBot || revision)) {
     home = await botState.loadBotHome(currentAccountScope, targetBot.id).catch(() => null);
-    if (useBotProfiles.getState().accountScope !== currentAccountScope) return null;
+    if (resolveButlerAccountScope() !== currentAccountScope || useBotProfiles.getState().accountScope !== currentAccountScope) {
+      throw new Error(t('agent.codexWorkspace.accountSwitchedNotSent'));
+    }
+    if (chief && revision !== partnerRevision(currentAccountScope)) throw new Error(t('agent.codexWorkspace.targetSwitchedRetry'));
   }
   const hasLoadedHome = Boolean(
     home && (home.soulContent.trim().length > 0 || home.memoryContent.trim().length > 0),
   );
-  const pstack = owner?.id === BUILTIN_BUTLER_BOT_ID ? currentBundledPstackEntry(currentAccountScope) : undefined;
   const previous = lastBotPreambleByThread.get(threadId);
-  if (!isCustomBot && !hasLoadedHome && !pstack?.enabled && !previous) return null;
-  const cacheKey = JSON.stringify([currentAccountScope, targetBot.id, home?.lastUpdatedAt ?? 0, pstack]);
-  if (lastBotPreambleByThread.get(threadId) === cacheKey) return null;
+  const pstack = chief && (owner || revision || previous) ? currentBundledPstackEntry(currentAccountScope) : undefined;
+  if (!revision && !isCustomBot && !hasLoadedHome && !pstack?.enabled && !previous) return null;
+  const cacheKey = JSON.stringify([currentAccountScope, targetBot.id, home?.lastUpdatedAt ?? 0, pstack, revision]);
+  if (previous === cacheKey) return null;
   const identity = isCustomBot || hasLoadedHome ? buildBotSessionPreamble({
     bot: targetBot,
     soulContent: home?.soulContent ?? null,
     memoryContent: home?.memoryContent ?? null,
   }) : '';
-  const preamble = owner?.id === BUILTIN_BUTLER_BOT_ID && (pstack?.enabled || previous)
-    ? buildButlerPstackPolicy(pstack ?? { enabled: false, path: '' }, identity) : identity;
+  const preamble = chief ? await butlerTurnPolicy(currentAccountScope, pstack, identity, Boolean(previous)) : identity;
+  if (resolveButlerAccountScope() !== currentAccountScope || useBotProfiles.getState().accountScope !== currentAccountScope) {
+    throw new Error(t('agent.codexWorkspace.accountSwitchedNotSent'));
+  }
   if (!preamble) return null;
   return {
     cacheKey,
@@ -1315,6 +1325,7 @@ export const useCodexWorkspace = create<CodexWorkspaceState>((set, get) => ({
           ...state.threadStates,
           [thread.id]: {
             ...emptyThreadState('ready'),
+            backgroundWorker: target?.background,
             workspaceRoot,
             runtimeSelection,
           },
@@ -1364,6 +1375,7 @@ export const useCodexWorkspace = create<CodexWorkspaceState>((set, get) => ({
         ...state.threadStates,
         [threadId]: {
           ...currentThreadState(state, threadId),
+          backgroundWorker: target?.background,
           workspaceRoot,
           runtimeSelection,
           status: 'connecting',

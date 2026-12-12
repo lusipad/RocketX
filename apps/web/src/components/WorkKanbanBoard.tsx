@@ -10,7 +10,7 @@ import { handoffToButlerTask } from '../lib/butlerTaskHandoff';
 import { isTauriRuntime } from '../lib/http';
 import { findWorkResultReply, pendingInvestigation, unresolvedWorkDelivery } from '../lib/nativeWorkResult';
 import { distillWorkCardDigest, extractConciseSentences, resolveQuickStatusFromCard, type WorkPanelViewMode, type WorkQuickStatusKey } from '../lib/workCardDigest';
-import { buildCardEntityFootprint, buildTriageInboxItems } from '../lib/workIntelligence';
+import { buildCardEntityFootprint, buildTriageInboxItems, remoteWorkIncidentKey } from '../lib/workIntelligence';
 import { buildRemoteRadarSummary, formatRemoteCardPulseText } from '../lib/workRemoteRadar';
 import { workContextPathKey } from '../lib/workContext';
 import { captureButlerAccountGeneration, captureButlerRuntimeAccountContext, subscribeButlerAccountSelection } from '../platform/butlerAccountReady';
@@ -376,7 +376,7 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
   const triageItems = useMemo(() => buildTriageInboxItems({
     remoteSummary: remoteRadar, cards, links, sessions, todos, gitBriefs, episodicMemory,
     aiAnnotations: triageAnnotations, longTermMemories: memoryPaused ? [] : butlerMemories, accountScope: selectedAccountScope,
-  }), [remoteRadar, cards, links, sessions, todos, gitBriefs, episodicMemory, triageAnnotations, butlerMemories, memoryPaused, selectedAccountScope]);
+  }), [remoteRadar, cards, links, sessions, todos, gitBriefs, episodicMemory, triageAnnotations, butlerMemories, memoryPaused, selectedAccountScope, locale]);
 
   const boardCards = useMemo(
     () => cards.filter((c) => c.state.waitState !== 'canceled'),
@@ -428,8 +428,17 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
     });
     const manualLock = manualOverrides[card.id];
     const remotePulse = remoteRadar.cardPulses[card.id];
+    const brief = preparedBriefs[card.id];
     const remotePulseText = formatRemoteCardPulseText(remotePulse, {
-      ciFailed: (ref, checks) => t('agent.workPanel.remote.cardDigestCiFailed', { ref, checks }),
+      ciFailed: (ref, checks) => {
+        const item = remotePulse.primaryItem;
+        if (brief && !brief.dismissedAt && !brief.dispatchedAt && brief.webUrl === item.webUrl
+          && brief.incidentKey === remoteWorkIncidentKey(card.id, item)
+          && item.failedCheckNames.every((name) => brief.failedChecks?.includes(name))) {
+          return brief.headline;
+        }
+        return t('agent.workPanel.remote.cardDigestCiFailed', { ref, checks });
+      },
       changesRequested: (ref) => t('agent.workPanel.remote.cardDigestChangesRequested', { ref }),
       reviewNeeded: (ref) => t('agent.workPanel.remote.cardDigestReviewNeeded', { ref }),
       overdue: (ref, date) => t('agent.workPanel.remote.cardDigestOverdue', { ref, date }),
@@ -526,7 +535,7 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
       resultReply, uncertain, opening, attention, liveRunning, quickStatus, isManualLocked: Boolean(manualLock),
     };
   }).sort((a, b) => b.updatedAt - a.updatedAt || compareLocaleText(a.card.id, b.card.id, locale)), [
-    boardCards, sessions, links, evidences, actions, nativeSnapshots, nativeEventVersions, startTrials, selectedAccountScope, manualOverrides, customSummaries, cardCompletionNotes, gitBriefs, remoteRadar, locale, t,
+    boardCards, sessions, links, evidences, actions, nativeSnapshots, nativeEventVersions, startTrials, selectedAccountScope, manualOverrides, customSummaries, cardCompletionNotes, gitBriefs, remoteRadar, preparedBriefs, locale, t,
   ]);
 
   const effectiveLayout = compactLayout || viewMode === 'list' ? 'list' : 'kanban';
@@ -575,8 +584,11 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
   }, [remoteRadar, cards.length, sessions.length, gitBriefs]);
 
   const handleAskButlerReview = () => {
-    const summaryLines = rows.filter((r) => r.group !== 'history').slice(0, 10).map((r) => `- [${r.group}] ${r.card.title} (${r.project})${r.digest ? `：${r.digest}` : ''}`);
-    const dirtyLines = Object.values(gitBriefs).filter((g) => g.dirtyCount > 0 && !g.isWorktree).map((g) => `- ${shortWorkspaceName(g.workspaceRoot, t)} (${g.branch ?? 'HEAD'}): ${g.dirtyCount} uncommitted`);
+    const summaryLines = rows.flatMap((r) => r.group === 'history' ? [] : [
+      `- [${t(`agent.kanban.group.${r.group}`)}] ${r.card.title} (${r.project})${r.digest ? ` · ${r.digest}` : ''}`,
+    ]).slice(0, 10);
+    const dirtyLines = Object.values(gitBriefs).filter((g) => g.dirtyCount > 0 && !g.isWorktree).map((g) =>
+      `- ${shortWorkspaceName(g.workspaceRoot, t)} (${g.branch ?? 'HEAD'}) · ${t('agent.workPanel.dirtyFilesChip', { count: g.dirtyCount })}`);
     const remoteLines = formatRemoteRadarForButlerReview(remoteRadar);
     const prompt = [t('agent.workPanel.butlerInspectPromptIntro'), ...(summaryLines.length ? summaryLines : [t('agent.workPanel.butlerInspectNoActive')]), ...(dirtyLines.length ? ['', t('agent.workPanel.butlerInspectDirtyHeading'), ...dirtyLines] : []), ...(remoteLines.length ? ['', t('agent.workPanel.remote.butlerInspectHeading'), ...remoteLines] : [])].join('\n');
     void handoffToButlerTask(prompt, t('agent.workPanel.butlerInspectTaskTitle')).catch((err) => toast.error(err instanceof Error ? err.message : String(err)));

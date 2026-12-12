@@ -292,7 +292,7 @@ test('场景一（接纳外部单 -> 静默预研方案 -> 隔离 Worktree 绑�
     assert.equal(cardEvidences.length, 1, '应自动采集并落盘真实的 Git 提交/Diff 验证证据');
     assert.equal(cardEvidences[0].passed, true);
     assert.match(cardEvidences[0].summary ?? '', /fix\(auth\): refresh expired SSO token/);
-    assert.match(useWorkPanelView.getState().cardCompletionNotes[card.id] ?? '', /执行已收敛/);
+    assert.match(useWorkPanelView.getState().cardCompletionNotes[card.id] ?? '', /ai\/card-fix-431 的任务已结束，请核对结果/);
 
     // Step 6: 用户核看无误后一键勾选「确认已完成」-> 真正闭环归档，并沉淀 30 天工作成果长期记忆！
     await manualTransitionWorkCard(card.id, 'done');

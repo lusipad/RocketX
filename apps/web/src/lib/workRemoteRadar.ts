@@ -45,6 +45,8 @@ export interface RemoteWorkItemCandidate {
   anomaly: RemoteWorkAnomaly;
   severity: 'high' | 'medium' | 'info';
   failedCheckNames: string[];
+  ciChecks?: string[];
+  ciObservedAt?: number;
   reviewerNotice: string | null;
   dueDate: string | null;
   branch: string | null;
@@ -78,6 +80,7 @@ export interface RemoteRadarSummary {
   cardPulses: Record<string, RemoteCardPulse>;
   actionableCount: number;
   fetchedAt: number | null;
+  passedCiChecks?: { key: string; at: number }[];
 }
 
 export interface RemoteInspectionLabels {
@@ -312,13 +315,13 @@ export function buildRemoteRadarSummary(input: {
     return null;
   };
 
-  // Deduplicate ADO builds to ONLY the latest build per (project, definition, PR/branch)
-  // so an older failed build never causes a false positive after a newer build succeeded!
+  // A new build number still belongs to the same pipeline, but a different repo does not.
+  const buildSlot = (b: Build) => JSON.stringify([
+    'ado', b.project, b.repository, b.definition, b.pullRequestId || normalizeBranch(b.sourceBranch),
+  ]);
   const latestAdoBuildsMap = new Map<string, Build>();
   for (const b of input.adoBuilds) {
-    const slotKey = `${(b.project || '').toLowerCase()}::${(b.definition || '').toLowerCase()}::${
-      b.pullRequestId ? `pr:${b.pullRequestId}` : (normalizeBranch(b.sourceBranch) || '').toLowerCase()
-    }`;
+    const slotKey = buildSlot(b);
     const prev = latestAdoBuildsMap.get(slotKey);
     const bTs = parseTimestamp(b.finishTime || b.queueTime, 0);
     const prevTs = prev ? parseTimestamp(prev.finishTime || prev.queueTime, 0) : -1;
@@ -327,6 +330,15 @@ export function buildRemoteRadarSummary(input: {
     }
   }
   const latestAdoBuilds = [...latestAdoBuildsMap.values()];
+  const passedCiChecks: { key: string; at: number }[] = [];
+  if (input.adoConfigured && !input.adoError) {
+    for (const b of latestAdoBuilds) {
+      if (b.result?.toLowerCase() === 'succeeded' && b.project && b.repository && b.definition
+        && (b.pullRequestId || normalizeBranch(b.sourceBranch))) {
+        passedCiChecks.push({ key: buildSlot(b), at: parseTimestamp(b.finishTime, 0) });
+      }
+    }
+  }
 
   const candidates: RemoteWorkItemCandidate[] = [];
   const consumedAdoBuildIds = new Set<number>();
@@ -344,17 +356,10 @@ export function buildRemoteRadarSummary(input: {
     const myVote = pr.reviewers.find((r) => matchIdentity(input.adoAccount, r.unique, r.name))?.vote ?? 0;
 
     const matchingBuilds = latestAdoBuilds.filter((b) => {
-      if (b.pullRequestId && b.pullRequestId === pr.id) return true;
-      const bBranch = normalizeBranch(b.sourceBranch);
-      if (
-        bBranch &&
-        branch &&
-        bBranch.toLowerCase() === branch.toLowerCase() &&
-        (!b.project || !pr.project || b.project.toLowerCase() === pr.project.toLowerCase())
-      ) {
-        return true;
-      }
-      return false;
+      if (b.project && pr.project && b.project.toLowerCase() !== pr.project.toLowerCase()) return false;
+      if (b.repository && pr.repo && b.repository.toLowerCase() !== pr.repo.toLowerCase()) return false;
+      if (b.pullRequestId) return b.pullRequestId === pr.id;
+      return Boolean(branch && normalizeBranch(b.sourceBranch) === branch);
     });
     for (const mb of matchingBuilds) consumedAdoBuildIds.add(mb.id);
     const failedBuilds = matchingBuilds.filter((b) => {
@@ -424,6 +429,10 @@ export function buildRemoteRadarSummary(input: {
       anomaly,
       severity,
       failedCheckNames: failedBuilds.map((b) => b.definition || b.buildNumber).slice(0, 3),
+      ...(failedBuilds.length ? {
+        ciChecks: failedBuilds.map(buildSlot),
+        ciObservedAt: Math.max(...failedBuilds.map((b) => parseTimestamp(b.finishTime || b.queueTime, now))),
+      } : {}),
       reviewerNotice: rejectingReviewer?.name ?? null,
       dueDate: null,
       branch,
@@ -541,6 +550,8 @@ export function buildRemoteRadarSummary(input: {
       anomaly: 'ci_failed',
       severity: 'high',
       failedCheckNames: [b.definition || b.buildNumber],
+      ...(b.project && b.repository && b.definition && (b.pullRequestId || branch)
+        ? { ciChecks: [buildSlot(b)], ciObservedAt: buildTs } : {}),
       reviewerNotice: null,
       dueDate: null,
       branch,
@@ -632,8 +643,12 @@ export function buildRemoteRadarSummary(input: {
         }
       }
 
+      const key = `github:pr:${slug}#${pr.number}`;
+      if (gh.configured && pr.headSha && pr.ciState === 'passing' && !pr.failedCheckNames.length) {
+        passedCiChecks.push({ key, at: gh.fetchedAt });
+      }
       candidates.push({
-        key: `github:pr:${slug}#${pr.number}`,
+        key,
         provider: 'github',
         kind: 'pr',
         externalId: `github_pr:${slug}#${pr.number}`,
@@ -651,6 +666,7 @@ export function buildRemoteRadarSummary(input: {
         anomaly,
         severity,
         failedCheckNames: pr.failedCheckNames,
+        ...(gh.configured && pr.headSha ? { ciChecks: [key], ciObservedAt: gh.fetchedAt } : {}),
         reviewerNotice: null,
         dueDate: null,
         branch,
@@ -808,6 +824,7 @@ export function buildRemoteRadarSummary(input: {
     cardPulses,
     actionableCount,
     fetchedAt: fetchedAtCandidates.length > 0 ? Math.max(...fetchedAtCandidates) : null,
+    passedCiChecks,
   };
 }
 

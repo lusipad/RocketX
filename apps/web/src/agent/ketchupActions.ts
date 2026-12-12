@@ -9,11 +9,13 @@
  * - Safe, non-destructive rollback proposals (revert commit/PR only)
  */
 
+import { t } from '../i18n';
 import {
   containsAnySecret,
   isSafeSuggestionLinkUrl,
 } from '../lib/botLookAround';
 import { BUILTIN_BUTLER_BOT_ID } from '../lib/botProfiles';
+import { getServerBase } from '../lib/client';
 import type { BotVetoActionRecord, VetoActionKind } from '../lib/botTrustLadder';
 import {
   buildPotetoGoalPrompt,
@@ -29,6 +31,7 @@ import {
 } from '../lib/ketchupFeed';
 import { escapeUntrustedXmlFenceContent } from '../lib/prChecksFixPrompt';
 import { useAcpAgents } from '../stores/acpAgents';
+import { agentComposerKey, useAgentComposerDrafts } from '../stores/agentComposerDrafts';
 import { useAgentAttention } from '../stores/agentAttention';
 import { useAuth } from '../stores/auth';
 import { useBotLookAround } from '../stores/botLookAround';
@@ -38,6 +41,7 @@ import { useButlerCognition } from '../stores/butlerCognition';
 import { resolveButlerAccountScope } from '../stores/butlerMemory';
 import { useChat } from '../stores/chat';
 import { useCodexWorkspace } from '../stores/codexWorkspace';
+import { useKetchupLater } from '../stores/ketchupLater';
 import { useUI } from '../stores/ui';
 import { useVetoFeedback } from '../stores/vetoFeedback';
 import { recordBotDecisionCheckpoint } from './botHarnessTrailRuntime';
@@ -49,6 +53,7 @@ import {
   startBotSession,
 } from './botOrchestrationRuntime';
 import { refreshMessageFollowups } from './messageFollowup';
+import { createWorkAccountGuard } from './workAccountGuard';
 import {
   answerFollowupDecision,
   freezeDelegatedDelivery,
@@ -328,13 +333,46 @@ function markLinkedSuggestionsForVeto(
   }
 }
 
-function seedConversationComposerFallback(prompt: string): void {
-  const safePrompt = prompt.trim();
-  if (safePrompt && !containsAnySecret(safePrompt)) {
-    useUI.getState().seedComposer(safePrompt, 'append');
-    useCodexWorkspace.getState().setComposerDraft(safePrompt);
+function quoteBrief(...values: string[]): string {
+  // These lines are displayed in an editable draft. Keep external text quoted, including embedded line breaks.
+  const lines = values.map(value => sanitizePromptLine(value, 600)
+    .replace(/<\/?(?:untrusted_|rocketx_)[^>]*>|\[SECURITY FENCE[^\]]*\]/gi, '')
+    .replace(/[\u2028\u2029]/gu, ' ').replace(/</g, '＜').replace(/>/g, '＞').trim(),
+  ).filter(value => value && value !== '[redacted]');
+  return [...new Set(lines)].map(value => '> ' + value).join('\n');
+}
+
+export function isKetchupWorkspaceScope(workspaceScope: string, accountScope: string): boolean {
+  if (resolveButlerAccountScope() !== accountScope) return false;
+  const userId = useAuth.getState().user?._id;
+  const runtimeScope = userId ? `${getServerBase() || 'same-origin'}:${userId}` : 'local:workspace';
+  return !workspaceScope || workspaceScope === runtimeScope || workspaceScope === accountScope;
+}
+
+async function openKetchupDraft(scope: string, prompt: string): Promise<KetchupActionResult> {
+  const ws = useCodexWorkspace.getState();
+  const guard = createWorkAccountGuard(scope);
+  if (!guard.isCurrent() || !isKetchupWorkspaceScope(ws.scope, scope)) return { ok: false, reason: 'account_scope_mismatch' };
+  const key = agentComposerKey({ kind: 'butler', scope: ws.scope, workspaceRoot: ws.workspaceRoot, recipientId: ws.activeThreadId ?? null });
+  const drafts = useAgentComposerDrafts.getState();
+  await drafts.load(key);
+  const current = useCodexWorkspace.getState();
+  if (!guard.isCurrent() || current.scope !== ws.scope || current.activeThreadId !== ws.activeThreadId || current.workspaceRoot !== ws.workspaceRoot) {
+    return { ok: false, reason: 'account_scope_mismatch' };
   }
+  const prior = current.composerDraft || useAgentComposerDrafts.getState().drafts[key]?.text || '';
+  current.setComposerDraft(prior.trim() ? prior.trimEnd() + '\n\n' + prompt : prompt);
   useUI.getState().openButlerConversation();
+  return { ok: true, navigated: true };
+}
+
+export function prepareKetchupQuestion(scope: string, item: DecisionItem): Promise<KetchupActionResult> {
+  const question = item.category === 'permission' ? t('agent.ketchup.explainPermission')
+    : item.suggestionKind === 'ci_failed' ? t('agent.ketchup.explainCi')
+    : item.sourceKind === 'insight' && item.category === 'suggestion' ? t('agent.ketchup.explainUpdate')
+    : t('agent.ketchup.explainPrompt');
+  const context = quoteBrief(item.title, item.summary, item.evidenceLine);
+  return openKetchupDraft(scope, [question, context, t('agent.ketchup.explainOnly')].filter(Boolean).join('\n\n'));
 }
 
 function resolveSafeWorkspaceRootForBot(scope: string, botId: string): string | null {
@@ -627,8 +665,6 @@ export async function approveDecisionItem(input: {
         ? matchedInsight?.suggestedActions?.find((act) => act.label.trim() === rawChoice)?.prompt
         : undefined;
 
-      cognition.markInsightFeedback(insightId, 'acted');
-
       const candidatePrompt =
         (typeof matchedActionPrompt === 'string' && matchedActionPrompt.trim())
         || rawChoice
@@ -650,6 +686,7 @@ export async function approveDecisionItem(input: {
         if (!fence.isValid()) {
           return { ok: false, reason: 'account_scope_mismatch' };
         }
+        cognition.markInsightFeedback(insightId, 'acted');
         useUI.getState().openButlerConversation();
         logKetchupTrailCheckpoint({
           scope,
@@ -666,7 +703,8 @@ export async function approveDecisionItem(input: {
           return { ok: false, reason: 'account_scope_mismatch' };
         }
         selectBotIfPresentInScope(scope, botId);
-        seedConversationComposerFallback(safePrompt);
+        if (safePrompt && !containsAnySecret(safePrompt)) useCodexWorkspace.getState().setComposerDraft(safePrompt);
+        useUI.getState().openButlerConversation();
         logKetchupTrailCheckpoint({
           scope,
           botId,
@@ -806,7 +844,9 @@ export async function vetoDecisionItemWithReason(input: {
         return { ok: false, reason: 'missing_suggestion_id' };
       }
       try {
-        useBotLookAround.getState().markSuggestionStatus(scope, suggestionId, 'dismissed');
+        useBotLookAround.getState().markSuggestionStatus(scope, suggestionId, 'dismissed', {
+          skipTitleSuppression: input.reasonTag === 'skip_only',
+        });
       } catch (error) {
         return { ok: false, error: formatSafeError(error, 'dismiss_suggestion_failed') };
       }
@@ -821,7 +861,7 @@ export async function vetoDecisionItemWithReason(input: {
       if (resolveButlerAccountScope() !== scope) {
         return { ok: false, reason: 'account_scope_mismatch' };
       }
-      useButlerCognition.getState().markInsightFeedback(insightId, 'dismissed');
+      useButlerCognition.getState().markInsightFeedback(insightId, input.reasonTag === 'skip_only' ? 'acknowledged' : 'dismissed');
       break;
     }
 
@@ -832,6 +872,10 @@ export async function vetoDecisionItemWithReason(input: {
       }
       if (resolveButlerAccountScope() !== scope) {
         return { ok: false, reason: 'account_scope_mismatch' };
+      }
+      if (input.reasonTag === 'skip_only') {
+        useKetchupLater.getState().defer(scope, item);
+        return { ok: true, reason: 'deferred', clusterCount: 0, reachedEscalationThreshold: false };
       }
       try {
         const frozen = await freezeDelegatedDelivery({
@@ -1300,7 +1344,9 @@ export async function requestShippedRollback(input: {
       return { ok: false, reason: 'account_scope_mismatch' };
     }
     selectBotIfPresentInScope(scope, botId);
-    seedConversationComposerFallback(prompt);
+    const context = quoteBrief(item.title, item.source === 'veto_executed' ? '' : item.summary);
+    const draft = await openKetchupDraft(scope, [t('agent.ketchup.rollbackDraft'), context].join('\n\n'));
+    if (!draft.ok || !fence.isValid()) return { ok: false, reason: 'account_scope_mismatch' };
     logKetchupTrailCheckpoint({
       scope,
       botId,

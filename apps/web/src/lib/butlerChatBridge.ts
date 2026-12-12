@@ -1,4 +1,5 @@
 import { t } from '../i18n';
+import type { WorkCardStage, WorkCardWaitState } from '../platform/desktopCommands';
 
 export const BUTLER_SHARE_MIME = 'application/x-rcx-butler-share';
 export const CHAT_TO_BUTLER_MIME = 'application/x-rcx-chat-message';
@@ -65,8 +66,8 @@ export type ButlerSharePayload =
       kind: 'work_card';
       cardId: string;
       title: string;
-      stage: string;
-      waitState: string;
+      stage: WorkCardStage;
+      waitState: WorkCardWaitState;
       goal?: string;
       nextStep?: string;
     }
@@ -169,8 +170,12 @@ export function formatSharePayloadForChat(payload: ButlerSharePayload): string {
         : clean;
     }
     case 'acp_session': {
+      const state = payload.status === 'waiting_approval' ? t('agent.portal.sessionStatus.waiting_approval')
+        : payload.status === 'ready' || payload.status === 'running' || payload.status === 'connecting'
+          || payload.status === 'error' || payload.status === 'stopped'
+          ? t(`agent.acpSurface.status.${payload.status}`) : t('agent.portal.sessionStatus.unknown');
       const lines = [
-        `**[Agent · ${payload.agentName}] ${payload.title}** (\`${payload.status}\`)`,
+        `**${payload.agentName} · ${payload.title}** · ${state}`,
       ];
       if (payload.summary.trim()) {
         lines.push('', payload.summary.trim());
@@ -181,15 +186,18 @@ export function formatSharePayloadForChat(payload: ButlerSharePayload): string {
       return lines.join('\n');
     }
     case 'work_card': {
+      const state = payload.waitState === 'none'
+        ? t(`agent.kanban.stage.${payload.stage}`)
+        : t(`agent.portal.waitState.${payload.waitState}`);
       const lines = [
-        `**[${t('chat.butlerBridge.workCardPrefix')}] ${payload.title}** (\`${payload.stage}\` · \`${payload.waitState}\`)`,
+        `**[${t('chat.butlerBridge.workCardPrefix')}] ${payload.title}** · ${state}`,
       ];
       if (payload.goal?.trim()) lines.push(`- ${t('chat.butlerBridge.goalPrefix')}: ${payload.goal.trim()}`);
       if (payload.nextStep?.trim()) lines.push(`- ${t('chat.butlerBridge.nextStepPrefix')}: ${payload.nextStep.trim()}`);
       return lines.join('\n');
     }
     case 'watchpoint': {
-      return `**[${t('chat.butlerBridge.watchpointPrefix')}]** ${payload.reason.trim()} (\`${payload.conditionKind}\`)`;
+      return `**[${t('chat.butlerBridge.watchpointPrefix')}]** ${payload.reason.trim()}`;
     }
     case 'skill': {
       const frontmatter = [

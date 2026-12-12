@@ -87,7 +87,7 @@ function ManagedSurface({ children }: { children: ReactNode }) {
             className="butler-surface-mobile-nav"
           >
             <PanelLeft size={16} aria-hidden="true" />
-            {t('butler.page.taskList')}
+            <span className={activeView === 'ketchup' ? 'max-sm:sr-only' : undefined}>{t('butler.page.taskList')}</span>
           </button>
           </div>
           {children}

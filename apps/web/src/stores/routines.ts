@@ -1,7 +1,7 @@
 import { tsMs } from '@rcx/rc-client';
 import { create } from 'zustand';
 import { t } from '../i18n';
-import { desktopNotify } from '../lib/notify';
+import { butlerNotificationBody, desktopNotify } from '../lib/notify';
 import { runCodexAutomation, type CodexAutomationOptions } from '../agent/codexAutomation';
 import {
   registerScheduledTaskAdapter,
@@ -1184,7 +1184,7 @@ export const useRoutines = create<RoutineState>((set, get) => ({
         if (decision.shouldNotifyDesktop) {
           void desktopNotify({
             title: routine.name,
-            body: run.text.slice(0, 160),
+            body: butlerNotificationBody(run.text, run.status === 'error'),
             tag: `routine:${routine.id}`,
           }).catch(() => {});
         }

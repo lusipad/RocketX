@@ -73,7 +73,7 @@ export interface WorkPatrolFacts {
   historyStatus: 'read' | 'unavailable' | 'ambiguous';
 }
 
-function acceptanceFacts(card: NativeWorkCard, evidences: NativeWorkEvidence[]): WorkPatrolFacts['acceptance'] {
+export function acceptanceFacts(card: NativeWorkCard, evidences: NativeWorkEvidence[]): WorkPatrolFacts['acceptance'] {
   const passed = evaluateCardCompletionGate(card, evidences).validEvidences;
   const failed = evidences.filter((e) => e.todoId === card.id && !e.passed && !e.stale && ['test_run', 'ci_build', 'diff_check'].includes(e.kind)
     && e.requirementsVersion === (card.state.requirementsVersion ?? 0) && e.contentVersion === (card.state.contentVersion ?? 0));

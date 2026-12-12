@@ -162,7 +162,7 @@ export function KetchupGoalBar({
       className="sticky bottom-0 z-10 shrink-0 bg-gradient-to-t from-surface-2 via-surface-2/95 to-transparent px-4 pb-4 pt-3 sm:px-7"
     >
       <div className="mx-auto flex w-full max-w-[860px] flex-col gap-2 rounded-2xl border border-line-strong bg-surface-4 p-2.5 shadow-card transition focus-within:border-primary/60 focus-within:ring-1 focus-within:ring-primary/20">
-        <div className="flex items-center gap-2 px-1">
+        <div className="flex flex-wrap items-center gap-2 px-1">
           <input
             type="text"
             data-testid="ketchup-goal-input"
@@ -173,7 +173,7 @@ export function KetchupGoalBar({
             onKeyDown={handleInputKeyDown}
             placeholder={t('agent.ketchup.goalPlaceholder')}
             aria-label={t('agent.ketchup.goalPlaceholder')}
-            className="min-w-0 flex-1 bg-transparent py-1 text-sm text-ink placeholder:text-ink-3 focus:outline-none disabled:opacity-60"
+            className="min-w-0 flex-[1_1_128px] bg-transparent py-1 text-sm text-ink placeholder:text-ink-3 focus:outline-none disabled:opacity-60"
           />
           <button
             type="button"
@@ -196,7 +196,7 @@ export function KetchupGoalBar({
             <div
               role="radiogroup"
               aria-label={t('agent.ketchup.goalSubmitBtn')}
-              className="inline-flex items-center gap-0.5 rounded-lg border border-line bg-surface-2 p-0.5"
+              className="inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-lg border border-line bg-surface-2 p-0.5"
             >
               {GOAL_LAUNCH_MODES.map((itemMode) => {
                 const active = mode === itemMode;
@@ -208,7 +208,7 @@ export function KetchupGoalBar({
                     aria-checked={active}
                     disabled={submitting}
                     onClick={() => setMode(itemMode)}
-                    className={`inline-flex h-6 items-center gap-1 rounded-md px-2 text-xs transition ${
+                    className={`inline-flex min-h-6 items-center gap-1 whitespace-nowrap rounded-md px-2 text-xs transition ${
                       active
                         ? 'bg-primary font-semibold text-white shadow-raise'
                         : 'font-medium text-ink-2 hover:bg-surface-3 hover:text-ink'
@@ -250,7 +250,7 @@ export function KetchupGoalBar({
             onKeyDown={handleInputKeyDown}
             placeholder={t('agent.ketchup.predicatePlaceholder')}
             aria-label={t('agent.ketchup.predicatePlaceholder')}
-            className="h-7 w-full min-w-[180px] flex-1 rounded-lg border border-line bg-surface-2 px-2.5 text-xs text-ink-2 placeholder:text-ink-3 transition focus:border-primary/60 focus:text-ink focus:outline-none sm:max-w-[260px]"
+            className="h-7 min-w-0 flex-[1_1_180px] rounded-lg border border-line bg-surface-2 px-2.5 text-xs text-ink-2 placeholder:text-ink-3 transition focus:border-primary/60 focus:text-ink focus:outline-none sm:max-w-[260px]"
           />
         </div>
       </div>

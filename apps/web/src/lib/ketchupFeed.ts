@@ -574,6 +574,7 @@ export interface ShippedOutcomeItem {
   reviewerLabel?: string;
   canRollback: boolean;
   source: 'veto_executed' | 'away_delivered' | 'work_card_done';
+  vetoKind?: VetoActionKind;
   vetoActionId?: string;
   cardId?: string;
   rid?: string;
@@ -711,6 +712,8 @@ export interface BuildKetchupFeedInput {
   attentionItems?: readonly KetchupAttentionInput[];
   runningSessions?: readonly KetchupRunningInput[];
   completedCards?: readonly KetchupCompletedCardInput[];
+  closedCardIds?: ReadonlySet<string>;
+  deferredUntil?: ReadonlyMap<string, number>;
 }
 
 export interface KetchupFeedCounts {
@@ -725,6 +728,8 @@ export interface KetchupFeedCounts {
 
 export interface KetchupFeedSnapshot {
   decisions: DecisionItem[];
+  updates: DecisionItem[];
+  deferred: DecisionItem[];
   running: RunningPredicateItem[];
   shipped: ShippedOutcomeItem[];
   counts: KetchupFeedCounts;
@@ -1100,15 +1105,16 @@ function mapSuggestionRecommendation(
     case 'review_needed':
     case 'room_followup':
       return 'review_draft';
-    case 'ready_to_close':
-      return hasAsk ? 'start_fix' : 'open_origin';
+    case 'work_blocked':
+      return 'answer_decision';
     case 'ci_failed':
     case 'changes_requested':
-    case 'work_blocked':
+      return hasAsk ? 'start_fix' : 'open_origin';
+    case 'ready_to_close':
     case 'overdue':
     case 'unowned_worktree':
     case 'next_step':
-      return 'start_fix';
+      return 'open_origin';
   }
 }
 
@@ -1172,6 +1178,21 @@ function sanitizeQuickOptions(raw?: readonly string[]): string[] | undefined {
   return out.length > 0 ? out : undefined;
 }
 
+export function closedKetchupCardIds(
+  cards: readonly { id: string; done: boolean; state: { stage: string; waitState: string } }[],
+): Set<string> {
+  return new Set(cards.filter(c => c.done || c.state.stage === 'done' || c.state.waitState === 'canceled').map(c => c.id));
+}
+
+export function canDeferKetchupItem(item: DecisionItem): boolean {
+  return !item.isIrreversible && !item.vetoActionId &&
+    (item.sourceKind === 'suggestion' || item.sourceKind === 'insight' || item.sourceKind === 'away_decision');
+}
+
+export function ketchupDeferralKey(item: Pick<DecisionItem, 'id' | 'createdAt'>): string {
+  return JSON.stringify([item.id, item.createdAt]);
+}
+
 /**
  * Builds the canonical deduplicated, secret-redacted `KetchupFeedSnapshot`
  * from plain structural domain slices.
@@ -1198,7 +1219,11 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
     }
   }
 
-  const decisions: DecisionItem[] = [];
+  let decisions: DecisionItem[] = [];
+  const updates: DecisionItem[] = [];
+  const deferred: DecisionItem[] = [];
+  const closed = new Set(input.closedCardIds);
+  for (const card of input.completedCards ?? []) closed.add(card.id);
   const seenDecisionIds = new Set<string>();
   const seenDedupeKeys = new Set<string>();
   const seenPermissionRequestIds = new Set<string>();
@@ -1368,7 +1393,7 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
 
   // 2. Remaining open proactive suggestions.
   for (const s of openSuggestions) {
-    if (!s.id) continue;
+    if (!s.id || (s.ref?.todoId && closed.has(s.ref.todoId))) continue;
     const titleKey = safeUnredactedTitleKey(s.title);
     const vetoActionId = normalizeOptionalId(s.vetoActionId);
     const id = `suggestion:${s.id}`;
@@ -1389,7 +1414,8 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
     const bot = resolveBot(s.botId);
     const title = sanitizeAndRedact(s.title, MAX_TITLE_CHARS) || s.kind;
     const summary = sanitizeAndRedact(s.why, MAX_SUMMARY_CHARS);
-    const evidenceLine = summary;
+    const isQuestion = s.kind === 'work_blocked';
+    const evidenceLine = isQuestion ? '' : summary;
     const linkUrl = pickSafeLinkUrl(s.linkUrl);
     const askPrompt = sanitizeOptionalSecretDrop(s.ask, MAX_ASK_PROMPT_CHARS, true);
     const workspaceRoot = sanitizeOptionalSecretDrop(s.workspaceRoot, MAX_WORKSPACE_ROOT_CHARS);
@@ -1401,10 +1427,10 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
       id,
       dedupeKey,
       sourceKind: 'suggestion',
-      category: 'suggestion',
+      category: isQuestion ? 'followup' : 'suggestion',
       isIrreversible: false,
       riskLevel: mapSeverityToRisk(s.severity),
-      riskReasonCode: 'readonly_suggestion',
+      riskReasonCode: isQuestion ? 'followup_decision' : 'readonly_suggestion',
       botId: bot.botId,
       botName: bot.botName,
       botEmoji: bot.botEmoji,
@@ -1452,6 +1478,7 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
     const cardId = normalizeOptionalId(
       a.cardId ?? (a.targetView === 'kanban' || a.sourceKind === 'work_card' ? a.targetId : undefined),
     );
+    if (!isPermission && cardId && closed.has(cardId)) continue;
     const titleKey = safeUnredactedTitleKey(a.title);
     const id = `attention:${a.id}`;
     const dedupeKey = isPermission && requestId ? `permission:${requestId}` : id;
@@ -1545,6 +1572,7 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
     const cardId = normalizeOptionalId(entry.cardId);
     const titleKey = safeUnredactedTitleKey(entry.title);
     const followupKey = normalizeOptionalId(entry.recordKey);
+    if (!followupKey && cardId && closed.has(cardId)) continue;
     const id = `away:${entry.id}`;
     const dedupeKey = followupKey ? `followup:${followupKey}` : id;
 
@@ -1636,6 +1664,7 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
     const suggestionId = normalizeOptionalId(ins.ref?.suggestionId);
     const sessionKey = normalizeOptionalId(ins.ref?.sessionKey ?? firstActionSession);
     const cardId = normalizeOptionalId(ins.ref?.todoId);
+    if (cardId && closed.has(cardId)) continue;
     const titleKey = safeUnredactedTitleKey(ins.title);
     const id = `insight:${ins.id}`;
     const dedupeKey = id;
@@ -1685,7 +1714,8 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
         ? 'review_draft'
         : 'open_origin';
 
-    decisions.push({
+    const target = isDecisionKind ? decisions : updates;
+    target.push({
       id,
       dedupeKey,
       sourceKind: 'insight',
@@ -1700,7 +1730,7 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
       title,
       summary,
       recommendationCode,
-      evidenceLine: summary,
+      evidenceLine: '',
       ...(linkUrl !== undefined ? { linkUrl } : {}),
       insightId: ins.id,
       ...(quickOptions !== undefined ? { quickOptions } : {}),
@@ -1714,7 +1744,7 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
       seen: ins.status === 'acknowledged',
     });
 
-    registerDecisionKeys({
+    if (isDecisionKind) registerDecisionKeys({
       id,
       dedupeKey,
       vetoActionId,
@@ -1725,7 +1755,16 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
     });
   }
 
+  const deferredUntil = input.deferredUntil;
+  if (deferredUntil?.size) {
+    decisions = decisions.filter(item => {
+      if (!canDeferKetchupItem(item) || (deferredUntil.get(ketchupDeferralKey(item)) ?? 0) <= safeNow) return true;
+      deferred.push(item);
+      return false;
+    });
+  }
   decisions.sort(compareDecisions);
+  updates.sort(compareDecisions);
 
   // 6. Running predicates (deduplicated by id, sessionKey, cardId, unredacted titleKey).
   const running: RunningPredicateItem[] = [];
@@ -1823,6 +1862,7 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
       ...(evidence.reviewerLabel !== undefined ? { reviewerLabel: evidence.reviewerLabel } : {}),
       canRollback: !IRREVERSIBLE_VETO_KINDS.has(v.kind),
       source: 'veto_executed',
+      vetoKind: v.kind,
       vetoActionId: v.id,
       ...(meta.cardId !== undefined ? { cardId: meta.cardId } : {}),
       ...(meta.rid !== undefined ? { rid: meta.rid } : {}),
@@ -1957,7 +1997,7 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
   let suggestionsCount = 0;
   let unseen = 0;
   for (const d of decisions) {
-    if (d.category === 'irreversible_call' || d.category === 'permission') {
+    if (d.category === 'irreversible_call' || d.category === 'permission' || d.category === 'followup') {
       calls += 1;
     } else if (d.category === 'veto_countdown') {
       vetos += 1;
@@ -1969,6 +2009,8 @@ export function buildKetchupFeed(input: BuildKetchupFeedInput): KetchupFeedSnaps
 
   return {
     decisions,
+    updates,
+    deferred,
     running,
     shipped: cappedShipped,
     counts: {

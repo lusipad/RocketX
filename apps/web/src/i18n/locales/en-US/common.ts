@@ -79,6 +79,7 @@ export const enCommon = {
   'voice.error.invalid': 'Invalid local voice request or audio format.',
 
   'ai.languageInstruction': 'The user interface language is English. Default to English for responses, summaries, and headings unless the user writes in Chinese or another language (in which case match the user input language).',
+  'ai.userFacingWording': 'Answer like a colleague in everyday language. For status updates, two or three sentences usually suffice. Start with whether the user needs to act. Name the action. Avoid vague requests to pay attention or make arrangements. State the observed symptom, practical impact and next step. Don’t ask users to chase work already assigned. Explain the reason for a recommendation. Distinguish pending, confirmed and unknown outcomes. Never promise an unscheduled follow-up. Omit internal labels and identifiers unless requested. State each fact once. Preserve requested formats, including JSON, cards and tool parameters. Apply this only to human-readable text.',
   'common.enabled': 'Enabled',
   'common.disabled': 'Disabled',
 } as const satisfies Record<keyof typeof zhCommon, string>;

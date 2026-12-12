@@ -1447,7 +1447,7 @@ test('botLookAroundRuntime: multi-engine routing (codex/pi_butler ask-mode vs ac
     const rOff = await runBotLookAround({ accountScope: SCOPE_A, botId: acpNoAgentBot.id, trigger: 'manual', nowMs: 42_000 });
     assert.equal(rOff.ran, true);
     assert.equal(rOff.outcome, 'quiet');
-    assert.ok(rOff.engineNote && rOff.engineNote.includes('No enabled ACP agent'));
+    assert.match(rOff.engineNote ?? '', /未启用.*基础检查|No assistant was enabled.*basic checks/);
     assert.equal(useBotLookAround.getState().getBotState(acpNoAgentBot.id).consecutiveFailures, 0);
 
     // Engine unavailable error from Codex -> engineNote, countAsFailure=false
@@ -1537,7 +1537,8 @@ test('botLookAroundRuntime: 3 consecutive failures auto-pause Look Around and su
     const insights = useButlerCognition.getState().insights;
     assert.equal(insights.length, 1);
     assert.equal(insights[0].kind, 'risk');
-    assert.match(insights[0].title, /Release Captain.*auto-paused/i);
+    assert.match(insights[0].title, /Release Captain.*(?:自动暂停巡检|paused automatic checks)/i);
+    assert.match(insights[0].summary, /连续 3 次检查失败|last 3 checks failed/);
   } finally {
     resetAllStores(LOCAL_SCOPE);
     ls.restore();

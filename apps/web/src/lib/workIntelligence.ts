@@ -1,3 +1,4 @@
+import { t } from '../i18n';
 import type {
   ButlerMemoryEntry,
   NativeWorkCard,
@@ -117,6 +118,7 @@ export interface PreparedWorkBrief {
   webUrl?: string | null;
   headline: string;
   rootCause: string;
+  failedChecks?: string[];
   draftPlan: string[];
   executionPrompt: string;
   recalledMemoryTitles?: string[];
@@ -124,6 +126,11 @@ export interface PreparedWorkBrief {
   dispatchedAt?: number | null;
   autoDispatched?: boolean;
   dismissedAt?: number | null;
+}
+
+export function remoteWorkIncidentKey(cardId: string, item: RemoteWorkItemCandidate): string {
+  const version = item.headSha || String(item.updatedAt || item.number);
+  return `${cardId}:${item.anomaly}:${version}`;
 }
 
 export interface GitCompletionProof {
@@ -421,7 +428,7 @@ export function resolveDeterministicSessionEntityMatch(input: {
         cardTitle: matched[0].card.title,
         confidence: 'high',
         matchBasis: 'issue_ref',
-        reason: `会话明确引用 AB#${id}`,
+        reason: t('agent.workPanel.triage.sameTicket', { ref: `AB#${id}` }),
       };
     }
   }
@@ -438,7 +445,7 @@ export function resolveDeterministicSessionEntityMatch(input: {
           cardTitle: matched[0].card.title,
           confidence: 'high',
           matchBasis: 'issue_ref',
-          reason: `同一仓库下引用相同编号 #${num}`,
+          reason: t('agent.workPanel.triage.sameRepoRef', { ref: `#${num}` }),
         };
       }
     }
@@ -464,7 +471,7 @@ export function resolveDeterministicSessionEntityMatch(input: {
           cardTitle: owner.card.title,
           confidence: 'high',
           matchBasis: 'branch_match',
-          reason: `共享特性分支 ${sessBrief?.branch}`,
+          reason: t('agent.workPanel.triage.sameBranch', { branch: sessBrief?.branch || sessFeatureBranch }),
         };
       }
     }
@@ -483,7 +490,7 @@ export function resolveDeterministicSessionEntityMatch(input: {
         cardTitle: sameRepo[0].meta.card.title,
         confidence: 'medium',
         matchBasis: 'workspace_affinity',
-        reason: `与已有工作同目录且主题高度重合`,
+        reason: t('agent.workPanel.triage.similarSession'),
       };
     }
   }
@@ -510,7 +517,7 @@ export function resolveDeterministicRemoteEntityMatch(input: {
         cardTitle: card.title,
         confidence: 'high',
         matchBasis: 'explicit_link',
-        reason: `已与工作卡片建立关联 (${candidate.displayRef})`,
+        reason: t('agent.workPanel.triage.linked', { ref: candidate.displayRef }),
       };
     }
   }
@@ -539,7 +546,7 @@ export function resolveDeterministicRemoteEntityMatch(input: {
         cardTitle: matched[0].card.title,
         confidence: 'high',
         matchBasis: 'issue_ref',
-        reason: `卡片引用工作项 AB#${candidate.number}`,
+        reason: t('agent.workPanel.triage.sameTicket', { ref: `AB#${candidate.number}` }),
       };
     }
   }
@@ -551,7 +558,7 @@ export function resolveDeterministicRemoteEntityMatch(input: {
         cardTitle: matched[0].card.title,
         confidence: 'high',
         matchBasis: 'issue_ref',
-        reason: `${candidate.displayRef} 关联工作项 AB#${adoId}`,
+        reason: t('agent.workPanel.triage.linkedTicket', { ref: candidate.displayRef, id: adoId }),
       };
     }
   }
@@ -570,7 +577,7 @@ export function resolveDeterministicRemoteEntityMatch(input: {
         cardTitle: branchOwners[0].card.title,
         confidence: 'high',
         matchBasis: 'branch_match',
-        reason: `PR 分支 ${candidate.branch} 与本地工作分支一致`,
+        reason: t('agent.workPanel.triage.sameBranch', { branch: candidate.branch || candBranch }),
       };
     }
   }
@@ -593,7 +600,7 @@ export function resolveDeterministicRemoteEntityMatch(input: {
         cardTitle: scored[0].meta.card.title,
         confidence: 'medium',
         matchBasis: 'workspace_affinity',
-        reason: `同仓库事项且内容与已有工作高度相关`,
+        reason: t('agent.workPanel.triage.similarItem'),
       };
     }
   }
@@ -702,8 +709,8 @@ function checkRemoteItemShippedInGit(
     if (tagMatch && !newestTag) newestTag = tagMatch[1];
     if (refRe.test(line)) {
       return newestTag
-        ? `近期提交已包含 ${candidate.displayRef} 且随 ${newestTag} 发版，建议忽略`
-        : `主干近期提交已包含 ${candidate.displayRef} 修复记录，建议忽略`;
+        ? t('agent.workPanel.triage.tagged', { ref: candidate.displayRef, tag: newestTag })
+        : t('agent.workPanel.triage.mentioned', { ref: candidate.displayRef });
     }
   }
   return null;
@@ -898,7 +905,7 @@ export function buildTriageInboxItems(input: {
     } else if (mutedRuleTitle && !detMatch) {
       recommendation = 'ignore_resolved';
       confidence = 'high';
-      reason = `命中长期分拣偏好（${mutedRuleTitle}），默认归入建议忽略`;
+      reason = t('agent.workPanel.triage.muted', { scope: cand.projectOrRepo });
     } else if (ai) {
       recommendation = ai.recommendation;
       confidence = ai.confidence;
@@ -912,7 +919,7 @@ export function buildTriageInboxItems(input: {
       if (recommendation === 'merge_into_card' && !suggestedCardId) {
         recommendation = cand.relation === 'review_requested' ? 'review_pr' : 'accept_new';
       }
-      reason = ai.reason;
+      reason = ai.reason || (cand.anomaly === 'ci_failed' ? t('agent.workPanel.triage.checkFailed') : '');
     } else if (detMatch) {
       recommendation = 'merge_into_card';
       confidence = detMatch.confidence;
@@ -922,26 +929,27 @@ export function buildTriageInboxItems(input: {
     } else if (cand.relation === 'review_requested') {
       recommendation = 'review_pr';
       confidence = 'high';
-      reason = `${cand.projectOrRepo} 请求你评审此 PR`;
+      reason = t('agent.workPanel.triage.review');
     } else if (cand.anomaly === 'ci_failed') {
       recommendation = 'accept_new';
       confidence = 'high';
-      reason = `远端流水线失败 (${cand.failedCheckNames.join(', ') || cand.displayRef})`;
+      reason = t('agent.workPanel.triage.checkFailed');
     } else if (cand.anomaly === 'changes_requested') {
       recommendation = 'accept_new';
       confidence = 'high';
-      reason = `${cand.reviewerNotice ? `${cand.reviewerNotice} ` : ''}请求修改代码`;
+      reason = t('agent.workPanel.triage.changesRequested');
     } else if (cand.anomaly === 'overdue') {
       recommendation = 'accept_new';
       confidence = 'high';
-      reason = `工作项截止日 ${cand.dueDate} 已逾期`;
+      reason = t('agent.workPanel.triage.overdue', { date: cand.dueDate ?? '' });
     } else {
       recommendation = 'accept_new';
       confidence = 'medium';
-      reason =
-        cand.provider === 'ado'
-          ? `ADO 指派给你的活跃事项 (${cand.state})`
-          : `GitHub 活跃事项 (${cand.projectOrRepo})`;
+      reason = cand.relation === 'assigned'
+        ? t('agent.workPanel.triage.assigned')
+        : cand.relation === 'mine'
+          ? t('agent.workPanel.triage.mine')
+          : t('agent.workPanel.triage.repoActivity');
     }
 
     const sourceKind: TriageItemSourceKind =
@@ -963,9 +971,9 @@ export function buildTriageInboxItems(input: {
       title: cand.title,
       subtitle:
         cand.failedCheckNames.length > 0
-          ? `Checks: ${cand.failedCheckNames.join(', ')}`
+          ? cand.failedCheckNames.join(', ')
           : cand.reviewerNotice
-            ? `Reviewer: ${cand.reviewerNotice}`
+            ? t('agent.workPanel.triage.reviewer', { name: cand.reviewerNotice })
             : null,
       projectOrRepo: cand.projectOrRepo,
       branch: cand.branch,
@@ -1011,7 +1019,7 @@ export function buildTriageInboxItems(input: {
     let confidence: 'high' | 'medium' | 'low' = 'medium';
     let suggestedCardId: string | null = null;
     let suggestedCardTitle: string | null = null;
-    let reason = `本地未纳管的 ${meta.label} 会话`;
+    let reason = t('agent.workPanel.triage.unlinkedSession', { name: meta.label });
 
     if (ai) {
       recommendation = ai.recommendation;
@@ -1026,7 +1034,7 @@ export function buildTriageInboxItems(input: {
       if (recommendation === 'merge_into_card' && !suggestedCardId) {
         recommendation = 'accept_new';
       }
-      reason = ai.reason;
+      reason = ai.reason || reason;
     } else if (detMatch) {
       recommendation = 'merge_into_card';
       confidence = detMatch.confidence;
@@ -1036,7 +1044,7 @@ export function buildTriageInboxItems(input: {
     } else if (sess.runtimeStatus === 'running') {
       recommendation = 'accept_new';
       confidence = 'high';
-      reason = `${meta.label} 会话正在运行中，可接纳跟进`;
+      reason = t('agent.workPanel.triage.runningSession', { name: meta.label });
     }
 
     const sessRootKey = workContextPathKey(sess.workspaceRoot);
@@ -1080,7 +1088,9 @@ export function buildTriageInboxItems(input: {
     let confidence: 'high' | 'medium' | 'low' = 'medium';
     let suggestedCardId: string | null = null;
     let suggestedCardTitle: string | null = null;
-    let reason = todo.roomName ? `来自会话「${todo.roomName}」的待办承诺` : '来自聊天摘录的待办事项';
+    let reason = todo.roomName
+      ? t('agent.workPanel.triage.roomTodo', { room: todo.roomName })
+      : t('agent.workPanel.triage.chatTodo');
 
     if (ai) {
       recommendation = ai.recommendation;
@@ -1095,14 +1105,14 @@ export function buildTriageInboxItems(input: {
       if (recommendation === 'merge_into_card' && !suggestedCardId) {
         recommendation = 'accept_new';
       }
-      reason = ai.reason;
+      reason = ai.reason || reason;
     }
 
     items.push({
       key,
       sourceKind: 'chat_todo',
-      sourceBadge: 'Chat',
-      displayRef: todo.due ? `Due ${todo.due}` : null,
+      sourceBadge: t('agent.kanban.sourceMessage'),
+      displayRef: todo.due ? t('agent.workPanel.triage.due', { date: todo.due }) : null,
       title: excerpt.slice(0, 120),
       subtitle: todo.author ? `@${todo.author}` : null,
       projectOrRepo: todo.roomName || null,

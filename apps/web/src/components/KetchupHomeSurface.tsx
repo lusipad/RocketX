@@ -1,16 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight, Check, CheckCircle2, Clock, ExternalLink, FileSearch,
-  Loader2, PanelLeft, RefreshCw, RotateCcw, ShieldAlert, Sparkles, X, Zap,
+  Loader2, MessageSquareText, PanelLeft, RefreshCw, RotateCcw, ShieldAlert, Sparkles, X, Zap,
 } from 'lucide-react';
 import { DEFAULT_PROACTIVE_QUIET_HOURS, runBotLookAround } from '../agent/botLookAroundRuntime';
 import {
-  approveDecisionItem, openDecisionOrigin, openRunningItemContext,
+  approveDecisionItem, isKetchupWorkspaceScope, openDecisionOrigin, openRunningItemContext, prepareKetchupQuestion,
   requestShippedRollback, vetoDecisionItemWithReason,
 } from '../agent/ketchupActions';
 import { useAllFollowupRecords } from '../agent/messageFollowupRecords';
 import { buildChangesSinceAwayDigest, extractDecisionQuickOptions } from '../agent/workDelegationContinuity';
 import { useT, type MessageKey, type TranslateFn } from '../i18n';
+import PartnerChooser from './PartnerChooser';
+import PartnerAvatar from './PartnerAvatar';
 import {
   computeLookAroundNextSlot, containsAnySecret, DEFAULT_BOT_LOOK_AROUND_SETTING,
   isSafeSuggestionLinkUrl, isWithinQuietHours, startOfLocalDayMs,
@@ -19,7 +21,8 @@ import {
 import { BUILTIN_BUTLER_BOT_ID, isDefaultBuiltinBotName, type BotProfileRecord } from '../lib/botProfiles';
 import { formatVetoCountdown, type BotVetoActionRecord } from '../lib/botTrustLadder';
 import {
-  buildKetchupFeed, clusterRecurrentVetoReasons, RECURRENT_VETO_THRESHOLD, VETO_REASON_TAGS,
+  buildKetchupFeed, canDeferKetchupItem, closedKetchupCardIds, clusterRecurrentVetoReasons,
+  ketchupDeferralKey, RECURRENT_VETO_THRESHOLD, VETO_REASON_TAGS,
   type DecisionCategory, type DecisionItem, type DecisionRecommendationCode, type DecisionRiskReasonCode,
   type KetchupAttentionInput, type KetchupCompletedCardInput, type KetchupRunningInput,
   type PredicateStageId, type RunningPredicateItem, type ShippedOutcomeItem, type VetoReasonTag,
@@ -31,6 +34,8 @@ import { useBotLookAround } from '../stores/botLookAround';
 import { useBotProfiles } from '../stores/botProfiles';
 import { useBotTrust } from '../stores/botTrust';
 import { useButlerCognition } from '../stores/butlerCognition';
+import { useKetchupLater } from '../stores/ketchupLater';
+import { useActivePartner } from '../stores/partners';
 import { resolveButlerAccountScope } from '../stores/butlerMemory';
 import { useChat } from '../stores/chat';
 import { useCodexWorkspace } from '../stores/codexWorkspace';
@@ -115,8 +120,51 @@ function hasOpenModal(): boolean {
 }
 
 function isVetoDisabledItem(item: DecisionItem): boolean {
-  return item.sourceKind === 'veto' && item.vetoStatus === 'ready_to_execute';
+  return item.sourceKind === 'attention' || item.sourceKind === 'away_decision'
+    || (item.sourceKind === 'veto' && item.vetoStatus === 'ready_to_execute');
 }
+
+function primaryAction(item: DecisionItem) {
+  if (item.sourceKind === 'veto') return item.isIrreversible ? 'approve' : 'run';
+  if (item.sourceKind === 'attention') return item.category === 'permission' ? 'permission' : 'attention';
+  if (item.sourceKind === 'suggestion' && item.suggestionKind !== 'work_blocked' && item.askPrompt) {
+    return item.recommendationCode === 'start_fix' ? 'repair' : 'task';
+  }
+  return item.cardId || item.sessionKey || item.rid ? 'origin' : 'discuss';
+}
+
+function decisionGuidance(item: DecisionItem, action: ReturnType<typeof primaryAction>): [MessageKey, MessageKey] {
+  if (action === 'permission') return ['agent.ketchup.rec.inspectPermission', 'agent.ketchup.risk.permission_approval'];
+  if (action === 'attention') return ['agent.ketchup.rec.inspectSource', 'agent.ketchup.risk.followup_decision'];
+  if (item.quickOptions?.length) {
+    return ['agent.ketchup.rec.choose', item.sourceKind === 'away_decision' ? 'agent.ketchup.risk.quickReply' : 'agent.ketchup.risk.quickTask'];
+  }
+  if (action === 'discuss') return ['agent.ketchup.rec.discuss', 'agent.ketchup.risk.askOnly'];
+  if (action === 'origin') return ['agent.ketchup.rec.answer_decision', 'agent.ketchup.risk.followup_decision'];
+  switch (item.vetoKind) {
+    case 'git_push_pr': return ['agent.ketchup.rec.push', 'agent.ketchup.risk.external_push_or_reply'];
+    case 'external_reply': return ['agent.ketchup.rec.external', 'agent.ketchup.risk.external_push_or_reply'];
+    case 'handover_workspace': return ['agent.ketchup.rec.handover', 'agent.ketchup.risk.handover'];
+    case 'rule_promotion': return ['agent.ketchup.rec.rule', 'agent.ketchup.risk.rule'];
+  }
+  const impact = action === 'run' ? 'agent.ketchup.risk.worktree_auto_fix' : 'agent.ketchup.risk.fix';
+  switch (item.suggestionKind) {
+    case 'ci_failed': return ['agent.ketchup.rec.start_fix', impact];
+    case 'changes_requested': return ['agent.ketchup.rec.changes', impact];
+    case 'room_followup': return ['agent.ketchup.rec.reply', 'agent.ketchup.risk.noSend'];
+    case 'overdue': return ['agent.ketchup.rec.overdue', 'agent.ketchup.risk.readonly_suggestion'];
+    case 'ready_to_close': return ['agent.ketchup.rec.ready', 'agent.ketchup.risk.readonly_suggestion'];
+    case 'unowned_worktree': return ['agent.ketchup.rec.worktree', 'agent.ketchup.risk.readonly_suggestion'];
+    default: return [REC_KEYS[item.recommendationCode], RISK_KEYS[item.riskReasonCode]];
+  }
+}
+
+const PRIMARY_LABEL: Record<ReturnType<typeof primaryAction>, MessageKey> = {
+  approve: 'agent.ketchup.btnApprove', run: 'agent.ketchup.btnRunNow',
+  permission: 'agent.ketchup.btnPermission', attention: 'agent.ketchup.btnOpenOrigin',
+  origin: 'agent.ketchup.btnOpenOrigin', discuss: 'agent.ketchup.btnExplain',
+  repair: 'agent.ketchup.btnRepair', task: 'agent.ketchup.btnTask',
+};
 
 function normalizeEpochMs(ts: number): number {
   return !Number.isFinite(ts) || ts <= 0 ? Date.now() : ts < 1e12 ? ts * 1000 : ts;
@@ -135,15 +183,17 @@ function errorToast(message: string | null | undefined, fallback: string): void 
 }
 
 function DecisionCard({
-  item, isFocused, isBusy, countdownNowMs, evidenceOpen, vetoOpen, confirmOpen, vetoNote, priorCounts,
-  onFocus, onPrimary, onConfirm, onCancelConfirm, onQuickChoice, onToggleEvidence, onToggleVeto, onNoteChange, onVeto, onOpenOrigin,
+  item, partner, isFocused, isBusy, countdownNowMs, evidenceOpen, vetoOpen, confirmOpen, vetoNote, priorCounts,
+  onFocus, onPrimary, onConfirm, onCancelConfirm, onQuickChoice, onToggleEvidence, onToggleVeto, onNoteChange, onVeto, onOpenOrigin, onDiscuss, onLater,
 }: {
   item: DecisionItem; isFocused: boolean; isBusy: boolean; countdownNowMs: number;
+  partner: ReturnType<typeof useActivePartner>;
   evidenceOpen: boolean; vetoOpen: boolean; confirmOpen: boolean; vetoNote: string;
   priorCounts: Partial<Record<VetoReasonTag, number>>;
   onFocus: () => void; onPrimary: () => void; onConfirm: () => void; onCancelConfirm: () => void;
   onQuickChoice: (choice: string) => void; onToggleEvidence: () => void; onToggleVeto: () => void;
   onNoteChange: (note: string) => void; onVeto: (tag: VetoReasonTag) => void; onOpenOrigin: () => void;
+  onDiscuss: () => void; onLater: () => void;
 }) {
   const t = useT();
   const botLabel = item.botId === BUILTIN_BUTLER_BOT_ID && isDefaultBuiltinBotName(item.botName)
@@ -151,7 +201,17 @@ function DecisionCard({
   const hasCountdown = item.vetoStatus === 'pending' && item.expiresAt !== undefined;
   const countdown = hasCountdown ? formatVetoCountdown(item.expiresAt!, countdownNowMs) : null;
   const safeLink = isSafeSuggestionLinkUrl(item.linkUrl) ? item.linkUrl : undefined;
-  const hasOrigin = Boolean(item.sessionKey || item.cardId || item.rid || item.sourceKind === 'attention');
+  const action = primaryAction(item);
+  const hasOrigin = Boolean(item.sessionKey || item.cardId || item.rid)
+    && action !== 'origin' && item.sourceKind !== 'attention';
+  const [recommendation, impact] = decisionGuidance(item, action);
+  const task = action === 'task' || action === 'repair' ? item.askPrompt : undefined;
+  const evidence = item.evidenceLine === item.summary || item.evidenceLine === item.title ? '' : item.evidenceLine;
+  const summary = item.summary === '[redacted]' ? t('agent.ketchup.sensitiveHidden')
+    : item.summary && item.summary !== item.title ? item.summary
+    : action === 'permission' ? t('agent.ketchup.missingPermission')
+    : !evidence && !item.evidenceDetail ? t('agent.ketchup.missingEvidence') : '';
+  const showDetails = Boolean(evidence || item.evidenceDetail || task);
   const vetoDisabled = isVetoDisabledItem(item);
   const staticBadge = item.category === 'veto_countdown' ? null : CATEGORY_BADGES[item.category];
   const cardTone = isFocused ? 'border-primary ring-1 ring-primary/20 shadow-card'
@@ -164,9 +224,9 @@ function DecisionCard({
     <article data-testid="ketchup-decision-card" data-decision-id={item.id} data-focused={isFocused ? 'true' : 'false'} onClick={onFocus} className={`flex flex-col gap-3 rounded-xl border bg-surface-4 p-4 transition ${cardTone}`}>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5 text-xs text-ink-2">
-          <span aria-hidden="true">{item.botEmoji}</span>
-          <span className="font-medium text-ink">{botLabel}</span>
-          <span className="inline-flex items-center rounded-full border border-line bg-surface-2 px-1.5 py-0.5 font-mono text-2xs font-semibold text-ink-2">{item.botTrustBadge}</span>
+          {partner ? <PartnerAvatar avatar={partner.avatar} size={22} variant={partner.style} /> : <span aria-hidden="true">{item.botEmoji}</span>}
+          <span className="max-w-full truncate font-medium text-ink">{partner?.name ?? botLabel}</span>
+          <span className="inline-flex items-center rounded-full border border-line bg-surface-2 px-1.5 py-0.5 font-mono text-2xs font-semibold text-ink-2">{t('agent.ketchup.trust', { level: item.botTrustBadge })}</span>
           {countdown && !countdown.expired ? (
             <span className={`${PILL_BASE} font-mono tabular-nums ${item.isIrreversible ? ROSE_TONE : WARN_TONE}`}>
               <Clock size={10} aria-hidden="true" />
@@ -185,8 +245,8 @@ function DecisionCard({
       </div>
 
       <div className="flex flex-col gap-1">
-        <h3 className="text-sm font-semibold leading-snug text-ink">{item.title}</h3>
-        {item.summary ? <p className="text-xs leading-relaxed text-ink-2">{item.summary}</p> : null}
+        <h3 className="break-words text-sm font-semibold leading-snug text-ink">{item.title}</h3>
+        {summary ? <p className="break-words text-xs leading-relaxed text-ink-2">{summary}</p> : null}
         {safeLink ? (
           <a href={safeLink} target="_blank" rel="noopener noreferrer" onClick={(e) => e.stopPropagation()} className="mt-0.5 inline-flex w-fit items-center gap-1 text-xs font-medium text-primary hover:underline">
             <ExternalLink size={12} aria-hidden="true" />
@@ -195,20 +255,22 @@ function DecisionCard({
         ) : null}
       </div>
 
-      <div className="grid grid-cols-1 gap-2.5 rounded-lg border border-line-soft bg-surface-2 p-2.5 text-xs sm:grid-cols-3">
+      <div className={`grid grid-cols-1 gap-2.5 rounded-lg border border-line-soft bg-surface-2 p-2.5 text-xs ${evidence ? 'sm:grid-cols-3' : 'sm:grid-cols-2'}`}>
         <div className="min-w-0">
           <div className="mb-0.5 font-medium text-ink-3">{t('agent.ketchup.colRecommendation')}</div>
-          <div className="font-medium text-ink">{t(REC_KEYS[item.recommendationCode])}</div>
+          <div className="font-medium text-ink">{t(recommendation)}</div>
         </div>
-        <div className="min-w-0">
-          <div className="mb-0.5 font-medium text-ink-3">{t('agent.ketchup.colEvidence')}</div>
-          <div className="line-clamp-2 break-words text-ink-2">{item.evidenceLine || '—'}</div>
-        </div>
+        {evidence ? (
+          <div className="min-w-0">
+            <div className="mb-0.5 font-medium text-ink-3">{t('agent.ketchup.colEvidence')}</div>
+            <div className="line-clamp-2 break-words text-ink-2">{evidence}</div>
+          </div>
+        ) : null}
         <div className="min-w-0">
           <div className="mb-0.5 font-medium text-ink-3">{t('agent.ketchup.colRisk')}</div>
           <div className="flex items-start gap-1.5 text-ink">
             <span className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${riskDot}`} aria-hidden="true" />
-            <span className="line-clamp-2">{t(RISK_KEYS[item.riskReasonCode])}</span>
+            <span>{t(impact)}</span>
           </div>
         </div>
       </div>
@@ -225,28 +287,37 @@ function DecisionCard({
 
       <div className="flex flex-wrap items-center gap-2 pt-0.5" onClick={(e) => e.stopPropagation()}>
         <button type="button" disabled={isBusy} onClick={onPrimary} className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-primary px-2.5 text-xs font-semibold text-white transition hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-60">
-          {isBusy ? <Loader2 size={12} className="animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <Check size={12} aria-hidden="true" />}
-          <span className="text-white">{item.category === 'veto_countdown' ? t('agent.ketchup.btnRunNow') : t('agent.ketchup.btnApprove')}</span>
-          <kbd className="inline-flex h-4 min-w-4 items-center justify-center rounded bg-white/20 px-1 font-mono text-2xs text-white">↵</kbd>
+          {isBusy ? <Loader2 size={12} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
+            : action === 'discuss' ? <MessageSquareText size={12} aria-hidden="true" />
+            : action === 'origin' || action === 'permission' || action === 'attention' ? <ArrowUpRight size={12} aria-hidden="true" />
+            : <Check size={12} aria-hidden="true" />}
+          <span className="text-white">{t(PRIMARY_LABEL[action])}</span>
+          <kbd className="hidden h-4 min-w-4 items-center justify-center rounded bg-white/20 px-1 font-mono text-2xs text-white sm:inline-flex">↵</kbd>
         </button>
-        <button
+        {action !== 'discuss' && (
+          <button type="button" disabled={isBusy} onClick={onDiscuss} className={GHOST_SM}>{t('agent.ketchup.btnExplain')}</button>
+        )}
+        {canDeferKetchupItem(item) && (
+          <button type="button" disabled={isBusy} onClick={onLater} className={GHOST_SM}>
+            <Clock size={12} aria-hidden="true" />{t('agent.ketchup.btnLater')}
+          </button>
+        )}
+        {!vetoDisabled && <button
           type="button"
-          disabled={isBusy || vetoDisabled}
-          aria-disabled={isBusy || vetoDisabled}
-          aria-expanded={!vetoDisabled && vetoOpen}
-          title={vetoDisabled ? t('agent.ketchup.badgeReady') : undefined}
-          onClick={vetoDisabled ? undefined : onToggleVeto}
+          disabled={isBusy}
+          aria-expanded={vetoOpen}
+          onClick={onToggleVeto}
           className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 text-xs font-semibold text-rose-600 transition hover:bg-rose-500/15 disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-rose-500/10 dark:text-rose-400"
         >
           <X size={12} aria-hidden="true" />
-          <span>{t('agent.ketchup.btnVetoTeach')}</span>
-          <kbd className="inline-flex h-4 min-w-4 items-center justify-center rounded border border-rose-500/25 bg-surface-4 px-1 font-mono text-2xs text-rose-600 dark:text-rose-400">V</kbd>
-        </button>
-        <button type="button" aria-expanded={evidenceOpen} onClick={onToggleEvidence} className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-line bg-surface-2 px-2.5 text-xs font-medium text-ink-2 transition hover:bg-surface-3 hover:text-ink">
+          <span>{t(item.sourceKind === 'veto' ? 'agent.ketchup.btnCancelPending' : 'agent.ketchup.btnVetoTeach')}</span>
+          <kbd className="hidden h-4 min-w-4 items-center justify-center rounded border border-rose-500/25 bg-surface-4 px-1 font-mono text-2xs text-rose-600 dark:text-rose-400 sm:inline-flex">V</kbd>
+        </button>}
+        {showDetails && <button type="button" aria-expanded={evidenceOpen} onClick={onToggleEvidence} className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-line bg-surface-2 px-2.5 text-xs font-medium text-ink-2 transition hover:bg-surface-3 hover:text-ink">
           <FileSearch size={12} aria-hidden="true" />
-          <span>{evidenceOpen ? t('agent.ketchup.btnHideEvidence') : t('agent.ketchup.btnShowEvidence')}</span>
-          <kbd className="inline-flex h-4 min-w-4 items-center justify-center rounded border border-line bg-surface-4 px-1 font-mono text-2xs text-ink-3">D</kbd>
-        </button>
+          <span>{evidenceOpen ? t('agent.ketchup.btnHideEvidence') : t(task ? 'agent.ketchup.btnRequest' : 'agent.ketchup.btnShowEvidence')}</span>
+          <kbd className="hidden h-4 min-w-4 items-center justify-center rounded border border-line bg-surface-4 px-1 font-mono text-2xs text-ink-3 sm:inline-flex">D</kbd>
+        </button>}
         {hasOrigin ? (
           <button type="button" onClick={onOpenOrigin} className="ml-auto inline-flex h-7 items-center gap-1 rounded-lg px-2 text-xs font-medium text-ink-3 transition hover:bg-fill-hover hover:text-ink">
             <span>{t('agent.ketchup.btnOpenOrigin')}</span>
@@ -272,18 +343,28 @@ function DecisionCard({
         </div>
       ) : null}
 
-      {evidenceOpen ? (
+      {showDetails && evidenceOpen ? (
         <div data-testid="ketchup-evidence-drawer" onClick={(e) => e.stopPropagation()} className="rounded-lg border border-line bg-surface-2 p-3 text-xs text-ink-2">
-          <div className="font-semibold text-ink">{t('agent.ketchup.evidenceHeading')}</div>
-          <pre className="mt-1.5 max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-md border border-line-soft bg-surface-3 p-2.5 font-mono text-xs leading-relaxed text-ink-2">
-            {item.evidenceDetail || item.evidenceLine || '—'}
-          </pre>
+          <div className="font-semibold text-ink">{t(task ? 'agent.ketchup.taskHeading' : 'agent.ketchup.evidenceHeading')}</div>
+          {task ? (
+            <>
+              <p className="mt-1.5">{t(action === 'repair' ? 'agent.ketchup.repairScope' : 'agent.ketchup.taskScope')}</p>
+              <details className="mt-1.5">
+                <summary className="cursor-pointer">{t('agent.ketchup.originalTask')}</summary>
+                <pre className="mt-1.5 max-h-56 overflow-auto whitespace-pre-wrap break-words">{task}</pre>
+              </details>
+            </>
+          ) : (
+            <pre className="mt-1.5 max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-md border border-line-soft bg-surface-3 p-2.5 text-xs leading-relaxed text-ink-2">
+              {item.evidenceDetail || evidence}
+            </pre>
+          )}
         </div>
       ) : null}
 
       {vetoOpen && !vetoDisabled ? (
         <div data-testid="ketchup-veto-teach" onClick={(e) => e.stopPropagation()} className="flex flex-col gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3">
-          <div className="text-xs font-semibold text-rose-600 dark:text-rose-400">{t('agent.ketchup.vetoPrompt')}</div>
+          <div className="text-xs font-semibold text-rose-600 dark:text-rose-400">{t(item.sourceKind === 'veto' ? 'agent.ketchup.cancelPrompt' : 'agent.ketchup.vetoPrompt')}</div>
           <input
             type="text" value={vetoNote} disabled={isBusy} maxLength={400}
             onChange={(e) => onNoteChange(e.target.value)}
@@ -303,7 +384,7 @@ function DecisionCard({
                       : 'border-line-strong text-ink-2 hover:border-rose-500/50 hover:text-rose-600 dark:hover:text-rose-400'
                   }`}
                 >
-                  <span>{t(REASON_KEYS[tag])}</span>
+                  <span>{t(tag === 'skip_only' && item.sourceKind === 'veto' ? 'agent.ketchup.skipVeto' : REASON_KEYS[tag])}</span>
                   {prior >= 1 ? (
                     <span className="rounded-full bg-rose-500/15 px-1.5 font-mono text-2xs font-semibold text-rose-600 dark:text-rose-400">
                       {t('agent.ketchup.vetoRepeatTag', { count: prior })}
@@ -356,12 +437,16 @@ function ShippedCard({ item, busy, onRollback, onView }: {
   item: ShippedOutcomeItem; busy: boolean; onRollback: () => void; onView: () => void;
 }) {
   const t = useT();
+  const handedOff = item.source === 'veto_executed';
+  const receipt = item.vetoKind === 'external_reply' || item.vetoKind === 'git_push_pr'
+    ? t('agent.ketchup.receiptExternal') : item.vetoKind === 'handover_workspace'
+    ? t('agent.ketchup.receiptTransfer') : t('agent.ketchup.receiptTask');
   return (
     <article data-testid="ketchup-shipped-card" className="flex flex-col gap-2 rounded-xl border border-line bg-surface-4 p-3.5 shadow-raise">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className={`${PILL_BASE} ${GREEN_TONE}`}>
           <CheckCircle2 size={11} aria-hidden="true" />
-          <span>{t('agent.ketchup.badgeVerified')}</span>
+          <span>{t(handedOff ? 'agent.ketchup.badgeHandedOff' : item.source === 'away_delivered' ? 'agent.ketchup.badgeDelivered' : 'agent.ketchup.badgeVerified')}</span>
         </span>
         {item.diffFiles !== undefined ? (
           <span className="font-mono text-xs text-ink-3 tabular-nums">
@@ -373,7 +458,15 @@ function ShippedCard({ item, busy, onRollback, onView }: {
         {item.botEmoji ? <span className="mr-1" aria-hidden="true">{item.botEmoji}</span> : null}
         {item.title}
       </div>
-      {item.summary ? <p className="line-clamp-2 text-xs leading-relaxed text-ink-2">{item.summary}</p> : null}
+      {handedOff ? (
+        <div className="text-xs leading-relaxed text-ink-2">
+          <p>{receipt}</p>
+          {item.summary && <details className="mt-1.5">
+            <summary className="cursor-pointer">{t('agent.ketchup.originalReceipt')}</summary>
+            <p className="break-words">{item.summary}</p>
+          </details>}
+        </div>
+      ) : item.summary ? <p className="line-clamp-2 text-xs leading-relaxed text-ink-2">{item.summary}</p> : null}
       <div className="mt-auto flex flex-wrap items-center justify-between gap-2 pt-1">
         {item.reviewerLabel ? (
           <span className="inline-flex items-center rounded-full border border-line bg-surface-2 px-2 py-0.5 text-2xs font-medium text-ink-2">
@@ -404,6 +497,7 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
   const authScope = useAuth(() => resolveButlerAccountScope());
   const normalizedScope = (accountScope ?? authScope).trim() || DEFAULT_LOCAL_SCOPE;
   const isCurrentAuthScope = normalizedScope === (authScope.trim() || DEFAULT_LOCAL_SCOPE);
+  const partner = useActivePartner(normalizedScope);
 
   const sidebarCollapsed = useUI((s) => s.butlerSidebarCollapsed);
   const toggleSidebar = useUI((s) => s.toggleButlerSidebarCollapsed);
@@ -434,6 +528,7 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
 
   const cognitionScope = useButlerCognition((s) => s.accountScope);
   const rawInsights = useButlerCognition((s) => s.insights);
+  const deferredUntil = useKetchupLater(s => s.byScope.get(normalizedScope));
   const liveSignals = useAgentAttention((s) => s.liveSignals);
   const readWatermarks = useAgentAttention((s) => s.readWatermarks);
   const manualUnread = useAgentAttention((s) => s.manualUnreadIds);
@@ -528,7 +623,7 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
       }
     }
 
-    if (codexScope ? codexScope === normalizedScope : isCurrentAuthScope) {
+    if (isKetchupWorkspaceScope(codexScope, normalizedScope)) {
       const seen = new Set<string>();
       const pushCodex = (tid: string, predicateText = '', stage: PredicateStageId = 'minimal_fix') => {
         const meta = codexThreads.find((th) => th.id === tid);
@@ -563,20 +658,16 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
         trustStatsByBotId: trustOk ? rawTrustStats : undefined,
         optimisticModeByBotId: trustOk ? rawOptimistic : undefined,
         vetoActions: scopedVetos, suggestions: scopedSuggestions,
-        insights: cognitionScope === normalizedScope
-          ? rawInsights.map((ins) => ({
-              ...ins,
-              ...(ins.ref ? { ref: { ...ins.ref, ...(ins.ref.actionId ? { actionId: ins.ref.actionId } : {}) } } : {}),
-              ...(ins.suggestedActions ? { suggestedActions: ins.suggestedActions } : {}),
-            }))
-          : [],
+        insights: cognitionScope === normalizedScope ? rawInsights.filter(ins => ins.status === 'unread') : [],
+        closedCardIds: isCurrentAuthScope ? closedKetchupCardIds(workCards) : undefined,
+        deferredUntil,
         awayNeedsDecision: digest.needsDecision.map((e) => ({ ...e, quickOptions: extractDecisionQuickOptions(e.detail) })),
         awayDelivered: digest.delivered, attentionItems, runningSessions, completedCards,
       }),
     };
   }, [
     isCurrentAuthScope, normalizedScope, visibleBots, trustOk, rawTrustStats, rawOptimistic, scopedVetos, scopedSuggestions,
-    cognitionScope, rawInsights, liveSignals, readWatermarks, manualUnread, acpSessions, codexScope, codexStatus,
+    cognitionScope, rawInsights, deferredUntil, liveSignals, readWatermarks, manualUnread, acpSessions, codexScope, codexStatus,
     codexActiveId, codexThreads, codexThreadStates, workCards, workEvidences, workActions, followups,
   ]);
 
@@ -633,7 +724,10 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
       if (res.ok) {
         setConfirmId((p) => (p === item.id ? null : p));
         setOpenVetoId((p) => (p === item.id ? null : p));
-        toast.success(t('agent.ketchup.toastApproved'));
+        if (res.reason === 'seeded_composer_fallback') toast.info(t('agent.ketchup.toastDraft'));
+        else if (item.sourceKind === 'veto') toast.success(t('agent.ketchup.toastApproved'));
+        else if (item.sourceKind === 'away_decision' && opts?.quickChoice) toast.success(t('agent.ketchup.toastChosen'));
+        else if (item.sourceKind === 'suggestion' || item.sourceKind === 'insight') toast.success(t('agent.ketchup.toastTask'));
       } else if (res.reason === 'irreversible_confirmation_required') {
         setConfirmId(item.id);
       } else {
@@ -641,14 +735,22 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
       }
     }), [runDecisionTask, t]);
 
+  const handleDiscuss = useCallback((item: DecisionItem) => runDecisionTask(item.id, async requestScope => {
+    const result = await prepareKetchupQuestion(requestScope, item);
+    if (!result.ok && mountedRef.current && scopeRef.current === requestScope) errorToast(result.error, t('agent.ketchup.toastActionFailed'));
+  }), [runDecisionTask, t]);
+
   const handlePrimary = useCallback((item: DecisionItem) => {
     if (item.isIrreversible) {
       setOpenVetoId((p) => (p === item.id ? null : p));
       setConfirmId((p) => (p === item.id ? null : item.id));
       return;
     }
-    void runApprove(item);
-  }, [runApprove]);
+    const action = primaryAction(item);
+    if (action === 'discuss') void handleDiscuss(item);
+    else if (action === 'origin') void runDecisionTask(item.id, accountScope => openDecisionOrigin({ accountScope, item }));
+    else void runApprove(item);
+  }, [runApprove, runDecisionTask, handleDiscuss]);
 
   const handleToggleVeto = useCallback((item: DecisionItem) => {
     if (isVetoDisabledItem(item)) return;
@@ -674,7 +776,7 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
         setBanner({ reasonTag, count });
         toast.info(t('agent.ketchup.toastEscalationReady', { reason, count }), { label: t('agent.ketchup.goToHarnessBtn'), onClick: () => useUI.getState().openButlerHarness() });
       } else {
-        toast.success(t('agent.ketchup.toastVetoed', { reason }));
+        toast.success(item.sourceKind === 'veto' ? t('agent.ketchup.toastCancelled') : t('agent.ketchup.toastVetoed', { reason }));
       }
     });
   }, [runDecisionTask, vetoNotes, t]);
@@ -711,7 +813,8 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
     try {
       const res = await requestShippedRollback({ accountScope: requestScope, item, botId: item.botId ?? effectiveBotId });
       if (!mountedRef.current || scopeRef.current !== requestScope) return;
-      if (res.ok) toast.success(t('agent.ketchup.toastRollbackQueued'));
+      if (res.ok && res.reason === 'seeded_composer_fallback') toast.info(t('agent.ketchup.toastDraft'));
+      else if (res.ok) toast.success(t('agent.ketchup.toastRollbackQueued'));
       else errorToast(res.error, t('agent.ketchup.toastActionFailed'));
     } catch {
       if (mountedRef.current && scopeRef.current === requestScope) errorToast(undefined, t('agent.ketchup.toastActionFailed'));
@@ -783,12 +886,16 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
     : t('agent.ketchup.statusReady');
   const heroHeadline = feed.decisions.length === 0
     ? (feed.running.length > 0 ? t('agent.ketchup.heroClearWithRunning', { running: feed.running.length }) : t('agent.ketchup.heroClear'))
-    : t('agent.ketchup.heroActive', { calls: feed.counts.calls + feed.counts.suggestions, vetos: feed.counts.vetos, shipped: feed.counts.shipped });
+    : [
+        feed.counts.calls && t('agent.ketchup.heroActive', { calls: feed.counts.calls }),
+        feed.counts.suggestions && t('agent.ketchup.heroSuggestions', { count: feed.counts.suggestions }),
+        feed.counts.vetos && t('agent.ketchup.heroCountdowns', { count: feed.counts.vetos }),
+      ].filter(Boolean).join(' · ');
 
   return (
-    <section data-testid="ketchup-home-surface" aria-label={t('agent.ketchup.regionAria')} className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-surface-2">
-      <header className="rcx-glass-header flex h-[52px] min-h-[52px] shrink-0 items-center justify-between gap-3 border-b border-line bg-surface-3 px-5">
-        <div className="flex min-w-0 items-center gap-2.5">
+    <section data-testid="ketchup-home-surface" aria-label={t('agent.ketchup.regionAria')} className="@container/brief flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-surface-2">
+      <header className="rcx-glass-header flex h-[52px] min-h-[52px] shrink-0 items-center justify-between gap-3 border-b border-line bg-surface-3 px-5 max-lg:pl-32 max-sm:pr-2 max-sm:pl-14 @max-[420px]/brief:justify-end">
+        <div className="flex min-w-0 items-center gap-2.5 @max-[420px]/brief:hidden">
           {sidebarCollapsed ? (
             <button type="button" onClick={toggleSidebar} title={t('butler.sidebar.expandTitle')} aria-label={t('butler.sidebar.expandAria')} className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-ink-3 transition-colors hover:bg-fill-hover hover:text-ink">
               <PanelLeft size={16} aria-hidden="true" />
@@ -802,9 +909,10 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          <button type="button" data-testid="ketchup-look-now-btn" disabled={isLooking} onClick={() => void handleLookNow()} className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-line bg-surface-4 px-2.5 text-xs font-medium text-ink transition hover:border-line-hover hover:bg-surface-2 disabled:opacity-60">
+          <PartnerChooser scope={normalizedScope} />
+          <button type="button" data-testid="ketchup-look-now-btn" title={t('agent.ketchup.lookNowBtn')} disabled={isLooking} onClick={() => void handleLookNow()} className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-line bg-surface-4 px-2.5 text-xs font-medium text-ink transition hover:border-line-hover hover:bg-surface-2 disabled:opacity-60">
             <RefreshCw size={12} className={isLooking ? 'animate-spin motion-reduce:animate-none' : undefined} aria-hidden="true" />
-            <span>{t('agent.ketchup.lookNowBtn')}</span>
+            <span className="@max-[328px]/brief:sr-only">{t('agent.ketchup.lookNowBtn')}</span>
           </button>
           <button type="button" title={t('agent.ketchup.shortcutsHintTitle')} aria-label={t('agent.ketchup.shortcutsHintTitle')} onClick={() => toast.info(t('agent.ketchup.shortcutsHintTitle'))} className="hidden h-7 items-center gap-1 rounded-lg px-2 text-xs text-ink-3 transition hover:bg-fill-hover hover:text-ink lg:inline-flex">
             {(['J', 'K', '↵', 'V', 'D'] as const).map((k) => <kbd key={k} className={KBD_CLS}>{k}</kbd>)}
@@ -816,7 +924,7 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
         <div className="mx-auto flex w-full max-w-[860px] flex-col gap-6">
           <div className="flex flex-col gap-1.5">
             <h1 className="text-xl font-semibold leading-snug tracking-tight text-ink">{heroHeadline}</h1>
-            <p className="text-xs text-ink-3">{t('agent.ketchup.heroSubline')}</p>
+            {feed.updates.length > 0 && <p className="text-xs text-ink-3">{t('agent.ketchup.heroSubline')}</p>}
           </div>
 
           {banner ? (
@@ -851,6 +959,7 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
               <div className="flex flex-col gap-2.5">
                 {feed.decisions.map((item) => (
                   <DecisionCard
+                    partner={item.botId === BUILTIN_BUTLER_BOT_ID ? partner : null}
                     key={item.id} item={item} isFocused={item.id === activeDecisionId} isBusy={busyId === item.id}
                     countdownNowMs={nowMs} evidenceOpen={Boolean(evidenceIds[item.id])} vetoOpen={openVetoId === item.id}
                     confirmOpen={confirmId === item.id} vetoNote={vetoNotes[item.id] ?? ''} priorCounts={priorCounts}
@@ -865,11 +974,59 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
                     onNoteChange={(note) => setVetoNotes((p) => ({ ...p, [item.id]: note }))}
                     onVeto={(tag) => void handleVeto(item, tag)}
                     onOpenOrigin={() => { void openDecisionOrigin({ accountScope: normalizedScope, item }).catch(() => undefined); }}
+                    onDiscuss={() => void handleDiscuss(item)}
+                    onLater={() => {
+                      useKetchupLater.getState().defer(normalizedScope, item);
+                      toast.info(t('agent.ketchup.toastLater'));
+                    }}
                   />
                 ))}
               </div>
             )}
           </section>
+
+          {feed.deferred.length > 0 && (
+            <details className="text-xs text-ink-2">
+              <summary className="cursor-pointer font-semibold">{t('agent.ketchup.sectionLater')} · {feed.deferred.length}</summary>
+              {feed.deferred.map(item => (
+                <div key={item.id} className="flex items-center justify-between gap-2 border-b border-line-soft py-2">
+                  <span className="min-w-0 break-words">{item.title}</span>
+                  <button type="button" className={`${GHOST_SM} shrink-0`} onClick={() => useKetchupLater.getState().restore(normalizedScope, ketchupDeferralKey(item))}>
+                    {t('agent.ketchup.btnReturn')}
+                  </button>
+                </div>
+              ))}
+            </details>
+          )}
+
+          {feed.updates.length > 0 && (
+            <details data-testid="ketchup-updates" className="text-xs text-ink-2">
+              <summary className="cursor-pointer font-semibold">{t('agent.ketchup.sectionUpdates')} · {feed.updates.length}</summary>
+              {feed.updates.map(item => (
+                <article key={item.id} className="flex flex-col gap-1.5 border-b border-line-soft py-3">
+                  <h3 className={`break-words font-medium ${item.riskLevel === 'high' ? 'text-warning' : 'text-ink'}`}>{item.title}</h3>
+                  {item.summary !== item.title && <p className="break-words leading-relaxed">{item.summary}</p>}
+                  <div className="flex flex-wrap items-center gap-1">
+                    {item.quickOptions?.map(choice => (
+                      <button key={choice} type="button" disabled={busyId === item.id} className={GHOST_SM}
+                        onClick={() => void runApprove(item, { quickChoice: choice })}>{choice}</button>
+                    ))}
+                    <button type="button" disabled={busyId === item.id} className={GHOST_SM} onClick={() => void handleDiscuss(item)}>{t('agent.ketchup.btnExplain')}</button>
+                    {(item.rid || item.sessionKey || item.cardId || item.linkUrl) && (
+                      <button type="button" className={GHOST_SM} onClick={() => void openDecisionOrigin({ accountScope: normalizedScope, item })}>
+                        {t('agent.ketchup.btnOpenOrigin')}
+                      </button>
+                    )}
+                    <button type="button" className={GHOST_SM} onClick={() => {
+                      if (item.insightId && resolveButlerAccountScope() === normalizedScope) {
+                        useButlerCognition.getState().markInsightFeedback(item.insightId, 'acknowledged');
+                      }
+                    }}>{t('agent.ketchup.btnRead')}</button>
+                  </div>
+                </article>
+              ))}
+            </details>
+          )}
 
           {feed.running.length > 0 ? (
             <section aria-labelledby="ketchup-running-heading" className="flex flex-col gap-2.5">

@@ -78,17 +78,20 @@ function TodoRow({ todo, onEdit }: { todo: Todo; onEdit: (t: Todo) => void }) {
       <div className="min-w-0 flex-1">
         {/* 自己写的说明是主角；没写就退回消息原文 */}
         <div
-          className={`text-sm break-words ${
+          className={`whitespace-pre-line break-words text-sm leading-relaxed ${
             todo.done ? 'text-ink-3 line-through' : 'font-medium text-ink'
           }`}
         >
           <LinkifiedText text={todo.note || todo.excerpt || todo.title || t('pages.todos.emptyContent')} renderPlain={emojify} />
         </div>
 
-        {todo.note && hasSource && (
-          <div className="mt-1 line-clamp-2 rounded-r border-l-2 border-line bg-fill-1 px-2 py-1 text-xs break-words text-ink-3">
-            <LinkifiedText text={todo.excerpt ?? t('pages.todos.emptyContent')} renderPlain={emojify} />
-          </div>
+        {todo.note && hasSource && todo.excerpt?.trim() && todo.note.trim() !== todo.excerpt.trim() && (
+          <details className="mt-1 text-xs text-ink-3">
+            <summary className="w-fit cursor-pointer hover:text-ink">{t('pages.todos.originalMessage')}</summary>
+            <div className="mt-1 whitespace-pre-line break-words rounded-r border-l-2 border-line bg-fill-1 px-2 py-1">
+              <LinkifiedText text={todo.excerpt ?? t('pages.todos.emptyContent')} renderPlain={emojify} />
+            </div>
+          </details>
         )}
 
         <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-ink-3">

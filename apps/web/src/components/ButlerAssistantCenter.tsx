@@ -61,6 +61,7 @@ import { useAcpAgents } from '../stores/acpAgents';
 import { useButlerCognition } from '../stores/butlerCognition';
 import { isMemoryCurrent, isMemoryInWorkspace, useButlerMemory, validateMemoryNoSecrets } from '../stores/butlerMemory';
 import { useButlerSkills } from '../stores/butlerSkills';
+import { useCalendar } from '../stores/calendar';
 import { useChat } from '../stores/chat';
 import { useRoutines } from '../stores/routines';
 import { useTodos } from '../stores/todos';
@@ -150,6 +151,10 @@ export default function ButlerAssistantCenter() {
   const butlerWorkspaceRoot = useCodexWorkspace((state) => state.butlerWorkspaceRoot);
   const defaultWorkspaceRoot = useCodexWorkspace((state) => state.defaultWorkspaceRoot);
   const hydrateLedger = useWorkLedger((state) => state.hydrate);
+  const ledgerCards = useWorkLedger((state) => state.cards);
+  const ledgerSessions = useWorkLedger((state) => state.sessions);
+  const todos = useTodos((state) => state.todos);
+  const events = useCalendar((state) => state.events);
   const ledgerActions = useWorkLedger((state) => state.actions);
   const transitionDispatchAction = useWorkLedger((state) => state.transitionDispatchAction);
 
@@ -244,7 +249,8 @@ export default function ButlerAssistantCenter() {
   const snapshot = useMemo(() => {
     void refreshTick;
     return generatePersonalAssistantBrief(briefKind, new Date(), effectiveWorkspace);
-  }, [briefKind, effectiveWorkspace, refreshTick, memories, memoryPaused]);
+  }, [briefKind, locale, effectiveWorkspace, refreshTick, memories, memoryPaused, accountScope,
+    todos, events, ledgerCards, ledgerSessions, acpSessionsMap]);
 
   const filteredMemories = useMemo(() => {
     const q = memoryQuery.trim().toLowerCase();
@@ -721,7 +727,7 @@ export default function ButlerAssistantCenter() {
                   type="button"
                   onClick={() =>
                     askButlerAbout(
-                      `Inspect dirty working tree changes on branch ${gitInspect.branch || 'HEAD'} (${gitInspect.dirtyFiles.length} changed files) and summarize risks.`,
+                      t('agent.assistant.ask.git', { branch: gitInspect.branch || 'HEAD', count: gitInspect.dirtyFiles.length }),
                       t('butler.assistant.watcherGitTitle'),
                     )
                   }
@@ -778,7 +784,7 @@ export default function ButlerAssistantCenter() {
                               type="button"
                               onClick={() =>
                                 askButlerAbout(
-                                  `Help advance focus item "${item.title}" (${item.reason}) and propose the next concrete step.`,
+                                  t('agent.assistant.ask.focus', { title: item.title, reason: item.reason }),
                                   item.title,
                                 )
                               }
@@ -839,7 +845,9 @@ export default function ButlerAssistantCenter() {
                                 type="button"
                                 onClick={() =>
                                   askButlerAbout(
-                                    `Draft a concise status follow-up with ${c.person} regarding "${c.title}"${c.due ? ` (due ${c.due})` : ''}.`,
+                                    t(c.direction === 'committed_to' ? 'agent.assistant.ask.commitment' : 'agent.assistant.ask.waiting', {
+                                      person: c.person, title: c.title, duePart: c.due ? t('agent.assistant.md.duePart', { due: c.due }) : '',
+                                    }),
                                     c.title,
                                   )
                                 }
@@ -860,6 +868,7 @@ export default function ButlerAssistantCenter() {
                       <span>{t('butler.assistant.actionItemsTitle')}</span>
                     </h2>
                     <ul className="space-y-2 text-xs text-ink-2">
+                      {snapshot.actionItems.length === 0 && <li>{t('agent.assistant.action.steady')}</li>}
                       {snapshot.actionItems.map((act, idx) => (
                         <li
                           key={idx}
@@ -884,7 +893,7 @@ export default function ButlerAssistantCenter() {
                             </button>
                             <button
                               type="button"
-                              onClick={() => askButlerAbout(`Execute action item: ${act}`, act.slice(0, 48))}
+                              onClick={() => askButlerAbout(t('agent.assistant.ask.action', { item: act }), act.slice(0, 48))}
                               title={t('butler.assistant.askButlerItem')}
                               className="rounded border border-primary/30 bg-primary/10 px-1.5 py-0.5 text-xs text-primary transition hover:bg-primary/20"
                             >

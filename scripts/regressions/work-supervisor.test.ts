@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { t } from '../../apps/web/src/i18n';
 import {
   actionStopReason,
   createMessageWatermarks,
@@ -33,7 +34,7 @@ test('旧版本、无版本、暂停、撤销、截止、普通待办均不能�
   assert.match(actionStopReason(card('work-1', { revokedAt: 11 }), action(), 20)!, /撤销/);
   assert.match(actionStopReason(card('work-1', { deadlineAt: 20 }), action(), 20)!, /截止/);
   assert.match(actionStopReason(card('work-1', { requirementsVersion: 0 }), action(), 20)!, /未纳入/);
-  assert.match(actionStopReason(card(), action({ state: 'verifying_delivery' }), 20)!, /待派发/);
+  assert.equal(actionStopReason(card(), action({ state: 'verifying_delivery' }), 20), t('agent.workSup.notPrepared'));
 });
 
 test('收件水位：首次历史只建基线，重启补偿新事件、同毫秒事件且重复不重投', async () => {
@@ -157,6 +158,23 @@ test('无变化保持静默，已解决后再次出现的需人状态会重新�
   h.current.cards[0].state.waitState = 'waiting_input';
   await h.supervisor.tick();
   assert.equal(h.notified.length, 2);
+});
+
+test('提醒说清要批准的操作，不把操作参数或状态码推到桌面', async () => {
+  for (const [actionKind, expected] of [
+    ['rc_report', /发送.*汇报/], ['ado_comment', /评论/], ['ado_state_write', /状态/],
+    ['session_prompt', /对话/], ['session_interrupt', /停止|中断/],
+  ] as const) {
+    const state = snapshot();
+    state.actions = [action({ state: 'awaiting_approval', actionKind, specJson: '{"specText":"sensitive task"}' })];
+    const h = supervisorHarness(state);
+    await h.supervisor.tick();
+    await h.supervisor.tick();
+    assert.equal(h.notified.length, 1);
+    assert.match(h.notified[0], expected);
+    assert.doesNotMatch(h.notified[0], /待确认动作|sensitive|session_|rc_report|ado_/);
+    assert.deepEqual(h.dispatched, []);
+  }
 });
 
 test('等待复查和依赖完成唤醒只生成同身份的一次检查，未纳入待办不执行', async () => {

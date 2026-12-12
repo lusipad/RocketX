@@ -1,4 +1,5 @@
-import { t } from '../i18n';
+import { getLocale, t } from '../i18n';
+import { containsAnySecret } from '../lib/botLookAround';
 import type {
   ButlerMemoryEntry,
   NativeWorkCard,
@@ -10,6 +11,7 @@ import type { AcpManagedSessionState } from '../stores/acpAgents';
 import { useButlerMemory } from '../stores/butlerMemory';
 import { useWorkLedger } from '../stores/workLedger';
 import { publishWorkReport } from './externalWorkActions';
+import { acceptanceFacts } from './workPatrolFacts';
 import type { NativeDispatchActionRecord } from '../platform/desktopCommands';
 
 export type WorkflowReportStatus =
@@ -99,18 +101,24 @@ function computeStatus(input: BuildWorkflowReportInput): {
   if (card?.state.waitState === 'blocked') {
     return { status: 'blocked', statusLabel: t('agent.report.status.blocked') };
   }
-  if (
-    card?.state.waitState === 'waiting_input' ||
-    card?.state.waitState === 'waiting_approval' ||
-    card?.state.waitState === 'waiting_external'
-  ) {
-    return { status: 'waiting', statusLabel: t('agent.report.status.waiting') };
+  if (card?.state.waitState && card.state.waitState !== 'none') {
+    const labels = {
+      waiting_input: 'agent.report.status.waiting',
+      waiting_approval: 'agent.report.status.waitingApproval',
+      waiting_external: 'agent.report.status.waitingExternal',
+      paused: 'agent.report.status.paused',
+      canceled: 'agent.report.status.canceled',
+    } as const;
+    return { status: 'waiting', statusLabel: t(labels[card.state.waitState]) };
   }
-  if (card?.state.stage === 'done') {
+  if (card?.done || card?.state.stage === 'done') {
     return { status: 'completed', statusLabel: t('agent.report.status.completed') };
   }
   if (card?.state.stage === 'verifying') {
     return { status: 'verifying', statusLabel: t('agent.report.status.verifying') };
+  }
+  if (card?.state.stage === 'ready' || card?.state.stage === 'triage') {
+    return { status: 'in_progress', statusLabel: t('agent.report.status.notStarted') };
   }
   if (
     acpSession &&
@@ -121,6 +129,37 @@ function computeStatus(input: BuildWorkflowReportInput): {
     return { status: 'completed', statusLabel: t('agent.report.status.turnCompleted') };
   }
   return { status: 'in_progress', statusLabel: t('agent.report.status.inProgress') };
+}
+
+function sentences(parts: Array<string | null | undefined>): string {
+  const end = t('agent.report.summaryEnd');
+  return [...new Set(parts.map(s => s?.trim() ?? '').filter(Boolean))]
+    .map(s => /[。！？.!?…]$/u.test(s) ? s : s + end)
+    .join(getLocale() === 'en-US' ? ' ' : '');
+}
+
+/** The report, progress query and away digest use the same current-version checks. */
+export function describeWorkCard(card: NativeWorkCard, evidence: NativeWorkEvidence[], approval = false): string {
+  const { waitState, waitReason, nextStep, stage } = card.state;
+  const label = computeStatus({ card }).statusLabel;
+  const reason = waitReason === waitState ? null : waitReason;
+  if (waitState === 'paused' || waitState === 'canceled') return sentences([label, reason]);
+  const done = card.done || stage === 'done';
+  const needsApproval = !done && (approval || waitState === 'waiting_approval');
+  const parts = [needsApproval ? t('agent.report.status.waitingApproval') : label];
+  if (!done && reason?.trim()) parts.push(reason);
+  if (!done && nextStep?.trim() && nextStep.trim() !== reason?.trim() && (waitState !== 'waiting_input' || !reason)) {
+    parts.push(needsApproval ? t('agent.report.summaryNext', { step: nextStep.trim() }) : nextStep);
+  }
+  if (!needsApproval && waitState !== 'waiting_input' && card.state.acceptance.length) {
+    const checks = acceptanceFacts(card, evidence);
+    const failed = checks.find(c => c.status === 'failed');
+    const missing = checks.find(c => c.status === 'missing');
+    if (failed) parts.push(t('agent.report.summaryFailed', { check: failed.criterion }));
+    else if (missing && (!nextStep?.trim() || done)) parts.push(t('agent.report.summaryMissing', { check: missing.criterion }));
+    else if (stage === 'verifying' && checks.length && !missing) parts.push(t('agent.report.summaryChecked'));
+  }
+  return sentences(parts);
 }
 
 export function buildWorkflowExecutionReport(
@@ -238,22 +277,19 @@ export function buildWorkflowExecutionReport(
   }
 
   const nextActions: string[] = [];
-  if (acp && acp.pendingPermissions.length > 0) {
+  const stopped = card?.state.waitState === 'paused' || card?.state.waitState === 'canceled';
+  if (acp?.pendingPermissions.length || card?.state.waitState === 'waiting_approval') {
     nextActions.push(t('agent.report.nextHandlePerms'));
-  }
-  if (card?.state.nextStep?.trim()) {
+  } else if (card?.state.waitState === 'waiting_input') {
+    nextActions.push(t('agent.report.nextReply'));
+  } else if (!stopped && status !== 'completed' && card?.state.nextStep?.trim()) {
     nextActions.push(card.state.nextStep.trim());
   }
-  const validEvCount = evidences.filter((e) => e.kind !== 'agent_report' && e.passed && !e.stale).length;
-  if (card && card.state.stage !== 'done' && validEvCount === 0) {
-    nextActions.push(t('agent.report.nextVerify'));
-  }
-  if (nextActions.length === 0) {
-    nextActions.push(
-      status === 'completed'
-        ? t('agent.report.nextArchive')
-        : t('agent.report.nextFollowUp'),
-    );
+  if (!stopped && !nextActions.length && status !== 'completed') {
+    if (card?.state.waitState === 'waiting_external') nextActions.push(t('agent.report.nextWait'));
+    else if (status === 'blocked' || status === 'failed') nextActions.push(t('agent.report.nextUnblock'));
+    else if (card?.state.acceptance.length) nextActions.push(t('agent.report.nextVerify'));
+    else nextActions.push(t('agent.report.nextFollowUp'));
   }
 
   const lastAssistantText = acp
@@ -263,22 +299,22 @@ export function buildWorkflowExecutionReport(
         ?.text.trim()
     : undefined;
 
-  const summaryParts: string[] = [
-    t('agent.report.summaryStatus', { title, status: statusLabel }),
-  ];
+  const waiting = acp?.pendingPermissions[0]?.toolCall?.title?.trim();
+  const useCard = card && !acp?.pendingPermissions.length && acp?.status !== 'error';
+  const summaryParts = [t('agent.report.summaryStatus', {
+    title, status: useCard ? describeWorkCard(card, rawEvidences) : statusLabel,
+  })];
+  if (waiting && !containsAnySecret(waiting)) {
+    summaryParts.push(t('agent.report.summaryPermission', { operation: waiting.slice(0, 120) }));
+  }
   if (progressPercent !== null) {
     summaryParts.push(t('agent.report.summaryProgress', { completed: completedPlanCount, total: planBreakdown.length, percent: progressPercent }));
-  } else if (planBreakdown.length > 0) {
-    summaryParts.push(t('agent.report.summaryCriteria', { count: planBreakdown.length }));
   }
-  if (evidences.length > 0) {
-    summaryParts.push(t('agent.report.summaryValidEv', { count: validEvCount }));
-  }
-  if (lastAssistantText) {
+  if (lastAssistantText && !card && !['failed', 'waiting'].includes(status)) {
     const brief = lastAssistantText.replace(/\s+/g, ' ').slice(0, 140);
-    summaryParts.push(t('agent.report.summaryConclusion', { brief: `${brief}${lastAssistantText.length > 140 ? '…' : ''}` }));
+    summaryParts.push(`${brief}${lastAssistantText.length > 140 ? '…' : ''}`);
   }
-  const summary = `${summaryParts.join(t('agent.report.summaryJoin'))}${t('agent.report.summaryEnd')}`;
+  const summary = sentences(summaryParts);
 
   const workspaceRoot =
     acp?.workspaceRoot ?? ledgerSessions[0]?.workspaceRoot ?? null;
@@ -333,9 +369,7 @@ export function buildWorkflowExecutionReport(
     ...(risksAndBlockers.length > 0
       ? risksAndBlockers.map((r) => `- ${r}`)
       : [t('agent.report.md.risksEmpty')]),
-    '',
-    t('agent.report.md.nextSection'),
-    ...nextActions.map((act) => `- ${act}`),
+    ...(nextActions.length ? ['', t('agent.report.md.nextSection'), ...nextActions.map(act => `- ${act}`)] : []),
   ];
 
   const markdown = mdLines.join('\n');

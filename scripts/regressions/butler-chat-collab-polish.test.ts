@@ -20,6 +20,31 @@ import { useButlerRoomBindings } from '../../apps/web/src/stores/butlerRoomBindi
 import { useButlerSkills } from '../../apps/web/src/stores/butlerSkills';
 import { useChat } from '../../apps/web/src/stores/chat';
 import { useCodexWorkspace } from '../../apps/web/src/stores/codexWorkspace';
+import { butlerNotificationBody } from '../../apps/web/src/lib/notify';
+
+test('转给用户的任务和跟进提醒保留原问题，不直接展示内部状态', () => {
+  const report = formatSharePayloadForChat({
+    kind: 'work_card', cardId: 'abc', title: '验收方案', stage: 'in_progress', waitState: 'waiting_input',
+    nextStep: '要先测 Windows 还是手机？',
+  });
+  assert.match(report, /等待补充/);
+  assert.match(report, /要先测 Windows 还是手机？/);
+  assert.doesNotMatch(report, /in_progress|waiting_input/);
+  const reminder = formatSharePayloadForChat({
+    kind: 'watchpoint', watchpointId: 'private-id', conditionKind: 'watchpoint_fired', reason: '客户回复了', expiresAt: 0,
+  });
+  assert.match(reminder, /客户回复了/);
+  assert.doesNotMatch(reminder, /watchpoint_fired|private-id|盯梢/);
+});
+
+test('桌面提醒保留首句和期限，不把工具数据、长错误或代码块当作正文', () => {
+  assert.equal(butlerNotificationBody('**请在 14:00 前选择时间。** [客户原话](https://example.com)'), '请在 14:00 前选择时间。 客户原话');
+  assert.equal(butlerNotificationBody('[交付群] 请确认时间'), '[交付群] 请确认时间');
+  assert.doesNotMatch(butlerNotificationBody('{"sessionKey":"internal-id"}'), /internal-id/);
+  assert.doesNotMatch(butlerNotificationBody('```json\n{"sessionKey":"internal-id"}\n```'), /internal-id/);
+  assert.doesNotMatch(butlerNotificationBody('TypeError: private failure', true), /TypeError|private failure/);
+  assert.match(butlerNotificationBody('这是一段文字。'.repeat(40)), /…$/);
+});
 
 function installMemoryStorage(): void {
   const store = new Map<string, string>();
@@ -210,6 +235,7 @@ test('子 Agent 与盯梢绑定群话题自动播报进度/待拍板，且群友
     assert.equal(sentMessages[0].rid, 'room-eng');
     assert.equal(sentMessages[0].tmid, 'thread-root-99');
     assert.ok(sentMessages[0].text.includes('git push origin main'));
+    assert.doesNotMatch(sentMessages[0].text, /waiting_approval/);
 
     // Teammate replies inside the bound thread -> becomes high-salience bound_room_reply observation
     useChat.setState({

@@ -69,6 +69,9 @@ import { useWorkLedger } from '../stores/workLedger';
 import { buildSkillExecutionPrompt, useButlerSkills } from '../stores/butlerSkills';
 import { useAuth } from '../stores/auth';
 import { useBotProfiles } from '../stores/botProfiles';
+import { BUILTIN_BUTLER_BOT_ID } from '../lib/botProfiles';
+import { useActivePartner } from '../stores/partners';
+import PartnerAvatar from './PartnerAvatar';
 import { useButlerCognition } from '../stores/butlerCognition';
 import { resolveButlerAccountScope, useButlerMemory, type ButlerMemoryEntry } from '../stores/butlerMemory';
 import KetchupConversationBanner from './KetchupConversationBanner';
@@ -474,6 +477,13 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
   const memoryPaused = useButlerMemory((state) => state.memoryPaused);
   const botAccountScope = useAuth(() => resolveButlerAccountScope());
   const activeBotId = useBotProfiles((state) => state.activeBotId);
+  const partner = useActivePartner(botAccountScope);
+  const isChief = useCodexWorkspace(state => {
+    const thread = activeThreadId ? state.threadStates[activeThreadId] : null;
+    if (thread?.backgroundWorker) return false;
+    if (thread?.ownerBotId) return thread.ownerBotId === BUILTIN_BUTLER_BOT_ID;
+    return activeBotId === BUILTIN_BUTLER_BOT_ID && workspaceRoot === butlerWorkspaceRoot;
+  });
   const [recalledMemories, setRecalledMemories] = useState<ButlerMemoryEntry[]>([]);
   const [recalledExpanded, setRecalledExpanded] = useState(false);
   const [memoryCandidate, setMemoryCandidate] = useState<MemoryCandidate | null>(null);
@@ -1122,6 +1132,9 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
                 <PanelLeft size={16} />
               </button>
             ) : null}
+            {isChief && partner && (
+              <span title={partner.name} className="inline-flex shrink-0"><PartnerAvatar avatar={partner.avatar} size={26} variant={partner.style} /></span>
+            )}
             <h2 className="text-sm font-semibold text-ink truncate">{title}</h2>
             {workspaceRoot && !splitStageActive ? (
               <span

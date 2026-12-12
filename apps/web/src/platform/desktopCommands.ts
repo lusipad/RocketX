@@ -1088,6 +1088,10 @@ export async function resolveBundledPstackEntry(): Promise<{ path: string; disab
   return invoke('resolve_bundled_pstack_entry');
 }
 
+export async function resolvePartnerPack(id: string): Promise<string> {
+  return invoke('resolve_partner_pack', { id });
+}
+
 export async function writePiConfig(input: PiConfigWriteInput): Promise<PiConfigView> {
   return invoke<PiConfigView>('pi_config_write', { input });
 }

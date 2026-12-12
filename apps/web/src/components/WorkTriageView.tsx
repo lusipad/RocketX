@@ -382,10 +382,15 @@ export default function WorkTriageView({
                       </div>
 
                       <h3 className="text-sm font-medium text-ink">{item.title}</h3>
-                      {item.subtitle && (
+                      {item.reason && <p className="text-xs text-ink-2">{item.reason}</p>}
+                      {item.subtitle && (item.remoteCandidate?.failedCheckNames.length ? (
+                        <details className="break-words text-xs text-ink-3">
+                          <summary className="cursor-pointer">{t('agent.workPanel.draft.showChecks')}</summary>
+                          {item.subtitle}
+                        </details>
+                      ) : (
                         <p className="line-clamp-1 text-xs text-ink-3">{item.subtitle}</p>
-                      )}
-                      <p className="text-xs text-ink-2">{item.reason}</p>
+                      ))}
                     </div>
 
                     <div className="flex shrink-0 flex-wrap items-center gap-1.5">
@@ -479,7 +484,9 @@ export default function WorkTriageView({
                           className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-surface-3 px-2.5 text-xs text-ink-2 transition hover:bg-fill-hover hover:text-ink disabled:opacity-50"
                         >
                           <GitPullRequest size={12} aria-hidden="true" />
-                          <span>{t('agent.workPanel.triage.aiInspectBtn')}</span>
+                          <span>{item.remoteCandidate.provider === 'github' && item.remoteCandidate.kind === 'pr' && item.anomaly === 'ci_failed'
+                            ? t('agent.workPanel.triage.fixChecksBtn')
+                            : t('agent.workPanel.triage.aiInspectBtn')}</span>
                         </button>
                       )}
 

@@ -4,6 +4,7 @@ import type { ButlerMemoryEntry, ButlerSkillApprovalPolicy, ButlerSkillEntry } f
 import { useAcpAgents } from '../stores/acpAgents';
 import {
   isMemoryCurrent,
+  resolveButlerAccountScope,
   useButlerMemory,
   validateMemoryNoSecrets,
 } from '../stores/butlerMemory';
@@ -77,6 +78,7 @@ export interface DreamInsightFeedbackItem {
 export interface ExecuteDreamCycleInput {
   now?: number;
   trigger?: 'auto' | 'manual';
+  assertCurrent?: () => void;
   runner: (input: { workspaceRoot: string; text: string; name: string }) => Promise<{ text: string; threadId?: string }>;
   observations: readonly DreamObservationSummary[];
   insights: readonly DreamInsightFeedbackItem[];
@@ -208,7 +210,7 @@ function memoryScore(entry: ButlerMemoryEntry): number {
 }
 
 export async function consolidateDuplicateMemories(
-  options: { maxLossRatio?: number } = {},
+  options: { maxLossRatio?: number; assertCurrent?: () => void } = {},
 ): Promise<number> {
   const memState = useButlerMemory.getState();
   const active = memState.memories.filter(
@@ -268,6 +270,7 @@ export async function consolidateDuplicateMemories(
           }
         }
         await memState.expireMemory(candidate.id).catch(() => undefined);
+        options.assertCurrent?.();
         expiredIds.add(candidate.id);
         consolidated += 1;
       }
@@ -276,6 +279,7 @@ export async function consolidateDuplicateMemories(
         await memState
           .correctMemory(keeper.id, { tags: [...mergedTags].slice(0, 10) })
           .catch(() => undefined);
+        options.assertCurrent?.();
       }
     }
   }
@@ -286,6 +290,7 @@ export async function consolidateDuplicateMemories(
 export async function calibrateAttentionPreferences(
   insights: readonly DreamInsightFeedbackItem[],
   now: number = Date.now(),
+  assertCurrent?: () => void,
 ): Promise<number> {
   const memState = useButlerMemory.getState();
   if (memState.memoryPaused) return 0;
@@ -304,6 +309,7 @@ export async function calibrateAttentionPreferences(
   const dateStr = formatLocalDateKey(now);
   for (const [kind, titles] of byKind.entries()) {
     if (titles.length < 2) continue;
+    assertCurrent?.();
     const title = t('agent.dream.calibrationTitle', { kind });
     const content = t('agent.dream.calibrationContent', {
       kind,
@@ -326,6 +332,7 @@ export async function calibrateAttentionPreferences(
     } else {
       await memState
         .upsertMemory({
+          accountScope: memState.accountScope,
           category: 'preference',
           title,
           content,
@@ -390,8 +397,11 @@ export async function executeButlerDreamCycle(
   const now = options.now ?? Date.now();
   const trigger = options.trigger ?? 'manual';
 
-  await useButlerMemory.getState().hydrate().catch(() => undefined);
+  const scope = resolveButlerAccountScope();
+  await useButlerMemory.getState().hydrate({ accountScope: scope }).catch(() => undefined);
+  options.assertCurrent?.();
   await useButlerSkills.getState().hydrate().catch(() => undefined);
+  options.assertCurrent?.();
 
   const memBeforeMap = new Map<string, ButlerMemoryEntry>(
     useButlerMemory.getState().memories
@@ -411,18 +421,22 @@ export async function executeButlerDreamCycle(
   );
 
   // Stage 1: Deterministic local hygiene (deduplicate memories, calibrate attention, distill work triage preferences, prune watchpoints)
-  const memoriesConsolidated = await consolidateDuplicateMemories();
-  const calibratedCount = await calibrateAttentionPreferences(options.insights, now);
-  const workTriageDistilledCount = await distillWorkEpisodicToLongTermMemory(
-    useButlerMemory.getState().accountScope,
-  );
+  const memoriesConsolidated = await consolidateDuplicateMemories({ assertCurrent: options.assertCurrent });
+  options.assertCurrent?.();
+  const calibratedCount = await calibrateAttentionPreferences(options.insights, now, options.assertCurrent);
+  options.assertCurrent?.();
+  const workTriageDistilledCount = useWorkPanelView.getState().scope === scope
+    ? await distillWorkEpisodicToLongTermMemory(scope)
+    : 0;
+  options.assertCurrent?.();
   const watchpointsPruned = options.pruneExpiredWatchpoints(now);
 
   const recentWindow = now - 24 * 60 * 60_000;
   const recentEpisodes = options.observations.filter((o) => o.at >= recentWindow);
-  const recentWorkDecisions = useWorkPanelView
-    .getState()
-    .episodicMemory.filter((rec) => rec.createdAt >= recentWindow);
+  const panel = useWorkPanelView.getState();
+  const recentWorkDecisions = panel.scope === scope
+    ? panel.episodicMemory.filter((rec) => rec.createdAt >= recentWindow)
+    : [];
   const workDecisionsSummary = recentWorkDecisions.slice(0, 15).map((rec) => {
     const scopePart = rec.projectOrRepo ? ` (${rec.projectOrRepo})` : '';
     const linkPart = rec.linkedCardTitle ? ` -> "${rec.linkedCardTitle}"` : '';
@@ -447,7 +461,7 @@ export async function executeButlerDreamCycle(
     .slice(0, 12)
     .map((c) => `- Card "${c.title}" stage=${c.state.stage} wait=${c.state.waitState}`);
   const acpErrorsSummary = Object.values(useAcpAgents.getState().sessions)
-    .filter((s) => s.status === 'error' && s.error)
+    .filter((s) => (!s.accountScope || s.accountScope === scope) && s.status === 'error' && s.error)
     .map((s) => `- ACP error (${s.agentName}): ${s.error}`);
 
   // Stage 2: Reflective LLM consolidation & skill evolution (best-effort)
@@ -487,6 +501,7 @@ export async function executeButlerDreamCycle(
     }
   }
 
+  options.assertCurrent?.();
   // Post-cycle safety guard: restore any protected owner rule or excess retirements above TIDY_UP_OPS_MAX_LOSS.
   const allAfterScope = useButlerMemory.getState().memories.filter(
     (m) => m.accountScope === useButlerMemory.getState().accountScope,
@@ -511,11 +526,13 @@ export async function executeButlerDreamCycle(
     const restoreIds = [...plan.skippedProtectedIds, ...plan.skippedCapIds];
     const memStore = useButlerMemory.getState();
     for (const restoreId of restoreIds) {
+      options.assertCurrent?.();
       const prev = memBeforeMap.get(restoreId);
       if (!prev) continue;
       await memStore
         .upsertMemory({
           id: prev.id,
+          accountScope: prev.accountScope,
           category: prev.category,
           title: prev.title,
           content: prev.content,

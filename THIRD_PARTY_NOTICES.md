@@ -42,6 +42,20 @@ The desktop application uses Tauri and Rust crates including Serde, BLAKE3, Ed25
 
 Tauri and most listed Rust ecosystem components use MIT, Apache-2.0, or dual MIT/Apache-2.0 terms. Consumers who redistribute desktop binaries must audit the complete locked dependency graph for their target platform rather than relying only on this summary.
 
+### Bundled partner methods
+
+Each archive in [partner-packs](apps/desktop/src-tauri/resources/partner-packs/) includes the upstream MIT `LICENSE` and the original skill directories listed in the [catalog](apps/desktop/src-tauri/resources/partner-packs/catalog.json). The catalog pins Git commits and archive SHA-256 digests. The bundled material is read-only reference material. External runtimes and services mentioned by the authors may require separate setup and permissions.
+
+| Upstream project and revision | Author | Selection |
+| --- | --- | --- |
+| [Skills for Real Engineers](https://github.com/mattpocock/skills/tree/26fa27ad68141638ee4bc87a99b37dbca79a13da) | Matt Pocock | 27 engineering and productivity skills from plugin 1.3.2 |
+| [gstack](https://github.com/garrytan/gstack/tree/df6120112a44bd54707c3e0b8444c4b93e6b4c53) | Garry Tan | Core 10 skills and supporting documents. The archive also contains the upstream `NOTICE.md` and `licenses/` for MIT and Apache-2.0 material. |
+| [Superpowers](https://github.com/obra/superpowers/tree/22f0b463e7a5e579904dd6211a520321035526f7) | Jesse Vincent | 15 skills |
+| [PM Skills](https://github.com/phuryn/pm-skills/tree/9af7bfd0bc47fdad43c2eaa7a43cd13918e7aaef) | Pawel Huryn | 72 skills and their command references |
+| [baoyu-skills](https://github.com/JimLiu/baoyu-skills/tree/bf1ff076e25f8da4a339eb1c8cf03361fea5ea4c) | Jim Liu | 10 content, translation and illustration skills |
+
+Maintainers can rebuild the archives from public GitHub sources with `python3 scripts/prepare-partner-packs.py` and check them offline with `node --import tsx --test scripts/regressions/partner-packs.test.ts`.
+
 ### Bundled Codex Skill
 
 RocketX desktop redistributes the `azure-devops-server` Codex Skill from

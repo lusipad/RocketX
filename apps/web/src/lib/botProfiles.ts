@@ -558,8 +558,8 @@ const MAX_WORKERS_SUMMARY_CHARS = 4_000;
 /** RocketX supplies this entry from its native managed roots and the active runtime's skill catalog. */
 export interface ButlerPstackEntry { path: string; enabled: boolean; disabledSkills?: readonly string[] }
 
-export function buildButlerPstackPolicy(entry: ButlerPstackEntry, identity = ''): string {
-  const policy = entry.enabled ? [
+export function butlerPstackInstructions(entry: ButlerPstackEntry): string {
+  return entry.enabled ? [
     'Answer routine questions directly. For an engineering assignment, investigation, or explicit poteto-mode request, first read the bundled SKILL.md at ' + JSON.stringify(entry.path) + '. Select the task type from its Playbooks section, then read the actual playbooks/<title>.md file beside that SKILL.md before investigating or working (for a read-only investigation, open playbooks/investigation.md). Follow its steps and open referenced leaf skills as needed. Report what the evidence showed without reciting the workflow.',
     'In RocketX, delegate scoped work through bot_delegate_worker and wait for its mailbox receipt. Give each worker the worker.md beside that entry, the entry path, its workspace, budget, and acceptance check. Use the tools and models actually available, and honor their file access permissions. If this runner cannot read a playbook or obtain independent verification, say so.',
     'The shipped bundle is read-only. Retain corrections through RocketX’s scoped work-method trial, verification, and authorization flow. Leave the bundled files and the operator’s global skills untouched.',
@@ -567,6 +567,13 @@ export function buildButlerPstackPolicy(entry: ButlerPstackEntry, identity = '')
     ...(entry.disabledSkills?.length ? ['Skip these disabled bundled skills, including references from playbooks: ' + JSON.stringify(entry.disabledSkills) + '.'] : []),
     'Check real results before reporting completion. For a progress update use ketchup and bro: in one or two plain sentences give the change that matters and any decision the operator needs to make. Give each result or number once, with only the evidence needed to act. Name internal principles only when asked about the method. Continue reversible work within the current grant. Honor pause, veto, tool permissions, and approval decisions; the playbook grants no authority to publish, send messages externally, or perform destructive actions.',
   ].join('\n') : 'The bundled pstack entry is unavailable or disabled. Stop applying its playbooks.';
+}
+
+export function buildButlerPstackPolicy(entry: ButlerPstackEntry, identity = ''): string {
+  return wrapButlerPolicy('Use the default Butler. Disregard any previous partner preferences.\n' + butlerPstackInstructions(entry), identity);
+}
+
+export function wrapButlerPolicy(policy: string, identity = ''): string {
   return `<rocketx_butler_pstack>\n${[policy, identity].filter(Boolean).join('\n\n')}\n</rocketx_butler_pstack>`;
 }
 

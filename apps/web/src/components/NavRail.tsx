@@ -29,6 +29,7 @@ import { useAuth } from '../stores/auth';
 import { useCommandUi } from '../stores/commandUi';
 import { useChat } from '../stores/chat';
 import { normalizeSuggestionTitleKey } from '../lib/botLookAround';
+import { closedKetchupCardIds, ketchupDeferralKey } from '../lib/ketchupFeed';
 import { hasAiParticipantDrag, hasButlerShareDrag } from '../lib/butlerChatBridge';
 import { isOverdue, todayKey, useTodos } from '../stores/todos';
 import { useCalendar, eventsForDate, isEventDone } from '../stores/calendar';
@@ -40,6 +41,7 @@ import { useBotLookAround } from '../stores/botLookAround';
 import { useBotTrust } from '../stores/botTrust';
 import { useButlerCognition } from '../stores/butlerCognition';
 import { resolveButlerAccountScope } from '../stores/butlerMemory';
+import { useKetchupLater } from '../stores/ketchupLater';
 import { countsTowardUnread, totalUnread } from '../lib/unread';
 import { kernelRegistry, useKernelContributions } from '../kernel/registry';
 import Avatar from './Avatar';
@@ -208,12 +210,16 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
   const vetoActions = useBotTrust((s) => s.vetoActions);
   const cognitionScope = useButlerCognition((s) => s.accountScope);
   const cognitionInsights = useButlerCognition((s) => s.insights);
+  const deferredUntil = useKetchupLater(s => s.byScope.get(butlerAccountScope));
 
   useEffect(() => {
     hydrateLookAround(butlerAccountScope);
   }, [butlerAccountScope, hydrateLookAround]);
 
   const { butlerProactiveCount, butlerPendingVetoCount } = useMemo(() => {
+    const closed = closedKetchupCardIds(workCards);
+    const hidden = (id: string, createdAt: number, cardId?: string) =>
+      (cardId && closed.has(cardId)) || (deferredUntil?.get(ketchupDeferralKey({ id, createdAt })) ?? 0) > Date.now();
     const liveVetoIds = new Set<string>();
     const seenTitleKeys = new Set<string>();
     if (trustScope === butlerAccountScope) {
@@ -232,7 +238,7 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
     let unseenSuggestions = 0;
     if (lookScope === butlerAccountScope) {
       for (const item of lookSuggestions) {
-        if (item.status !== 'open') continue;
+        if (item.status !== 'open' || hidden('suggestion:' + item.id, item.createdAt, item.ref?.todoId)) continue;
         const titleKey = normalizeSuggestionTitleKey(item.title);
         if (titleKey) seenTitleKeys.add(titleKey);
         if (item.seenAt !== undefined) continue;
@@ -243,7 +249,8 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
     let unreadNonSilentInsights = 0;
     if (cognitionScope === butlerAccountScope) {
       for (const item of cognitionInsights) {
-        if (item.status !== 'unread' || item.level === 'silent_log') continue;
+        if (item.status !== 'unread' || item.level === 'silent_log' || item.kind !== 'decision') continue;
+        if (hidden('insight:' + item.id, item.createdAt, item.ref?.todoId)) continue;
         if (
           (item.ref?.actionId && liveVetoIds.has(item.ref.actionId)) ||
           item.suggestedActions?.some((action) => action.actionId && liveVetoIds.has(action.actionId))
@@ -276,10 +283,12 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
     butlerAccountScope,
     cognitionInsights,
     cognitionScope,
+    deferredUntil,
     lookScope,
     lookSuggestions,
     trustScope,
     vetoActions,
+    workCards,
   ]);
   const butlerProactiveTitle = butlerProactiveCount > 0
     ? butlerPendingVetoCount > 0
@@ -328,14 +337,27 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
   );
 
   const [localExpanded, setLocalExpanded] = useState(false);
+  const inBrief = useUI(s => s.module === 'butler-view' && s.butlerView === 'ketchup');
+  const [compactBrief, setCompactBrief] = useState(false);
+  const [briefExpanded, setBriefExpanded] = useState(false);
+  useEffect(() => {
+    if (!inBrief || !window.matchMedia) return;
+    const narrow = window.matchMedia('(max-width: 640px)');
+    const resize = () => setCompactBrief(narrow.matches);
+    resize();
+    narrow.addEventListener('change', resize);
+    return () => narrow.removeEventListener('change', resize);
+  }, [inBrief]);
   const messagesDragTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => {
     if (messagesDragTimerRef.current) clearTimeout(messagesDragTimerRef.current);
   }, []);
-  const isCollapsed = localMode ? !localExpanded : navRailCollapsed;
+  const isCollapsed = localMode ? !localExpanded : inBrief && compactBrief ? !briefExpanded : navRailCollapsed;
   const toggleCollapse = () => {
     if (localMode) {
       setLocalExpanded((v) => !v);
+    } else if (inBrief && compactBrief) {
+      setBriefExpanded(v => !v);
     } else {
       toggleNavRailCollapsed();
     }

@@ -4,7 +4,20 @@
  * 为什么要分叉:Tauri 的 WebView2 里 Web Notification API 常年被判 denied
  * （issue #4「系统通知显示已拒绝」），必须改走系统通知插件才弹得出来。
  */
+import { t } from '../i18n';
+import { containsAnySecret } from './botLookAround';
 import { isTauri } from './http';
+import { stripMarkdownToPlain } from './workCardDigest';
+
+/** Keep the complete result in the task. The OS notification is a plain-text preview. */
+export function butlerNotificationBody(text: string, failed = false): string {
+  if (failed) return t('agent.routines.notificationFailed');
+  const plain = stripMarkdownToPlain(text.replace(/^#{1,6}[ \t]+/gm, ''));
+  if (!plain || /^(?:\{|\[\s*[{"])/.test(plain) || containsAnySecret(text) || /<(?:rocketx_|untrusted_)/i.test(text)) {
+    return t('agent.cognition.openForDetails');
+  }
+  return plain.length <= 160 ? plain : plain.slice(0, 159).replace(/[\uD800-\uDBFF]$/, '').trimEnd() + '…';
+}
 
 export interface DesktopNotifyOptions {
   title: string;

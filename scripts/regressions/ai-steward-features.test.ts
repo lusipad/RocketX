@@ -55,7 +55,7 @@ test('消息提取完整消费 Codex Skill JSON 流并生成待办/工作项预�
   });
   assert.deepEqual(toTodoPrefill(draft, '原始消息'), {
     rid: 'r1', mid: 'm1', roomName: '项目群', author: 'Alice',
-    excerpt: '原始消息', note: '修复登录 401', due: '2026-07-18',
+    excerpt: '原始消息', note: '修复登录 401\n检查生产日志', due: '2026-07-18',
   });
   assert.deepEqual(toWorkItemPrefill(draft), {
     title: '修复登录 401', description: '检查生产日志', due: '2026-07-18',

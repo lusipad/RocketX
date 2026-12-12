@@ -29,16 +29,10 @@ import {
 import { Fragment, useEffect, useMemo, useState } from 'react';
 import type { AgentSessionStatus } from '../agent/session';
 import { openCodexNewThread, openCodexSurface } from '../agent/codexTransfer';
-import { useAllFollowupRecords } from '../agent/messageFollowupRecords';
-import { buildChangesSinceAwayDigest } from '../agent/workDelegationContinuity';
 import { useI18n, type MessageKey, type TranslateFn } from '../i18n';
 import { isAttentionUnread } from '../lib/agentAttention';
 import { getServerBase, isTauriRuntime } from '../lib/client';
-import {
-  buildKetchupFeed,
-  clusterRecurrentVetoReasons,
-  type KetchupAttentionInput,
-} from '../lib/ketchupFeed';
+import { clusterRecurrentVetoReasons } from '../lib/ketchupFeed';
 import { pinyinMatch, usePinyinReady } from '../lib/pinyin';
 import { openDesktopDialog } from '../platform/desktopDialog';
 import {
@@ -54,9 +48,7 @@ import {
 import { useAuth } from '../stores/auth';
 import { useAcpAgents } from '../stores/acpAgents';
 import { useAgentAttention } from '../stores/agentAttention';
-import { useBotLookAround } from '../stores/botLookAround';
 import { useBotProfiles } from '../stores/botProfiles';
-import { useBotTrust } from '../stores/botTrust';
 import { useButlerCognition } from '../stores/butlerCognition';
 import { resolveButlerAccountScope } from '../stores/butlerMemory';
 import { useChat } from '../stores/chat';
@@ -71,6 +63,7 @@ import BotStudioDrawer from './BotStudioDrawer';
 import ButlerProjectConfigDialog, { type ButlerProjectConfigPatch } from './ButlerProjectConfigDialog';
 import ButlerQuotaQuickPill from './ButlerQuotaQuickPill';
 import { ConfirmDialog } from './Dialog';
+import { useKetchupCounts } from './KetchupConversationBanner';
 
 const THREAD_PREVIEW_LIMIT = 5;
 const RECENT_DONE_WINDOW_MS = 24 * 60 * 60 * 1_000;
@@ -179,9 +172,6 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
   const activeModel = models.find((model) => model.model === selectedModel || model.id === selectedModel);
   const workCards = useWorkLedger((state) => state.cards);
   const workSessions = useWorkLedger((state) => state.sessions);
-  const workEvidences = useWorkLedger((state) => state.evidences);
-  const workActions = useWorkLedger((state) => state.actions);
-  const followupRecords = useAllFollowupRecords();
   const activeCardCount = useMemo(
     () => workCards.filter((card) => !card.done).length,
     [workCards],
@@ -190,10 +180,6 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
   const acpSessions = useAcpAgents((state) => state.sessions);
   const botProfilesScope = useBotProfiles((state) => state.accountScope);
   const botProfiles = useBotProfiles((state) => state.bots);
-  const lookAroundScope = useBotLookAround((state) => state.accountScope);
-  const lookAroundSuggestions = useBotLookAround((state) => state.suggestions);
-  const botTrustScope = useBotTrust((state) => state.accountScope);
-  const botVetoActions = useBotTrust((state) => state.vetoActions);
   const cognitionScope = useButlerCognition((state) => state.accountScope);
   const cognitionInsights = useButlerCognition((state) => state.insights);
   const vetoFeedbackScope = useVetoFeedback((state) => state.accountScope);
@@ -249,85 +235,7 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
     [liveAttentionSignals],
   );
   const needsYouBadgeCount = acpAttentionCount + liveAttentionCount;
-  const pendingKetchupCount = useMemo(() => {
-    void followupRecords;
-    void workCards;
-    void workEvidences;
-    void workActions;
-    const roundedNowMs = Math.floor(Date.now() / 60_000) * 60_000;
-    const cutoff = roundedNowMs - RECENT_DONE_WINDOW_MS;
-    const scopedBots = botProfilesScope === botAccountScope ? botProfiles : [];
-    const scopedVetos =
-      botTrustScope === botAccountScope
-        ? botVetoActions.filter(
-            (item) =>
-              item.accountScope === botAccountScope &&
-              (item.status === 'pending' || item.status === 'ready_to_execute'),
-          )
-        : [];
-    const scopedSuggestions = lookAroundScope === botAccountScope ? lookAroundSuggestions : [];
-    const scopedInsights =
-      cognitionScope === botAccountScope
-        ? cognitionInsights.filter((item) => item.status === 'unread' && item.level !== 'silent_log')
-        : [];
-    const digest = buildChangesSinceAwayDigest(cutoff, botAccountScope);
-    const attentionItems: KetchupAttentionInput[] = Object.values(liveAttentionSignals).map(
-      (sig) => ({
-        ...sig,
-        manualUnread: Boolean(attentionManualUnreadIds[sig.id] ?? sig.manualUnread),
-        readAt: attentionReadWatermarks[sig.id] ?? sig.readAt ?? null,
-      }),
-    );
-    for (const session of Object.values(acpSessions)) {
-      if (session.accountScope && session.accountScope !== botAccountScope) continue;
-      for (const perm of session.pendingPermissions) {
-        attentionItems.push({
-          id: `acp-perm:${session.sessionKey}:${perm.requestId}`,
-          sourceKind: 'acp_permission',
-          bucket: 'needs_you',
-          severity: 'high',
-          title: perm.toolCall.title || session.title || session.agentName,
-          summary: perm.reason,
-          workspaceRoot: session.workspaceRoot,
-          provider: session.agentName,
-          targetView: 'acp-hub',
-          targetId: session.sessionKey,
-          requestId: perm.requestId,
-          sessionKey: session.sessionKey,
-          cardId: session.linkedTodoId,
-          stateStartedAt: perm.createdAt,
-          updatedAt: perm.createdAt,
-        });
-      }
-    }
-    return buildKetchupFeed({
-      nowMs: roundedNowMs,
-      bots: scopedBots,
-      vetoActions: scopedVetos,
-      suggestions: scopedSuggestions,
-      insights: scopedInsights,
-      awayNeedsDecision: digest.needsDecision,
-      attentionItems,
-    }).counts.total;
-  }, [
-    acpSessions,
-    attentionManualUnreadIds,
-    attentionReadWatermarks,
-    botAccountScope,
-    botProfiles,
-    botProfilesScope,
-    botTrustScope,
-    botVetoActions,
-    cognitionInsights,
-    cognitionScope,
-    followupRecords,
-    liveAttentionSignals,
-    lookAroundScope,
-    lookAroundSuggestions,
-    workActions,
-    workCards,
-    workEvidences,
-  ]);
+  const { pendingCount: pendingKetchupCount } = useKetchupCounts(botAccountScope);
 
   const [menuThreadId, setMenuThreadId] = useState<string | null>(null);
   const [renamingThreadId, setRenamingThreadId] = useState<string | null>(null);

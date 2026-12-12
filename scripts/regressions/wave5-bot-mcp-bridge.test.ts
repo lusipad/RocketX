@@ -1226,7 +1226,7 @@ test('Wave 5 DP10 botOrchestrationRuntime: pollAndDispatchBotWakeups executes de
       assert.equal(poisonMsg.status, 'resolved');
       assert.ok(
         attentionSignals.some(
-          (s) => s.requestId === 'mbx-bridge-poison-1' && /3 attempts/.test(s.summary),
+          (s) => s.requestId === 'mbx-bridge-poison-1' && /尝试 3 次|3 attempts/.test(s.summary),
         ),
         'poison bridge action must surface attention after hitting retry bound',
       );

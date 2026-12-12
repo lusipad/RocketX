@@ -11,6 +11,8 @@ import {
 import { selectOpenSuggestions, useBotLookAround } from '../stores/botLookAround';
 import { useBotProfiles } from '../stores/botProfiles';
 import { useBotTrust } from '../stores/botTrust';
+import { useActivePartner } from '../stores/partners';
+import PartnerAvatar from './PartnerAvatar';
 
 export interface BotRosterStripProps {
   accountScope: string;
@@ -71,6 +73,7 @@ export function BotRosterStrip({
 }: BotRosterStripProps) {
   const t = useT();
   const normalizedScope = accountScope.trim() || DEFAULT_LOCAL_SCOPE;
+  const partner = useActivePartner(normalizedScope);
   const storeAccountScope = useBotProfiles((s) => s.accountScope);
   const bots = useBotProfiles((s) => s.bots);
   const activeBotId = useBotProfiles((s) => s.activeBotId);
@@ -153,10 +156,11 @@ export function BotRosterStrip({
           {visibleBots.map((bot) => {
             const isActive = bot.id === activeBotId;
             const dotColor = bot.avatarColor?.trim() || DEFAULT_AVATAR_COLOR;
-            const displayName =
+            const chiefPartner = bot.isBuiltin ? partner : null;
+            const displayName = chiefPartner?.name ?? (
               bot.isBuiltin && isDefaultBuiltinBotName(bot.name)
                 ? t('agent.bots.templates.butlerChief.name')
-                : bot.name;
+                : bot.name);
             const isLooking = lookMatchesScope && Boolean(runningByBotId[bot.id]);
             const openCount = openSuggestionCountByBot[bot.id] ?? 0;
             const pendingVetoCount = pendingVetoCountByBot[bot.id] ?? 0;
@@ -225,7 +229,7 @@ export function BotRosterStrip({
                     />
                   )}
                   <span className="shrink-0 text-xs leading-none" aria-hidden="true">
-                    {bot.avatarEmoji}
+                    {chiefPartner ? <PartnerAvatar avatar={chiefPartner.avatar} size={19} variant={chiefPartner.style} /> : bot.avatarEmoji}
                   </span>
                   <span
                     className={`${compact ? 'max-w-[68px]' : 'max-w-[84px]'} truncate text-xs font-medium`}

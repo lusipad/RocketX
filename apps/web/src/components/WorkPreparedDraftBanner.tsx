@@ -96,8 +96,8 @@ export default function WorkPreparedDraftBanner({ card }: WorkPreparedDraftBanne
     try {
       const res = await dispatchPreparedWorkBrief(card, activeBrief);
       toast.success(
-        res.mode === 'isolated_worker'
-          ? t('agent.workPanel.draft.toastWorktreeStarted', { branch: res.branch || 'worktree' })
+        res.branch
+          ? t('agent.workPanel.draft.toastWorktreeStarted', { branch: res.branch })
           : t('agent.workPanel.draft.toastDispatched'),
       );
     } catch (error) {
@@ -129,11 +129,9 @@ export default function WorkPreparedDraftBanner({ card }: WorkPreparedDraftBanne
       if (nextMode === 'autonomous' && activeBrief && !activeBrief.dispatchedAt) {
         const evalRes = await evaluateAndAutoDispatchPreparedBrief(card.id);
         if (evalRes.status === 'dispatched') {
-          toast.success(
-            t('agent.workPanel.draft.toastAutoEnabledAndStarted', {
-              branch: evalRes.result.branch || 'worktree',
-            }),
-          );
+          toast.success(evalRes.result.branch
+            ? t('agent.workPanel.draft.toastAutoEnabledAndStarted', { branch: evalRes.result.branch })
+            : t('agent.workPanel.draft.toastAutoEnabledInSession'));
         } else {
           toast.info(
             t('agent.workPanel.draft.toastAutoEnabledPending', {
@@ -256,7 +254,9 @@ export default function WorkPreparedDraftBanner({ card }: WorkPreparedDraftBanne
                 )}
               </div>
               <h4 className="mt-1 font-semibold text-ink">{activeBrief.headline}</h4>
-              <p className="mt-0.5 leading-relaxed text-ink-2">{activeBrief.rootCause}</p>
+              {activeBrief.rootCause !== activeBrief.headline && (
+                <p className="mt-0.5 leading-relaxed text-ink-2">{activeBrief.rootCause}</p>
+              )}
             </div>
             <button
               type="button"
@@ -275,6 +275,15 @@ export default function WorkPreparedDraftBanner({ card }: WorkPreparedDraftBanne
               ))}
             </ul>
           )}
+
+          {activeBrief.failedChecks?.length ? (
+            <details className="text-ink-2">
+              <summary className="cursor-pointer">{t('agent.workPanel.draft.showChecks')}</summary>
+              <ul className="list-inside list-disc break-words">
+                {activeBrief.failedChecks.map((name, index) => <li key={index}>{name}</li>)}
+              </ul>
+            </details>
+          ) : null}
 
           <div className="flex flex-wrap items-center gap-2 pt-0.5">
             {activeBrief.dispatchedAt ? (

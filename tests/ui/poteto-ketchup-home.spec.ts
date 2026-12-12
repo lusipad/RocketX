@@ -260,7 +260,7 @@ test('不可逆动作 git_push_pr 必须经过两步确认，取消后保持 pen
   await expect(card).toContainText('推送分支并打开 PR #508');
 
   // Primary button click triggers two-step confirmation bar instead of executing immediately.
-  await card.getByRole('button', { name: /^(?:批准推荐|立刻执行)/ }).click();
+  await card.getByRole('button', { name: /^核对后执行/ }).click();
   const confirmBar = card.getByTestId('ketchup-irreversible-confirm');
   await expect(confirmBar).toBeVisible();
   expect(await readStatus()).toBe('pending');
@@ -319,21 +319,21 @@ test('连续两次以 scope_too_wide 否决会弹出升级横幅并跳转护栏�
   await expect(cards).toHaveCount(2);
 
   // First veto with reason tag scope_too_wide -> below threshold (no banner yet).
-  await cards.first().getByRole('button', { name: /^否决并教它/ }).click();
+  await cards.first().getByRole('button', { name: /^取消安排/ }).click();
   await expect(cards.first().getByTestId('ketchup-veto-teach')).toBeVisible();
   await cards.first().getByRole('button', { name: /^改动范围太大/ }).click();
   await expect(cards).toHaveCount(1);
   await expect(page.getByTestId('ketchup-escalation-banner')).toHaveCount(0);
 
   // Second veto with the same scope_too_wide tag -> hits threshold and shows escalation banner.
-  await cards.first().getByRole('button', { name: /^否决并教它/ }).click();
+  await cards.first().getByRole('button', { name: /^取消安排/ }).click();
   await expect(cards.first().getByTestId('ketchup-veto-teach')).toBeVisible();
   await cards.first().getByRole('button', { name: /^改动范围太大/ }).click();
   await expect(cards).toHaveCount(0);
 
   const banner = page.getByTestId('ketchup-escalation-banner');
   await expect(banner).toBeVisible();
-  await banner.getByRole('button', { name: '去护栏升级', exact: true }).click();
+  await banner.getByRole('button', { name: '查看规则', exact: true }).click();
 
   const harness = page.getByTestId('harness-surface');
   await expect(harness).toBeVisible();

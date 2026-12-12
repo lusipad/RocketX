@@ -6,6 +6,7 @@ import { zhCommon } from './common';
 import { zhNav } from './nav';
 import { zhPages } from './pages';
 import { zhPanels } from './panels';
+import { zhPartners } from './partners';
 import { zhSettings } from './settings';
 import { zhWorkbench } from './workbench';
 
@@ -15,6 +16,7 @@ export const zhCN = {
   ...zhNav,
   ...zhChat,
   ...zhPanels,
+  ...zhPartners,
   ...zhSettings,
   ...zhPages,
   ...zhWorkbench,

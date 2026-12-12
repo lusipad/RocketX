@@ -19,7 +19,8 @@
  */
 
 import { tsMs } from '@rcx/rc-client';
-import { t } from '../i18n';
+import { getLocale, t, tp } from '../i18n';
+import { partnerSoul } from './partnerPrompt';
 import {
   buildBotLookAroundPrompt,
   classifyRadarCandidateForProactiveTriage,
@@ -43,6 +44,7 @@ import {
   type BotHomeSnapshot,
   type BotProfileRecord,
 } from '../lib/botProfiles';
+import type { BotVetoActionRecord } from '../lib/botTrustLadder';
 import { isTauri, isTauriRuntime } from '../lib/http';
 import { desktopNotify, type DesktopNotifyOptions } from '../lib/notify';
 import {
@@ -68,6 +70,7 @@ import {
   useBotLookAround,
 } from '../stores/botLookAround';
 import { useBotProfiles } from '../stores/botProfiles';
+import { useBotTrust } from '../stores/botTrust';
 import {
   setButlerCognitionRunner,
   shouldFireProactiveDesktopNotification,
@@ -300,6 +303,16 @@ function normalizeTimestamp(
 function isEngineUnavailableError(error: unknown): boolean {
   if (error instanceof EngineUnavailableError) return true;
   return ENGINE_UNAVAILABLE_RE.test(formatError(error));
+}
+
+function explainServiceError(message?: string | null): string {
+  if (!message) return '';
+  if (containsAnySecret(message)) return t('agent.reminder.privateError');
+  if (/\b(401|403|unauthorized|forbidden)\b/i.test(message)) return t('agent.reminder.authError');
+  if (/\b(429|quota|rate limit)\b/i.test(message)) return t('agent.reminder.limitError');
+  if (/timed? ?out|ETIMEDOUT/i.test(message)) return t('agent.reminder.timeoutError');
+  if (/network|connection|ECONN|ENOTFOUND|failed to fetch/i.test(message)) return t('agent.reminder.connectionError');
+  return '';
 }
 
 function isReadOnlyApprovalRejectionError(error: unknown): boolean {
@@ -545,7 +558,7 @@ const DEFAULT_DRIVERS: BotLookAroundRuntimeDrivers = {
       agentId,
       workspaceRoot,
       autonomyMode: 'readonly',
-      title: `Look Around · ${bot.name}`,
+      title: t('agent.reminder.checkName', { name: bot.name }),
     });
     const onAbort = () => {
       void useAcpAgents.getState().cancelTurn(session.sessionKey).catch(() => undefined);
@@ -644,15 +657,16 @@ function fireAutoVetoDesktopToast(
   if (!canFireProactiveDesktopToast(drivers, input.nowMs)) {
     return false;
   }
-  const mins = Math.max(1, Math.round(input.delaySeconds / 60));
-  const rawTitle =
-    input.count > 1
-      ? `${input.bot.name}: queued ${input.count} auto-veto fixes`
-      : `${input.bot.name}: auto-veto queued (${mins}m)`;
-  const rawBody =
-    input.count > 1
-      ? `${input.firstTitle} (+${input.count - 1} more). Auto-runs in ~${mins}m unless vetoed.`
-      : `${input.firstTitle}. Auto-runs in ~${mins}m unless vetoed.`;
+  const zh = getLocale() === 'zh-CN';
+  const delay = input.delaySeconds % 60 === 0
+    ? `${input.delaySeconds / 60} ${zh ? '分钟' : 'min'}`
+    : `${input.delaySeconds} ${zh ? '秒' : 'sec'}`;
+  const rawTitle = zh
+    ? `${input.bot.name} · ${delay}后会在单独的副本里尝试修复，开始前可以取消`
+    : `${input.bot.name} · A fix will start in a separate copy in ${delay}. You can cancel before then.`;
+  const rawBody = input.count === 1 ? input.firstTitle : zh
+    ? `共 ${input.count} 项。${input.firstTitle}`
+    : `${input.count} fixes. ${input.firstTitle}`;
   const title = sanitizeLine(rawTitle, 120);
   const body = sanitizeLine(rawBody, 180);
   if (
@@ -700,13 +714,13 @@ function fireHighSeveritySuggestionToast(
   if (!canFireProactiveDesktopToast(drivers, input.nowMs)) {
     return;
   }
-  const rawTitle = input.workTitle || (
-    input.count > 1
-      ? `${input.bot.name}: ${input.count} priority items need attention`
-      : `${input.bot.name}: priority item detected`);
+  const zh = getLocale() === 'zh-CN';
+  const rawTitle = input.workTitle || (zh
+    ? `${input.bot.name} · ${input.count} 项工作需要关注`
+    : `${input.bot.name} · ${input.count} work ${input.count === 1 ? 'update' : 'updates'}`);
   const rawBody =
     input.count > 1
-      ? `${input.firstTitle} (+${input.count - 1} more)`
+      ? (zh ? `${input.firstTitle}（另有 ${input.count - 1} 项）` : `${input.firstTitle} (+${input.count - 1} more)`)
       : input.firstTitle;
   const title = sanitizeLine(rawTitle, 120);
   const body = sanitizeLine(rawBody, 180);
@@ -840,34 +854,49 @@ function buildBoundedFencedPrompt(input: {
   return `${header}\n${body}${suffix}`;
 }
 
+// Logs are private and untrusted. Only report known symptoms, never quote arbitrary lines.
+function ciSymptom(checks: GitHubPrFailedChecksResult | null, zh: boolean): string {
+  for (const check of checks?.failedChecks ?? []) {
+    const log = [check.summary, check.logTail].join('\n');
+    const counts = log.match(/\bexpected[:\s]+(\d{1,5})\b(?:\s+([a-z]{1,18}))?[,\s]+(?:received|actual|got)[:\s]+(\d{1,5})\b/i);
+    if (counts) {
+      const [, expected, unit, actual] = counts;
+      if (/^notifications?$/i.test(unit)) return zh
+        ? `测试预期收到 ${expected} 条通知，实际收到 ${actual} 条。`
+        : `Expected ${expected} ${expected === '1' ? 'notification' : 'notifications'}, received ${actual}.`;
+      return zh ? `测试预期 ${expected}，实际 ${actual}。` : `Expected ${expected}, got ${actual}.`;
+    }
+    if (/\b(?:Cannot find module|error TS2307)\b/i.test(log)) {
+      return zh ? '编译时找不到引用的模块或类型声明。' : 'A required module or type declaration could not be found.';
+    }
+    const ts = log.match(/\berror (TS\d{4,5})\b/i);
+    if (ts) return zh ? `类型检查报错 ${ts[1]}。` : `TypeScript error ${ts[1]}.`;
+    if (/\b(?:timed out|ETIMEDOUT|timeout exceeded)\b/i.test(log)) {
+      return zh ? '日志显示操作超时，原因待核实。' : 'A timeout was logged. The cause is unconfirmed.';
+    }
+  }
+  return zh ? '还需核对失败原因。' : 'The cause is not yet confirmed.';
+}
+
+function radarNotice(item: BotProactiveSuggestion): string {
+  return `${item.title} · ${item.why}`;
+}
+
 function buildSuggestionTitleForRadar(
   candidate: RemoteWorkItemCandidate,
   decision: RadarTriageDecision,
 ): string {
-  const providerTag = candidate.provider === 'ado' ? 'ADO' : 'GitHub';
   const ref = safeUntrustedText(candidate.displayRef, 24) || `#${candidate.number}`;
-  const shortSha =
-    (decision.kind === 'ci_failed' || decision.kind === 'changes_requested')
-    && candidate.headSha?.trim()
-      ? ` (${sanitizeSafeShortSha(candidate.headSha)?.slice(0, 7) ?? 'head'})`
-      : '';
-  const rawTitle =
-    safeUntrustedText(candidate.title, 70) || safeUntrustedText(candidate.projectOrRepo, 60);
-  const labelMap: Record<RadarTriageDecision['kind'], string> = {
-    ci_failed: 'CI failed',
-    changes_requested: 'Changes requested',
-    review_needed: 'Review needed',
-    overdue: 'Overdue',
-    ready_to_close: candidate.isMerged ? 'Merged — ready to close' : 'Closed — ready to close',
-    unowned_worktree: 'Unowned worktree',
-    room_followup: 'Room follow-up',
-    work_blocked: 'Blocked work',
-    next_step: 'Next step',
-  };
-  return sanitizeLine(
-    `${labelMap[decision.kind]}: ${providerTag} ${ref}${shortSha} · ${rawTitle}`,
-    SUGGESTION_LIMITS.title,
-  );
+  const rawTitle = safeUntrustedText(candidate.title, 70) || safeUntrustedText(candidate.projectOrRepo, 60);
+  const repo = safeUntrustedText(candidate.repoName ?? candidate.projectOrRepo, 32);
+  if (decision.kind === 'ci_failed') {
+    const title = getLocale() === 'zh-CN' ? '未通过检查' : 'checks failed';
+    return sanitizeLine(`${repo} ${ref} ${title} · ${rawTitle}`, SUGGESTION_LIMITS.title);
+  }
+  const key = decision.kind === 'changes_requested' ? 'agent.reminder.needsChanges'
+    : decision.kind === 'review_needed' ? 'agent.reminder.review'
+    : decision.kind === 'overdue' ? 'agent.reminder.overdue' : 'agent.reminder.finish';
+  return sanitizeLine(t(key, { repo, ref, title: rawTitle }), SUGGESTION_LIMITS.title);
 }
 
 function buildRadarSuggestionAndVeto(input: {
@@ -897,6 +926,8 @@ function buildRadarSuggestionAndVeto(input: {
   const shortSha = sanitizeSafeShortSha(candidate.headSha);
   const safeUrl = isSafeSuggestionLinkUrl(candidate.webUrl) ? candidate.webUrl.trim() : undefined;
   const safeReviewerNotice = safeUntrustedText(candidate.reviewerNotice, 160) || null;
+  const standalone = candidate.kind === 'ci_build';
+  const remoteObject = standalone ? `build #${safePrNumber}` : `PR #${safePrNumber}`;
 
   const checkNames = sanitizeSafeCheckNames(
     failedChecks && failedChecks.failedChecks.length > 0
@@ -905,6 +936,8 @@ function buildRadarSuggestionAndVeto(input: {
   );
 
   const title = buildSuggestionTitleForRadar(candidate, decision);
+  const item = `${repo} ${ref}`;
+  const revision = shortSha ? `${item} (${shortSha})` : item;
 
   let why = '';
   let ask = '';
@@ -912,29 +945,23 @@ function buildRadarSuggestionAndVeto(input: {
   let vetoAcceptance: string[] = [];
 
   if (decision.kind === 'ci_failed') {
-    const checkSummary = checkNames.length > 0 ? checkNames.slice(0, 4).join(', ') : 'CI checks';
-    why = sanitizeLine(
-      `${providerTag} ${repo} ${ref}${shortSha ? ` (${shortSha})` : ''} has failing checks: ${checkSummary}.${
-        resolvedWorkspaceRoot ? '' : ' Local matching workspace not resolved; review or start manually.'
-      }`,
-      SUGGESTION_LIMITS.why,
-    );
+    const zh = getLocale() === 'zh-CN';
+    const checks = checkNames.slice(0, 3).join(zh ? '、' : ', ') || (zh ? '构建检查' : 'CI checks');
+    const symptom = ciSymptom(failedChecks, zh);
+    const noWorkspace = resolvedWorkspaceRoot ? '' : zh
+      ? '未匹配到本地仓库，暂未安排自动修复。' : ' No local repository matched. No auto-fix scheduled.';
+    why = sanitizeLine(zh
+      ? `${symptom}（${checks}）${noWorkspace}`
+      : `${symptom} Failed checks include ${checks}.${noWorkspace}`, SUGGESTION_LIMITS.why);
     ask = [
-      `Investigate and fix failing CI checks on ${providerTag} PR #${safePrNumber}${
-        shortSha ? ` (sha ${shortSha})` : ''
-      }.`,
-      checkNames.length > 0 ? `Failed checks: ${checkNames.join(', ')}.` : '',
-      'Follow a narrow-PR workflow: classify root cause, reproduce locally with a focused failing test/check (RED), apply the minimal fix, re-run verification, and summarize changed files. Do not force-push or touch unrelated code.',
-      safeUrl ? `Reference URL: ${safeUrl}` : '',
-    ]
-      .filter(Boolean)
-      .join('\n')
-      .slice(0, SUGGESTION_LIMITS.ask);
+      t('agent.reminder.askCi', { item: standalone ? `${repo} ${zh ? '构建' : 'build'} #${safePrNumber}` : revision }),
+      checkNames.length ? t('agent.reminder.checks', { names: checkNames.join(t('agent.common.listSep')) }) : '',
+    ].filter(Boolean).join('\n');
 
     const buildFallbackVetoPrompt = () =>
       buildBoundedFencedPrompt({
         headerLines: [
-          `Diagnose and apply a narrow-PR fix for failing CI checks on ${providerTag} PR #${safePrNumber}${
+          `Diagnose and apply a minimal fix for failing CI checks on ${providerTag} ${remoteObject}${
             shortSha ? ` (SHA \`${shortSha}\`)` : ''
           }.`,
           'Rules:',
@@ -947,7 +974,7 @@ function buildRadarSuggestionAndVeto(input: {
         payload: {
           provider: candidate.provider,
           repository: repo,
-          prNumber: safePrNumber,
+          ...(standalone ? { buildId: safePrNumber } : { prNumber: safePrNumber }),
           title: prTitle,
           branch,
           targetBranch,
@@ -969,38 +996,18 @@ function buildRadarSuggestionAndVeto(input: {
       vetoPrompt = buildFallbackVetoPrompt();
     }
     vetoAcceptance = [
-      'Reproduce failing CI check locally (RED) before patching',
-      'Minimal scoped patch touching only files needed for the failure',
-      'Local verification passes with zero regressions',
+      t('agent.reminder.verifyRed'), t('agent.reminder.verifyScope'), t('agent.reminder.verifyFixed'),
     ];
   } else if (decision.kind === 'changes_requested') {
-    const fileInfo =
-      diffMeta && diffMeta.fileCount > 0
-        ? ` (${diffMeta.fileCount} files, +${diffMeta.additions}/-${diffMeta.deletions}${
-            diffMeta.changedFiles.length > 0 ? `: ${diffMeta.changedFiles.slice(0, 4).join(', ')}` : ''
-          })`
-        : '';
-    why = sanitizeLine(
-      `${providerTag} ${repo} ${ref} has changes requested${
-        safeReviewerNotice ? ` (${safeReviewerNotice})` : ''
-      }${fileInfo}.${
-        resolvedWorkspaceRoot ? '' : ' Local matching workspace not resolved; review or start manually.'
-      }`,
-      SUGGESTION_LIMITS.why,
-    );
-    ask = [
-      `Review and address the requested changes on ${providerTag} PR #${safePrNumber}${
-        shortSha ? ` (sha ${shortSha})` : ''
-      }.`,
-      diffMeta && diffMeta.changedFiles.length > 0
-        ? `Changed files sample: ${diffMeta.changedFiles.join(', ')}.`
-        : '',
-      'Follow a narrow-PR workflow: inspect reviewer feedback, write/update a focused RED test where appropriate, apply a minimal patch, run local checks, and summarize results without force-pushing or posting external comments automatically.',
-      safeUrl ? `Reference URL: ${safeUrl}` : '',
-    ]
-      .filter(Boolean)
-      .join('\n')
-      .slice(0, SUGGESTION_LIMITS.ask);
+    why = sanitizeLine(t('agent.reminder.changesDetail', {
+      reviewer: safeReviewerNotice || t('agent.reminder.reviewer'),
+      files: diffMeta?.fileCount ? t('agent.reminder.files', { count: diffMeta.fileCount }) : '',
+      missing: resolvedWorkspaceRoot ? '' : t('agent.reminder.noRepo'),
+    }), SUGGESTION_LIMITS.why);
+    ask = t('agent.reminder.askChanges', { item: revision });
+    if (diffMeta?.changedFiles.length) {
+      ask += '\n' + t('agent.reminder.examples', { files: diffMeta.changedFiles.join(t('agent.common.listSep')) });
+    }
 
     vetoPrompt = buildBoundedFencedPrompt({
       headerLines: [
@@ -1030,58 +1037,21 @@ function buildRadarSuggestionAndVeto(input: {
     });
 
     vetoAcceptance = [
-      'Inspect review feedback and reproduce any behavioral issue (RED)',
-      'Minimal scoped patch addressing requested changes',
-      'Local verification passes without external comment/force-push',
+      t('agent.reminder.verifyReview'), t('agent.reminder.verifyChanges'), t('agent.reminder.verifyNoPost'),
     ];
   } else if (decision.kind === 'review_needed') {
-    why = sanitizeLine(
-      `${providerTag} ${repo} ${ref} is waiting for your review.`,
-      SUGGESTION_LIMITS.why,
-    );
-    ask = [
-      `Perform a read-only code review of ${providerTag} ${repo} ${ref} ("${prTitle}").`,
-      'Identify correctness risks, missing tests, and suggested inline feedback for me to confirm. Do NOT approve or post comments automatically.',
-      safeUrl ? `Reference URL: ${safeUrl}` : '',
-    ]
-      .filter(Boolean)
-      .join('\n')
-      .slice(0, SUGGESTION_LIMITS.ask);
+    why = t('agent.reminder.reviewDetail');
+    ask = t('agent.reminder.askReview', { item });
   } else if (decision.kind === 'overdue') {
     const duePart = safeUntrustedText(candidate.dueDate, 40);
-    why = sanitizeLine(
-      `${providerTag} ${repo} ${ref} is overdue${duePart ? ` (due ${duePart})` : ''}.`,
-      SUGGESTION_LIMITS.why,
-    );
-    ask = [
-      `Help me triage overdue item ${providerTag} ${repo} ${ref} ("${prTitle}"${
-        duePart ? `, due ${duePart}` : ''
-      }).`,
-      'Summarize current status, blockers, and propose the smallest concrete next step or updated timeline.',
-      safeUrl ? `Reference URL: ${safeUrl}` : '',
-    ]
-      .filter(Boolean)
-      .join('\n')
-      .slice(0, SUGGESTION_LIMITS.ask);
+    why = duePart ? t('agent.reminder.pastDue', { due: duePart }) : t('agent.reminder.pastDueUnknown');
+    ask = t('agent.reminder.askOverdue', { item });
   } else {
-    why = sanitizeLine(
-      `${providerTag} ${repo} ${ref} is already ${
-        candidate.isMerged ? 'merged' : 'closed'
-      } remotely and ready to wrap up locally.`,
-      SUGGESTION_LIMITS.why,
-    );
-    ask = [
-      `${providerTag} ${repo} ${ref} ("${prTitle}") is ${
-        candidate.isMerged ? 'merged' : 'closed'
-      }. Check linked work card${
-        candidate.linkedCardId ? ` (${candidate.linkedCardId})` : ''
-      } and local branches/worktrees, then summarize what can be closed or cleaned up.`,
-      safeUrl ? `Reference URL: ${safeUrl}` : '',
-    ]
-      .filter(Boolean)
-      .join('\n')
-      .slice(0, SUGGESTION_LIMITS.ask);
+    why = t(candidate.isMerged ? 'agent.reminder.merged' : 'agent.reminder.closed');
+    ask = t('agent.reminder.askClose', { item });
+    if (candidate.linkedCardId) ask += `\n#${candidate.linkedCardId}`;
   }
+  ask = [ask, safeUrl].filter(Boolean).join('\n').slice(0, SUGGESTION_LIMITS.ask);
 
   let vetoEvidenceJson: string | null = null;
   if (decision.eligibleForAutoVeto) {
@@ -1090,7 +1060,7 @@ function buildRadarSuggestionAndVeto(input: {
       provider: candidate.provider,
       kind: candidate.kind,
       repo,
-      prNumber: safePrNumber,
+      ...(standalone ? { buildId: safePrNumber } : { prNumber: safePrNumber }),
       displayRef: ref,
       headSha,
       branch,
@@ -1120,7 +1090,8 @@ function buildRadarSuggestionAndVeto(input: {
       provider: candidate.provider,
       externalId: candidate.externalId,
       repo,
-      prNumber: safePrNumber,
+      ...(!standalone ? { prNumber: safePrNumber } : {}),
+      ...(candidate.ciChecks ? { ciChecks: candidate.ciChecks, ciObservedAt: candidate.ciObservedAt } : {}),
       ...(headSha ? { headSha } : {}),
       ...(candidate.linkedCardId ? { todoId: candidate.linkedCardId } : {}),
     },
@@ -1169,10 +1140,71 @@ function isRadarCandidateResolvedInScope(
   }
   return snap.suggestions.some(
     (item) =>
-      item.botId === botId
+      (item.botId === botId || item.kind === 'ci_failed')
       && item.dedupeKey === dedupeKey
       && (item.status === 'vetoed' || item.status === 'started' || item.status === 'dismissed'),
   );
+}
+
+function sameCiTarget(item: BotProactiveSuggestion, next: RemoteWorkItemCandidate): boolean {
+  const previous = item.ref;
+  if (item.kind !== 'ci_failed' || !item.dedupeKey.startsWith('radar:ci_failed:') || next.provider !== previous?.provider) return false;
+  if (next.kind === 'pr') {
+    return next.externalId === previous.externalId && next.projectOrRepo === previous.repo && next.number === previous.prNumber;
+  }
+  return next.kind === 'ci_build' && previous.ciChecks?.length === 1 && next.ciChecks?.[0] === previous.ciChecks[0];
+}
+
+function supersededCi(item: BotProactiveSuggestion, radar: RemoteRadarSummary): boolean {
+  const previous = item.ref;
+  if (item.kind !== 'ci_failed' || !item.dedupeKey.startsWith('radar:ci_failed:') || !previous) return false;
+  const at = previous.ciObservedAt ?? item.createdAt;
+  const githubPr = `${previous.repo}#${previous.prNumber}`;
+  const checks = previous.ciChecks ?? (previous.provider === 'github' && previous.externalId === `github_pr:${githubPr}`
+    ? [`github:pr:${githubPr}`] : []);
+  if (checks.length && checks.every((key) =>
+    radar.passedCiChecks?.some((pass) => pass.key === key && pass.at > at))) return true;
+  return radar.items.some((next) => {
+    if (!sameCiTarget(item, next) || (next.ciObservedAt ?? 0) < (previous.ciObservedAt ?? 0)) return false;
+    if (next.ciObservedAt && next.headSha && previous.headSha && next.headSha !== previous.headSha) return true;
+    if (next.anomaly !== 'ci_failed') return false;
+    const decision = classifyRadarCandidateForProactiveTriage(next);
+    return decision.actionable && decision.dedupeKey !== item.dedupeKey;
+  });
+}
+
+async function cancelObsoleteCiFix(scope: string, item: BotProactiveSuggestion, veto: BotVetoActionRecord): Promise<void> {
+  if (veto.status !== 'pending' || veto.accountScope !== scope || veto.botId !== item.botId
+    || veto.kind !== 'delegate_worker' || !veto.evidenceJson) return;
+  const evidence = JSON.parse(veto.evidenceJson);
+  if (evidence?.source !== 'proactive_look_around' || evidence.dedupeKey !== item.dedupeKey) return;
+  await useBotTrust.getState().cancelVeto(scope, veto.id, 'superseded_ci');
+  if (isLookStoreAlignedWithScope(scope)) useAgentAttention.getState().removeSignal(`bot-veto:${veto.id}`);
+}
+
+async function retireObsoleteCi(scope: string, radar: RemoteRadarSummary, nowMs: number, current: () => boolean) {
+  for (const item of useBotLookAround.getState().suggestions) {
+    if (!current()) return;
+    if (item.status !== 'open' || !supersededCi(item, radar)) continue;
+    if (item.vetoActionId) {
+      const trust = useBotTrust.getState();
+      if (trust.accountScope !== scope) continue;
+      try {
+        const action = trust.vetoActions.find((v) => v.id === item.vetoActionId)
+          ?? (await trust.refreshVetoActions(scope)).find((v) => v.id === item.vetoActionId);
+        if (!current()) return;
+        if (action) await cancelObsoleteCiFix(scope, item, action);
+      } catch {
+        // Keep the link to the pending action so a transient cancellation failure can be retried.
+        continue;
+      }
+    }
+    if (!current()) return;
+    const store = useBotLookAround.getState();
+    if (store.suggestions.some((s) => s.id === item.id && s.status === 'open')) {
+      store.markSuggestionStatus(scope, item.id, 'expired', { nowMs });
+    }
+  }
 }
 
 async function triageSingleRadarCandidateForBot(input: {
@@ -1239,42 +1271,30 @@ async function triageSingleRadarCandidateForBot(input: {
   });
 
   const canConsiderAutoVeto =
-    setting.autoVetoEnabled
+    setting.on && setting.autoVetoEnabled
+    && (candidate.kind !== 'ci_build' || Boolean(expectedRepo))
     && decision.eligibleForAutoVeto
     && resolvedWorkspaceRoot !== null;
 
   const flightKey = `${scope}\u0000${decision.dedupeKey}`;
-  let acquiredFlightGuard = false;
-
-  if (canConsiderAutoVeto) {
-    if (
-      inFlightTriagedRadarKeys.has(flightKey)
-      || useBotLookAround.getState().hasTriagedRadarKey(scope, decision.dedupeKey)
-    ) {
-      const built = buildRadarSuggestionAndVeto({
-        candidate,
-        decision,
-        failedChecks: null,
-        diffMeta: null,
-        resolvedWorkspaceRoot,
-      });
-      const { added } = upsertSuggestionsAndCountNew(scope, bot.id, [built.draft], nowMs);
-      return {
-        addedSuggestion: added[0] ?? null,
-        vetoEnqueued: false,
-        vetoTitle: null,
-        abortedByScopeSwitch: false,
-      };
-    }
-    inFlightTriagedRadarKeys.add(flightKey);
-    acquiredFlightGuard = true;
+  const skip = { addedSuggestion: null, vetoEnqueued: false, vetoTitle: null, abortedByScopeSwitch: false };
+  if (inFlightTriagedRadarKeys.has(flightKey)) return skip;
+  const isCi = decision.kind === 'ci_failed';
+  const alreadyTriaged = useBotLookAround.getState().hasTriagedRadarKey(scope, decision.dedupeKey);
+  if (isCi) {
+    // Another revision may still be waiting for a pending cancellation to succeed.
+    const open = useBotLookAround.getState().suggestions.find((s) =>
+      s.status === 'open' && (s.dedupeKey === decision.dedupeKey || sameCiTarget(s, candidate)));
+    if (open && (open.dedupeKey !== decision.dedupeKey || open.botId !== bot.id
+      || open.vetoActionId || !canConsiderAutoVeto || alreadyTriaged)) return skip;
   }
+  // Claim the whole event before fetching logs. A concurrent scan must not publish a partial card.
+  inFlightTriagedRadarKeys.add(flightKey);
 
   try {
     let failedChecks: GitHubPrFailedChecksResult | null = null;
     let diffMeta: DiffMetadataSummary | null = null;
 
-    const alreadyTriaged = useBotLookAround.getState().hasTriagedRadarKey(scope, decision.dedupeKey);
     const alreadyResolved = isRadarCandidateResolvedInScope(scope, bot.id, decision.dedupeKey);
     const shouldPrecheck =
       !alreadyTriaged
@@ -1321,10 +1341,18 @@ async function triageSingleRadarCandidateForBot(input: {
       return { addedSuggestion: null, vetoEnqueued: false, vetoTitle: null, abortedByScopeSwitch: false };
     }
 
+    if (isCi && shouldPrecheck) {
+      const live = drivers.readRemoteRadar().items.find((item) => item.key === candidate.key);
+      if (!live || classifyRadarCandidateForProactiveTriage(live).dedupeKey !== decision.dedupeKey) return skip;
+    }
+    const mismatchedChecks = failedChecks && (failedChecks.prNumber !== candidate.number
+      || failedChecks.owner.toLowerCase() !== candidate.owner?.toLowerCase()
+      || failedChecks.repo.toLowerCase() !== candidate.repoName?.toLowerCase()
+      || (candidate.headSha && failedChecks.headSha !== candidate.headSha));
     const built = buildRadarSuggestionAndVeto({
       candidate,
       decision,
-      failedChecks,
+      failedChecks: mismatchedChecks ? null : failedChecks,
       diffMeta,
       resolvedWorkspaceRoot,
     });
@@ -1334,7 +1362,7 @@ async function triageSingleRadarCandidateForBot(input: {
 
     if (
       canConsiderAutoVeto
-      && acquiredFlightGuard
+      && !mismatchedChecks && (!failedChecks || failedChecks.failedChecks.length > 0)
       && suggestion
       && suggestion.status === 'open'
       && !suggestion.vetoActionId
@@ -1373,6 +1401,19 @@ async function triageSingleRadarCandidateForBot(input: {
             lookStore.recordTriagedRadarKey(scope, decision.dedupeKey, nowMs);
             lookStore.attachVetoToSuggestion(scope, suggestion.id, createdVeto.id, nowMs);
             if (isScopeFenceValid(scope, epoch, initialAuthScope)) {
+              if (isCi) {
+                try {
+                  if (supersededCi(suggestion, drivers.readRemoteRadar())) {
+                    await cancelObsoleteCiFix(scope, suggestion, createdVeto);
+                    if (isScopeFenceValid(scope, epoch, initialAuthScope)) {
+                      useBotLookAround.getState().markSuggestionStatus(scope, suggestion.id, 'expired', { nowMs });
+                    }
+                    return skip;
+                  }
+                } catch {
+                  // Queue creation succeeded. Keep the notification and retry retirement on the next scan.
+                }
+              }
               const safeTitle = safeUntrustedText(suggestion.title, 180);
               const safeWhy = safeUntrustedText(decision.kind, 48) || 'radar_auto_veto';
               void recordBotDecisionCheckpoint({
@@ -1392,7 +1433,7 @@ async function triageSingleRadarCandidateForBot(input: {
           return {
             addedSuggestion: added[0] ?? null,
             vetoEnqueued: true,
-            vetoTitle: suggestion.title,
+            vetoTitle: radarNotice(suggestion),
             abortedByScopeSwitch: !isScopeFenceValid(scope, epoch, initialAuthScope),
           };
         } catch {
@@ -1408,9 +1449,7 @@ async function triageSingleRadarCandidateForBot(input: {
       abortedByScopeSwitch: false,
     };
   } finally {
-    if (acquiredFlightGuard) {
-      inFlightTriagedRadarKeys.delete(flightKey);
-    }
+    inFlightTriagedRadarKeys.delete(flightKey);
   }
 }
 
@@ -1482,23 +1521,20 @@ function collectLocalDeterministicSignals(
       if (worktreeDraftCount < MAX_DETERMINISTIC_WORKTREES) {
         worktreeDraftCount += 1;
         const shaToken = sanitizeSafeShortSha(brief.headSha) ?? 'head';
+        const changes = [
+          brief.dirtyCount > 0 && tp(brief.dirtyCount, 'agent.reminder.dirtyOne', 'agent.reminder.dirty'),
+          brief.ahead > 0 && tp(brief.ahead, 'agent.reminder.aheadOne', 'agent.reminder.ahead'),
+        ].filter(Boolean).join(t('agent.common.listSep'));
         drafts.push({
           dedupeKey: `worktree:unowned:${pathKey}:${branchLabel}:${shaToken}:${brief.dirtyCount}:${brief.ahead}`,
           source: 'worktree',
           kind: 'unowned_worktree',
           severity: 'medium',
-          title: sanitizeLine(
-            `Unowned worktree: ${repoLabel} (${branchLabel})`,
-            SUGGESTION_LIMITS.title,
-          ),
-          why: sanitizeLine(
-            `Worktree has ${brief.dirtyCount} uncommitted change(s) and ${brief.ahead} unpushed commit(s) with no active session.`,
-            SUGGESTION_LIMITS.why,
-          ),
-          ask: [
-            `Inspect unowned git worktree "${safeRoot}" on branch "${branchLabel}" (dirty=${brief.dirtyCount}, ahead=${brief.ahead}).`,
-            'Summarize pending changes and tell me whether to resume work, commit/PR, or safely clean up the worktree.',
-          ].join('\n'),
+          title: sanitizeLine(t('agent.reminder.localTitle', {
+            repo: brief.branch ? `${repoLabel} (${branchLabel})` : repoLabel,
+          }), SUGGESTION_LIMITS.title),
+          why: t('agent.reminder.localDetail', { changes }),
+          ask: t('agent.reminder.askLocal', { repo: repoLabel }) + `\n${safeRoot} · ${branchLabel}`,
           workspaceRoot: safeRoot,
           ref: { repo: repoLabel, ...(brief.headSha ? { headSha: brief.headSha } : {}) },
         });
@@ -1531,30 +1567,24 @@ function collectLocalDeterministicSignals(
     ) {
       acpDraftCount += 1;
       const safeRoot = sanitizeStrictLocalWorkspaceRoot(session.workspaceRoot);
-      const safeErr = safeUntrustedText(session.error, 140);
+      const waiting = session.status === 'waiting_approval';
+      const permission = session.pendingPermissions[0];
+      const action = safeUntrustedText(permission?.toolCall?.title || permission?.reason, 100);
+      const name = safeUntrustedText(session.agentName, 40) || t('agent.reminder.helper');
       drafts.push({
         dedupeKey: `acp:unowned:${session.sessionKey}:${session.status}:${session.pendingPermissions.length}`,
         source: 'acp',
         kind: 'work_blocked',
         severity: 'high',
-        title: sanitizeLine(
-          session.status === 'waiting_approval'
-            ? `ACP approval waiting: ${safeAgent} · ${safeTitle}`
-            : `ACP session error: ${safeAgent} · ${safeTitle}`,
-          SUGGESTION_LIMITS.title,
-        ),
-        why: sanitizeLine(
-          session.status === 'waiting_approval'
-            ? `${safeAgent} session has ${Math.max(1, session.pendingPermissions.length)} pending permission request(s) and is not linked to a work card.`
-            : `${safeAgent} session ended in error${safeErr ? `: ${safeErr}` : ''}.`,
-          SUGGESTION_LIMITS.why,
-        ),
-        ask: [
-          `Inspect ACP session ${session.sessionKey} (${safeAgent}: "${safeTitle}").`,
-          session.status === 'waiting_approval'
-            ? 'Review the pending permission request(s) and advise whether I should approve or reject them.'
-            : 'Diagnose why the session failed and propose the next recovery step.',
-        ].join('\n'),
+        title: sanitizeLine(t(waiting ? 'agent.reminder.permissionTitle' : 'agent.reminder.interrupted', {
+          name, title: session.title?.trim() ? safeTitle : t('agent.reminder.originalTask'),
+        }), SUGGESTION_LIMITS.title),
+        why: waiting ? t('agent.reminder.permission', {
+          action: action && action !== '[redacted]' ? t('agent.reminder.permissionAction', { action })
+            : t('agent.reminder.permissionCount', { count: Math.max(1, session.pendingPermissions.length) }),
+        }) : t('agent.reminder.interruptedDetail', { reason: explainServiceError(session.error) }),
+        ask: t(waiting ? 'agent.reminder.askPermission' : 'agent.reminder.askResume', { title: safeTitle })
+          + `\n${safeAgent} · ${session.sessionKey}`,
         ...(safeRoot ? { workspaceRoot: safeRoot } : {}),
         ref: { sessionKey: session.sessionKey },
       });
@@ -1589,20 +1619,13 @@ function collectLocalDeterministicSignals(
         source: 'chat',
         kind: 'room_followup',
         severity: 'medium',
-        title: sanitizeLine(
-          `Unread mention in #${roomName} (${mentions})`,
-          SUGGESTION_LIMITS.title,
-        ),
-        why: sanitizeLine(
-          preview
-            ? `${mentions} unread @mention(s). Latest: ${preview}`
-            : `${mentions} unread @mention(s) waiting for your response.`,
-          SUGGESTION_LIMITS.why,
-        ),
-        ask: [
-          `Read recent unread mentions in Rocket.Chat room #${roomName} (rid=${sub.rid}).`,
-          'Summarize what is being asked of me and draft a concise reply for my confirmation (do not send automatically).',
-        ].join('\n'),
+        title: sanitizeLine(tp(mentions, 'agent.reminder.mentionOne', 'agent.reminder.mentions', {
+          room: sub.fname || sub.name ? roomName : t('agent.reminder.room'),
+        }), SUGGESTION_LIMITS.title),
+        why: t('agent.reminder.mentionDetail', {
+          preview: preview && preview !== '[redacted]' ? t('agent.reminder.latest', { message: preview }) : '',
+        }),
+        ask: t('agent.reminder.askMessage', { room: roomName }) + `\n#${sub.rid}`,
         ref: {
           rid: sub.rid,
           ...(room?.lastMessage?._id ? { mid: room.lastMessage._id } : {}),
@@ -1686,7 +1709,8 @@ async function inspectWaitingWork(input: PreScanInput): Promise<BotSuggestionDra
     }
     if (key && decision) drafts.push({
       dedupeKey: key, source: 'look_around', kind: 'work_blocked', severity: 'high',
-      title: sanitizeLine(question, SUGGESTION_LIMITS.title), why: body,
+      title: t('agent.reminder.confirmTitle', { title: safeUntrustedText(card.title, 80) || t('agent.reminder.originalTask') }),
+      why: body,
       ask: t('agent.bots.upNext.reviewPatrolDecision', { title: safeUntrustedText(card.title, 80), question }),
       ref: { todoId: card.id, sessionKey: decision.sessionId },
     });
@@ -1723,6 +1747,7 @@ async function runDeterministicPreScan(input: PreScanInput): Promise<PreScanCont
   const precheckBudget = { used: 0, max: MAX_REMOTE_PRECHECKS_PER_RUN };
 
   if (radarSummary && Array.isArray(radarSummary.items)) {
+    await retireObsoleteCi(scope, radarSummary, nowMs, () => isScopeFenceValid(scope, epoch, initialAuthScope));
     let processedActionable = 0;
     for (const candidate of radarSummary.items) {
       if (!isScopeFenceValid(scope, epoch, initialAuthScope)) {
@@ -1730,6 +1755,8 @@ async function runDeterministicPreScan(input: PreScanInput): Promise<PreScanCont
         return ctx;
       }
       const decision = classifyRadarCandidateForProactiveTriage(candidate);
+      if (decision.kind === 'ci_failed'
+        && pickTargetBotForRadarCandidate(allBots, useBotProfiles.getState().activeBotId, candidate)?.id !== bot.id) continue;
       const tag = candidate.provider === 'ado' ? 'ADO' : 'GitHub';
       const statusPart = candidate.anomaly ? `[${candidate.anomaly}]` : `[${candidate.relation}]`;
       if (ctx.radarLines.length < 20 && (decision.actionable || candidate.anomaly !== null)) {
@@ -1763,7 +1790,7 @@ async function runDeterministicPreScan(input: PreScanInput): Promise<PreScanCont
         if (triaged.addedSuggestion.severity === 'high') {
           ctx.highSeverityAdded += 1;
           if (!ctx.firstHighSuggestionTitle) {
-            ctx.firstHighSuggestionTitle = triaged.addedSuggestion.title;
+            ctx.firstHighSuggestionTitle = radarNotice(triaged.addedSuggestion);
           }
         }
       }
@@ -1810,7 +1837,7 @@ async function runDeterministicPreScan(input: PreScanInput): Promise<PreScanCont
       if (item.severity === 'high') {
         ctx.highSeverityAdded += 1;
         if (!ctx.firstHighSuggestionTitle) {
-          ctx.firstHighSuggestionTitle = item.title;
+          ctx.firstHighSuggestionTitle = radarNotice(item);
         }
       }
     }
@@ -1967,13 +1994,13 @@ async function executeRunBotLookAround(
         vetosEnqueued,
         summaryLine: null,
         error: null,
-        engineNote: 'Runtime reset during look-around run.',
+        engineNote: t('agent.reminder.stopped'),
         autoPaused: false,
       };
     }
 
     if (preScan.abortedByScopeSwitch || !isScopeFenceValid(scope, epoch, initialAuthScope)) {
-      const note = 'Aborted: active account scope changed.';
+      const note = t('agent.reminder.accountChanged');
       const { finalOutcome } = commitRun({
         outcome: suggestionsAdded > 0 || vetosEnqueued > 0 ? 'suggestions' : 'quiet',
         engineNote: note,
@@ -1994,7 +2021,7 @@ async function executeRunBotLookAround(
 
     // Optional read-only multi-engine AI deep Look-Around synthesis.
     if (input.signal?.aborted) {
-      engineNote = 'Look-around aborted before AI synthesis.';
+      engineNote = t('agent.reminder.stopped');
     } else {
       let home: BotHomeSnapshot | null = useBotProfiles.getState().homeByBotId[bot.id] ?? null;
       if (!home) {
@@ -2013,13 +2040,13 @@ async function executeRunBotLookAround(
           vetosEnqueued,
           summaryLine: null,
           error: null,
-          engineNote: 'Runtime reset during look-around run.',
+          engineNote: t('agent.reminder.stopped'),
           autoPaused: false,
         };
       }
 
       if (!isScopeFenceValid(scope, epoch, initialAuthScope) || !isLookStoreAlignedWithScope(scope)) {
-        const note = 'Aborted: active account scope changed before AI synthesis.';
+        const note = t('agent.reminder.accountChanged');
         const { finalOutcome } = commitRun({
           outcome: suggestionsAdded > 0 || vetosEnqueued > 0 ? 'suggestions' : 'quiet',
           engineNote: note,
@@ -2047,7 +2074,10 @@ async function executeRunBotLookAround(
       const prompt = buildBotLookAroundPrompt({
         botName: bot.name,
         botPurpose: bot.purpose,
-        soulExcerpt: home?.soulContent ?? '',
+        soulExcerpt: [
+          bot.id === BUILTIN_BUTLER_BOT_ID && scope === initialAuthScope ? partnerSoul(scope) : '',
+          home?.soulContent,
+        ].filter(Boolean).join('\n\n'),
         memoryExcerpt: home?.memoryContent ?? '',
         focus: setting.focus,
         nowMs,
@@ -2068,13 +2098,13 @@ async function executeRunBotLookAround(
             await useAcpAgents.getState().hydrate().catch(() => undefined);
           }
           if (!isScopeFenceValid(scope, epoch, initialAuthScope)) {
-            engineNote = 'Aborted: active account scope changed.';
+            engineNote = t('agent.reminder.accountChanged');
           } else {
             const agentId = resolveEnabledAcpAgentId(bot);
             if (!agentId) {
-              engineNote = 'No enabled ACP agent configured; completed deterministic pre-scan only.';
+              engineNote = t('agent.reminder.onlyLocal');
             } else if (!deepWorkspaceRoot) {
-              engineNote = 'No active workspace configured; completed deterministic pre-scan only.';
+              engineNote = t('agent.reminder.noFolder');
             } else {
               const aiRes = await drivers.runAcpReadOnlyLookAround({
                 accountScope: scope,
@@ -2089,12 +2119,12 @@ async function executeRunBotLookAround(
           }
         } else {
           if (!deepWorkspaceRoot) {
-            engineNote = 'No active workspace configured; completed deterministic pre-scan only.';
+            engineNote = t('agent.reminder.noFolder');
           } else {
             const aiRes = await drivers.runCodexAutomation({
               workspaceRoot: deepWorkspaceRoot,
               text: prompt,
-              name: `Look Around · ${bot.name}`,
+              name: t('agent.reminder.checkName', { name: bot.name }),
               ...(bot.modelOverride ? { model: bot.modelOverride } : {}),
               permissionPreset: 'ask',
               allowedDynamicTools: LOOK_AROUND_ALLOWED_DYNAMIC_TOOLS,
@@ -2107,6 +2137,8 @@ async function executeRunBotLookAround(
         if (rawAiText !== null && isScopeFenceValid(scope, epoch, initialAuthScope)) {
           const verified = selectVerifiedRadarSuggestions(rawAiText, drivers.readRemoteRadar().items);
           for (const { candidate, decision } of verified) {
+            if (decision.kind === 'ci_failed'
+              && pickTargetBotForRadarCandidate(allBots, useBotProfiles.getState().activeBotId, candidate)?.id !== bot.id) continue;
             const triaged = await triageSingleRadarCandidateForBot({
               scope, initialAuthScope, bot, setting: { ...setting, autoVetoEnabled: false },
               candidate, decision, nowMs, drivers, precheckBudget: { used: 0, max: 0 }, epoch,
@@ -2118,28 +2150,23 @@ async function executeRunBotLookAround(
             summaryLine ??= item.title;
             if (item.severity === 'high') {
               highSeverityAdded += 1;
-              firstHighSuggestionTitle ??= item.title;
+              firstHighSuggestionTitle ??= radarNotice(item);
             }
           }
         }
       } catch (error) {
         if (abortGuard.isExternallyAborted() && !abortGuard.isTimedOut()) {
-          engineNote = 'Look-around aborted.';
+          engineNote = t('agent.reminder.stopped');
           countAsFailure = false;
         } else if (!abortGuard.isTimedOut() && isEngineUnavailableError(error)) {
-          engineNote =
-            sanitizeLine(formatError(error), 280)
-            || 'AI engine unavailable; completed deterministic pre-scan only.';
+          engineNote = t('agent.reminder.modelUnavailable');
           countAsFailure = false;
         } else if (!abortGuard.isTimedOut() && isReadOnlyApprovalRejectionError(error)) {
-          engineNote =
-            'Read-only Look-Around declined an approval/mutating tool request; completed read-only inspection.';
+          engineNote = t('agent.reminder.readonly');
           countAsFailure = false;
         } else {
           const rawErr = formatError(error);
-          errorText = containsAnySecret(rawErr)
-            ? '[redacted secret]'
-            : sanitizeLine(rawErr, 480) || 'Look-around execution failed.';
+          errorText = explainServiceError(rawErr) || sanitizeLine(rawErr, 480) || t('agent.reminder.checkFailed');
           countAsFailure = true;
         }
       } finally {
@@ -2191,24 +2218,17 @@ async function executeRunBotLookAround(
     }
     if (!summaryLine && (suggestionsAdded > 0 || vetosEnqueued > 0)) {
       const parts: string[] = [];
-      if (suggestionsAdded > 0) parts.push(`${suggestionsAdded} new suggestion(s)`);
-      if (vetosEnqueued > 0) parts.push(`${vetosEnqueued} auto-veto action(s) queued`);
-      summaryLine = parts.join(', ');
+      if (suggestionsAdded > 0) parts.push(tp(suggestionsAdded, 'agent.reminder.runOne', 'agent.reminder.runMany'));
+      if (vetosEnqueued > 0) parts.push(t('agent.reminder.repair', { count: vetosEnqueued }));
+      summaryLine = parts.join(' · ');
     }
 
     const { autoPaused, finalOutcome, endedAt } = commitRun();
 
     if (autoPaused && canWriteButlerCognition(scope)) {
       try {
-        const insightTitle = sanitizeLine(`${bot.name}: Look Around auto-paused`, 140);
-        const safeErr =
-          errorText && !containsAnySecret(errorText) ? errorText : '[redacted secret]';
-        const insightSummary = sanitizeLine(
-          `Proactive Look Around for "${bot.name}" was paused automatically after ${LOOK_FAILURES_TO_PAUSE} consecutive failures.${
-            errorText ? ` Last error: ${safeErr}` : ''
-          } Re-enable it in Bot Studio after checking engine health.`,
-          1200,
-        );
+        const insightTitle = sanitizeLine(t('agent.reminder.paused', { name: bot.name }), 140);
+        const insightSummary = t('agent.reminder.pausedWhy', { count: LOOK_FAILURES_TO_PAUSE });
         if (!containsAnySecret(insightTitle) && !containsAnySecret(insightSummary)) {
           useButlerCognition.getState().surfaceInsight({
             level: 'inbox',
@@ -2253,9 +2273,7 @@ async function executeRunBotLookAround(
     };
   } catch (unexpectedError) {
     const rawErr = formatError(unexpectedError);
-    errorText = containsAnySecret(rawErr)
-      ? '[redacted secret]'
-      : sanitizeLine(rawErr, 480) || 'Look-around run failed unexpectedly.';
+    errorText = explainServiceError(rawErr) || sanitizeLine(rawErr, 480) || t('agent.reminder.checkFailed');
     countAsFailure = true;
     if (epoch === runtimeEpoch && !runCommitted) {
       const { autoPaused, finalOutcome } = commitRun({
@@ -2291,7 +2309,7 @@ async function executeRunBotLookAround(
       try {
         commitRun({
           outcome: 'error',
-          error: errorText ?? 'Look-around run terminated abnormally.',
+          error: errorText ?? t('agent.reminder.checkFailed'),
           countAsFailure: true,
         });
       } catch {
@@ -2597,7 +2615,7 @@ export async function executeBotSuggestion(
       ok: false,
       reason: 'error',
       botId: suggestion.botId,
-      error: 'Active account scope changed.',
+      error: t('agent.reminder.wrongAccount'),
     };
   }
 
@@ -2666,7 +2684,7 @@ export async function executeBotSuggestion(
       ok: false,
       reason: 'error',
       botId: suggestion.botId,
-      error: 'Suggestion contains disallowed secret pattern.',
+      error: t('agent.reminder.blockedSecret'),
     };
   }
 
@@ -2781,6 +2799,7 @@ export async function syncRemoteRadarToProactiveLoop(
     return { observationsAdded: 0, suggestionsAdded: 0, vetosEnqueued: 0 };
   }
 
+  await retireObsoleteCi(scope, summary, safeNow, () => isScopeFenceValid(scope, epoch, initialAuthScope));
   const activeBotId = useBotProfiles.getState().activeBotId;
 
   let observationsAdded = 0;
@@ -2802,16 +2821,12 @@ export async function syncRemoteRadarToProactiveLoop(
     if (processedActionable >= MAX_DETERMINISTIC_RADAR_ITEMS) break;
     processedActionable += 1;
 
-    // Re-check live cognition scope on EVERY iteration (never cached across awaits).
-    if (canWriteButlerCognition(scope)) {
-      const providerTag = candidate.provider === 'ado' ? 'ADO' : 'GitHub';
-      const summaryText = sanitizeLine(
-        `[${providerTag}] ${safeUntrustedText(candidate.projectOrRepo, 80)} ${safeUntrustedText(
-          candidate.displayRef,
-          24,
-        )} (${decision.kind}): ${safeUntrustedText(candidate.title, 120)}`,
-        240,
-      );
+    // CI has its own inspection and notification path. Keep it available for watchpoints
+    // without causing a second model wake or replaying it when the activity buffer rolls over.
+    const trackedCi = decision.kind === 'ci_failed' && useBotLookAround.getState().suggestions
+      .some((item) => item.dedupeKey === decision.dedupeKey);
+    if (!trackedCi && canWriteButlerCognition(scope)) {
+      const summaryText = buildSuggestionTitleForRadar(candidate, decision);
       if (!containsAnySecret(summaryText)) {
         const cog = useButlerCognition.getState();
         cog.hydrate();
@@ -2821,12 +2836,8 @@ export async function syncRemoteRadarToProactiveLoop(
             at: safeNow,
             source: 'remote_radar',
             kind: `radar_${decision.kind}`,
-            salience:
-              decision.severity === 'high'
-                ? 'high'
-                : decision.severity === 'medium'
-                  ? 'normal'
-                  : 'low',
+            salience: decision.kind === 'ci_failed' ? 'low'
+              : decision.severity === 'high' ? 'high' : decision.severity === 'medium' ? 'normal' : 'low',
             summary: summaryText,
             ...(candidate.linkedCardId ? { ref: { todoId: candidate.linkedCardId } } : {}),
           });
@@ -2903,7 +2914,8 @@ export function installMultiEngineAmbientRunner(): () => void {
         || useBotProfiles.getState().accountScope,
     );
 
-    const turnContext = await buildActiveBotTurnContext(scope).catch(() => null);
+    const turnContext = await buildActiveBotTurnContext(scope, undefined, 'ambient').catch(() => null);
+    if (resolveButlerAccountScope() !== scope) throw new Error(t('agent.codexWorkspace.accountSwitchedNotSent'));
     const trimmedText = input.text.trim();
     const combinedText =
       turnContext?.preamble && !trimmedText.includes('<rocketx_bot_identity>')

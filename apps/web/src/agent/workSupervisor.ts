@@ -231,7 +231,8 @@ export function createWorkSupervisor(ports: SupervisorPorts) {
       const deadline = card.state.deadlineAt != null && now >= card.state.deadlineAt;
       if (deadline || (exhausted && !ports.snapshot().actions.some((a) => a.todoId === card.id && activeAction(a)))) {
         const reason = deadline ? t('agent.workSup.deadlineWaiting')
-          : t('agent.workSup.budgetExhausted', { used: card.state.autoTurnsUsed, max: card.state.maxAutoTurns, failures: card.state.consecutiveFailures });
+          : card.state.consecutiveFailures >= 2 ? t('agent.workSup.failures', { count: card.state.consecutiveFailures })
+          : t('agent.workSup.budgetExhausted', { used: card.state.autoTurnsUsed, max: card.state.maxAutoTurns });
         if (card.state.waitState !== 'waiting_input' || card.state.waitReason !== reason) {
           await ports.updateCard(card.id, { waitState: 'waiting_input', waitReason: reason });
         }
@@ -306,10 +307,12 @@ export function createWorkSupervisor(ports: SupervisorPorts) {
       if ((card.state.requirementsVersion ?? 0) <= 0) continue;
       const actions = ports.snapshot().actions.filter((a) => a.todoId === card.id && !isNativeHostAction(a));
       const unknown = actions.filter((a) => !inFlight.has(a.id) && (a.state === 'verifying_delivery' || a.state === 'dispatched'));
-      const needsApproval = actions.some((a) => a.state === 'awaiting_approval');
+      const approvals = actions.filter((a) => a.state === 'awaiting_approval');
       const reason = unknown.length ? t('agent.workSup.notifyUnknownDelivery')
-        : needsApproval ? t('agent.workSup.notifyNeedsApproval')
-          : ['waiting_input', 'waiting_approval', 'blocked'].includes(card.state.waitState) ? card.state.waitReason || t('agent.workSup.notifyNeedsAttention')
+        : approvals.length > 1 ? t('agent.workSup.notifyNeedsApproval', { count: approvals.length })
+        : approvals.length ? t(`agent.workSup.approve.${approvals[0].actionKind}`)
+          : card.state.waitState === 'waiting_input' || card.state.waitState === 'waiting_approval' || card.state.waitState === 'blocked'
+            ? card.state.waitReason?.trim() || t(`agent.workSup.wait.${card.state.waitState}`)
             : card.state.stage === 'done' ? t('agent.workSup.notifyDone') : null;
       if (!reason) {
         const notices = ports.readNotices();

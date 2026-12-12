@@ -166,7 +166,7 @@ export function useI18n(): {
 }
 
 export function buildUiLanguageInstruction(locale: ResolvedLocale = getLocale()): string {
-  return t('ai.languageInstruction', undefined, locale);
+  return [t('ai.languageInstruction', undefined, locale), t('ai.userFacingWording', undefined, locale)].join('\n');
 }
 
 if (typeof window !== 'undefined') {

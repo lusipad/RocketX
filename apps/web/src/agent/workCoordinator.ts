@@ -251,7 +251,7 @@ export function verifyExternalEventAgainstLiveState(
   if (card.state.waitState === 'paused' || card.state.waitState === 'canceled') {
     return {
       stale: true,
-      reason: t('agent.workCoord.staleWaitState', { waitState: card.state.waitState }),
+      reason: t('agent.workCoord.staleWaitState', { waitState: t(`agent.portal.waitState.${card.state.waitState}`) }),
     };
   }
 
@@ -506,7 +506,7 @@ export function reconcilePendingDispatchActions(
         outcomes.push({
           actionId: action.id,
           nextState: 'verifying_delivery',
-          reason: t('agent.workCoord.reconcileNewSeq', { from: baselineSeq, to: session.lastEventSeq }),
+          reason: t('agent.workCoord.reconcileNewSeq'),
         });
         continue;
       }
@@ -517,7 +517,7 @@ export function reconcilePendingDispatchActions(
       outcomes.push({
         actionId: action.id,
         nextState: 'verifying_delivery',
-        reason: t('agent.workCoord.reconcileNewTurn', { from: turnMatch[1], to: session.lastTurnId }),
+        reason: t('agent.workCoord.reconcileNewTurn'),
       });
       continue;
     }

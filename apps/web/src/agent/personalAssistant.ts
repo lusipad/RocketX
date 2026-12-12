@@ -1,4 +1,4 @@
-import { t } from '../i18n';
+import { getLocale, t } from '../i18n';
 import type {
   ButlerAssistantDigest,
   ButlerMemoryEntry,
@@ -6,7 +6,7 @@ import type {
 import { useAcpAgents } from '../stores/acpAgents';
 import { isMemoryCurrent, isMemoryInWorkspace, useButlerMemory } from '../stores/butlerMemory';
 import { dateKey as formatDateKey, eventsForDate, isEventDone, useCalendar } from '../stores/calendar';
-import { useTodos } from '../stores/todos';
+import { useTodos, type Todo } from '../stores/todos';
 import { useWorkLedger } from '../stores/workLedger';
 
 export type PersonalAssistantBriefKind =
@@ -90,6 +90,39 @@ function kindTitle(kind: PersonalAssistantBriefKind, dateKey: string): string {
   }
 }
 
+// A message todo stores its original message in title. The editable action is in note.
+function todoLabel(todo: Todo): string {
+  const action = todo.mid && todo.note?.trim().split('\n', 1)[0];
+  return action || todo.title || todo.note || todo.excerpt || t('agent.assistant.unnamedTodo');
+}
+
+function todoDetails(todo: Todo, title: string) {
+  const note = todo.note?.trim();
+  const detail = note === title || note?.startsWith(`${title}\n`) ? note.slice(title.length).trim() : note;
+  const original = todo.mid && detail && detail === todo.excerpt?.trim();
+  return [
+    original ? t('agent.assistant.reason.quotedMessage', { text: detail }) : detail?.replace(/\s*\n\s*/g, ' '),
+    todo.roomName && todo.mid && t('agent.assistant.reason.room', { room: todo.roomName }),
+  ].filter((part): part is string => Boolean(part));
+}
+
+function sentences(parts: (string | undefined)[]): string {
+  const english = getLocale() === 'en-US';
+  return parts.filter((part): part is string => Boolean(part))
+    .map((part) => /[。！？.?!]$/u.test(part) ? part : part + (english ? '.' : '。'))
+    .join(english ? ' ' : '');
+}
+
+function workflowStatus(status: string): string {
+  switch (status) {
+    case 'waiting_approval': return t('agent.acpSurface.status.waitingApproval');
+    case 'running': return t('agent.acpSurface.status.running');
+    case 'connecting': return t('agent.acpSurface.status.connecting');
+    case 'ready': return t('agent.acpSurface.status.ready');
+    default: return t('agent.nativeScene.status.unknown');
+  }
+}
+
 export function generatePersonalAssistantBrief(
   kind: PersonalAssistantBriefKind,
   now: Date = new Date(),
@@ -133,6 +166,7 @@ export function generatePersonalAssistantBrief(
   const waitingApprovalCards = ledger.cards.filter(
     (c) => !c.done && c.state.waitState === 'waiting_approval',
   );
+  const waitingInputCards = ledger.cards.filter((c) => !c.done && c.state.waitState === 'waiting_input');
   const blockedCards = ledger.cards.filter(
     (c) => !c.done && c.state.waitState === 'blocked',
   );
@@ -162,7 +196,7 @@ export function generatePersonalAssistantBrief(
     if (s.runtimeStatus === 'running' || s.runtimeStatus === 'waiting_approval') {
       activeWorkflows.push({
         id: s.id,
-        title: s.title || s.nativeSessionId,
+        title: s.title || t('agent.assistant.md.unnamedWork'),
         runtime: s.runtime,
         status: s.runtimeStatus,
         workspaceRoot: s.workspaceRoot,
@@ -172,7 +206,7 @@ export function generatePersonalAssistantBrief(
 
   const commitments: PersonalAssistantCommitment[] = [];
   for (const todo of openTodos) {
-    const label = todo.title || todo.note || todo.excerpt || t('agent.assistant.unnamedTodo');
+    const label = todoLabel(todo);
     if (todo.committedTo?.trim()) {
       commitments.push({
         todoId: todo.id,
@@ -196,7 +230,7 @@ export function generatePersonalAssistantBrief(
   const focusCandidates: Array<{ score: number; item: PersonalAssistantFocusItem }> = [];
   for (const todo of openTodos) {
     const card = cardById.get(todo.id);
-    const title = todo.title || todo.note || todo.excerpt || t('agent.assistant.unnamedTodo');
+    const title = todoLabel(todo);
     const priority = todo.priority ?? 3;
     let score = (6 - Math.min(5, Math.max(1, priority))) * 15;
     const reasons: string[] = [];
@@ -207,6 +241,8 @@ export function generatePersonalAssistantBrief(
     } else if (todo.due === today) {
       score += 35;
       reasons.push(t('agent.assistant.reason.dueToday'));
+    } else if (todo.due) {
+      reasons.push(t('agent.assistant.reason.due', { due: todo.due }));
     }
     if (card?.state.waitState === 'waiting_approval') {
       score += 40;
@@ -225,16 +261,19 @@ export function generatePersonalAssistantBrief(
       score += 15;
       reasons.push(t('agent.assistant.reason.committedTo', { person: todo.committedTo.trim() }));
     }
+    if (todo.waitingFor?.trim()) reasons.push(t('butler.assistant.waitingFor', { person: todo.waitingFor.trim() }));
+    if (card?.state.waitReason?.trim() && card.state.waitState !== 'none') reasons.push(card.state.waitReason.trim());
     if (reasons.length === 0) {
       reasons.push(t('agent.assistant.reason.priority', { priority }));
     }
+    reasons.push(...todoDetails(todo, title).filter(detail => !reasons.includes(detail)));
 
     focusCandidates.push({
       score,
       item: {
         id: todo.id,
         title,
-        reason: reasons.join(' · '),
+        reason: sentences(reasons),
         priority,
         due: todo.due ?? null,
         stage: card?.state.stage,
@@ -274,75 +313,92 @@ export function generatePersonalAssistantBrief(
   };
 
   const actionItems: string[] = [];
-  if (metrics.waitingApprovalCount > 0) {
-    actionItems.push(t('agent.assistant.action.approvals', { count: metrics.waitingApprovalCount }));
+  const todoById = new Map(openTodos.map((todo) => [todo.id, todo]));
+  const requests = new Set<string>();
+  for (const session of acpActiveSessions) {
+    for (const permission of session.pendingPermissions) {
+      const operation = permission.toolCall?.title?.trim() || permission.reason?.trim();
+      const title = session.title || session.agentName;
+      actionItems.push(operation
+        ? t('agent.assistant.action.permission', { title, operation })
+        : t('agent.assistant.action.approvals', { title }));
+      if (session.linkedTodoId) requests.add(session.linkedTodoId);
+    }
   }
-  if (overdueTodos.length > 0) {
-    actionItems.push(t('agent.assistant.action.overdue', { count: overdueTodos.length }));
+  // One follow-up per task, even if the same item is overdue, blocked and waiting for someone.
+  const candidates = new Set([
+    ...waitingApprovalCards.map((card) => card.id),
+    ...waitingInputCards.map((card) => card.id),
+    ...blockedCards.map((card) => card.id),
+    ...focusItems.map((item) => item.id),
+  ]);
+  const summarized = new Set<string>();
+  for (const id of candidates) {
+    const todo = todoById.get(id);
+    const card = cardById.get(id);
+    if (requests.has(id) || card?.done || card?.state.waitState === 'paused' || card?.state.waitState === 'canceled') continue;
+    const title = todo ? todoLabel(todo) : card?.title;
+    if (!title) continue;
+    const waiting = todo?.waitingFor?.trim();
+    const due = todo?.due;
+    const waitState = card?.state.waitState;
+    const person = todo?.committedTo?.trim();
+    const needsContext = waitState === 'waiting_input' || waitState === 'waiting_approval' || waitState === 'blocked' || waiting;
+    let action: string;
+    if (waitState === 'waiting_approval') action = t('agent.assistant.action.approvals', { title });
+    else if (waitState === 'waiting_input') action = t('agent.assistant.action.input', { title });
+    else if (waiting) action = t('agent.assistant.action.waitingFor', { person: waiting, title });
+    else if (waitState === 'blocked') action = t('agent.assistant.action.blocked', { title });
+    else if (due && due < today) action = t('agent.assistant.action.overdue', { title, due });
+    else if (due === today) action = t('agent.assistant.action.dueToday', { title });
+    else continue;
+    const reason = card && card.state.waitState !== 'none'
+      ? card.state.waitReason?.trim() || card.state.nextStep?.trim()
+      : undefined;
+    const details = todo ? todoDetails(todo, title) : [];
+    actionItems.push(sentences([
+      action, reason,
+      person && t('agent.assistant.reason.committedTo', { person }),
+      needsContext && due ? (due === today ? t('agent.assistant.reason.dueToday') : t('agent.assistant.reason.due', { due })) : undefined,
+      ...details.filter(part => part !== reason),
+    ]));
+    summarized.add(id);
   }
-  if (kind === 'morning_brief' && dueTodayTodos.length > 0) {
-    actionItems.push(t('agent.assistant.action.dueToday', { count: dueTodayTodos.length }));
-  }
-  if (kind === 'evening_review') {
-    actionItems.push(
-      t('agent.assistant.action.eveningSummary', { todos: completedTodayTodos.length, events: completedTodayEvents }),
-    );
-  }
-  if (commitments.some((c) => c.direction === 'waiting_for')) {
-    const waitingCount = commitments.filter((c) => c.direction === 'waiting_for').length;
-    actionItems.push(t('agent.assistant.action.waitingFor', { count: waitingCount }));
-  }
-  if (actionItems.length === 0) {
-    actionItems.push(t('agent.assistant.action.steady'));
+  if (kind === 'evening_review' && (completedTodayTodos.length || completedTodayEvents)) {
+    actionItems.push(t('agent.assistant.action.eveningSummary', { todos: completedTodayTodos.length, events: completedTodayEvents }));
   }
 
+  const remainingFocus = focusItems.filter((item) => !summarized.has(item.id));
+  const remainingCommitments = commitments.filter((c) =>
+    !summarized.has(c.todoId) && !remainingFocus.some((item) => item.id === c.todoId));
+  const otherWork = activeWorkflows.filter((work) => !work.pendingApprovals);
   const title = kindTitle(kind, today);
   const mdLines: string[] = [
     `# ${title}`,
     '',
+    t('agent.assistant.md.actionsHeading'),
+    ...(actionItems.length ? actionItems.map((item) => `- ${item}`) : [t('agent.assistant.action.steady')]),
+    '',
     t('agent.assistant.md.metricsHeading'),
     t('agent.assistant.md.todosLine', { open: metrics.openTodos, overdue: metrics.overdueTodos, dueToday: metrics.dueTodayTodos, completedToday: metrics.completedTodayTodos }),
     t('agent.assistant.md.eventsLine', { total: metrics.todayEvents, completed: metrics.completedTodayEvents }),
-    t('agent.assistant.md.workflowsLine', { active: metrics.activeWorkflows, acp: metrics.acpActiveSessions, approvals: metrics.waitingApprovalCount, blocked: metrics.blockedCount }),
-    '',
-    t('agent.assistant.md.focusHeading'),
-    ...(focusItems.length > 0
-      ? focusItems.map((item) => `- **${item.title}** — ${item.reason}`)
-      : [t('agent.assistant.md.focusEmpty')]),
-    '',
-    t('agent.assistant.md.commitmentsHeading'),
-    ...(commitments.length > 0
-      ? commitments.map((c) => {
-          const duePart = c.due ? t('agent.assistant.md.duePart', { due: c.due }) : '';
-          return c.direction === 'committed_to'
-            ? t('agent.assistant.md.committedLine', { person: c.person, title: c.title, duePart })
-            : t('agent.assistant.md.waitingForLine', { person: c.person, title: c.title, duePart });
-        })
-      : [t('agent.assistant.md.commitmentsEmpty')]),
-    '',
-    t('agent.assistant.md.scheduleHeading'),
-    ...(schedule.length > 0
-      ? schedule.map((ev) => {
-          const time = ev.allDay ? t('agent.assistant.md.allDay') : [ev.startTime, ev.endTime].filter(Boolean).join('-') || t('agent.assistant.md.unscheduled');
-          return `- [${ev.done ? 'x' : ' '}] ${time} · ${ev.title}`;
-        })
-      : [t('agent.assistant.md.scheduleEmpty')]),
-    '',
-    t('agent.assistant.md.workflowsHeading'),
-    ...(activeWorkflows.length > 0
-      ? activeWorkflows.map(
-          (w) =>
-            t('agent.assistant.md.workflowLine', {
-              runtime: w.runtime,
-              title: w.title,
-              status: w.status,
-              approvalsPart: w.pendingApprovals ? t('agent.assistant.md.workflowPendingApprovals', { count: w.pendingApprovals }) : '',
-            }),
-        )
-      : [t('agent.assistant.md.workflowsEmpty')]),
-    '',
-    t('agent.assistant.md.actionsHeading'),
-    ...actionItems.map((item) => `- ${item}`),
+    t('agent.assistant.md.workflowsLine', { active: metrics.activeWorkflows, approvals: metrics.waitingApprovalCount, blocked: metrics.blockedCount }),
+    ...(remainingFocus.length ? ['', t('agent.assistant.md.focusHeading')] : []),
+    ...remainingFocus.map((item) => `- **${item.title}** — ${item.reason}`),
+    ...(remainingCommitments.length ? ['', t('agent.assistant.md.commitmentsHeading')] : []),
+    ...remainingCommitments.map((c) => {
+      const duePart = c.due ? t('agent.assistant.md.duePart', { due: c.due }) : '';
+      return c.direction === 'committed_to'
+        ? t('agent.assistant.md.committedLine', { person: c.person, title: c.title, duePart })
+        : t('agent.assistant.md.waitingForLine', { person: c.person, title: c.title, duePart });
+    }),
+    ...(schedule.length ? ['', t('agent.assistant.md.scheduleHeading')] : []),
+    ...schedule.map((ev) => {
+      const time = ev.allDay ? t('agent.assistant.md.allDay') : [ev.startTime, ev.endTime].filter(Boolean).join('-') || t('agent.assistant.md.unscheduled');
+      return `- [${ev.done ? 'x' : ' '}] ${time} · ${ev.title}`;
+    }),
+    ...(otherWork.length ? ['', t('agent.assistant.md.workflowsHeading')] : []),
+    ...otherWork.map((w) => t('agent.assistant.md.workflowLine', { title: w.title, status: workflowStatus(w.status) })),
   ];
 
   return {

@@ -279,12 +279,18 @@ test('工作台双视图防火墙、实体归并、只读方案草稿交付与�
   // 2) 验证 D3：「重构工作台体验」卡片行展示「已备好方案草稿」胶囊，点开即可一键派发执行
   const activeCardBtn = page.getByRole('button', { name: '重构工作台体验', exact: true });
   await expect(activeCardBtn.getByTestId('prepared-draft-pill')).toBeVisible();
+  await expect(activeCardBtn).toContainText('PR #418 因顶栏选择器变更导致冒烟用例超时');
   await activeCardBtn.click();
 
-  const draftBanner = page.getByRole('region', { name: 'AI 幕僚预调查方案草稿' });
+  const draftBanner = page.getByRole('region', { name: '管家的处理建议' });
   await expect(draftBanner).toContainText('PR #418 因顶栏选择器变更导致冒烟用例超时');
   await expect(draftBanner.getByTestId('recalled-memory-pill')).toContainText('已结合 1 条长期记忆');
-  await draftBanner.getByRole('button', { name: '交由管家执行方案' }).click();
+  await expect(draftBanner).toContainText('这次分析没有修改你的代码');
+  await expect(draftBanner.getByText('playwright-smoke', { exact: true })).toBeHidden();
+  await draftBanner.getByText('查看未通过的检查').click();
+  await expect(draftBanner.getByText('playwright-smoke', { exact: true })).toBeVisible();
+  await expect(draftBanner).not.toContainText('<rocketx_long_term_memory>');
+  await draftBanner.getByRole('button', { name: '让管家处理' }).click();
 
   const handoffs = await page.evaluate(() => (window as any).__butlerHandoffs);
   expect(handoffs).toHaveLength(1);
@@ -311,7 +317,7 @@ test('工作台双视图防火墙、实体归并、只读方案草稿交付与�
   await expect(triageRegion).toBeVisible();
 
   // 一键清理 v0.55.0 已解决的 Issue #405
-  await triageRegion.getByRole('button', { name: /清理建议忽略项/ }).click();
+  await triageRegion.getByRole('button', { name: /按建议忽略/ }).click();
   await expect(triageRegion.getByText('Legacy alert noise on main screen')).toHaveCount(0);
 
   // 一键将本地 Claude 会话并入「重构工作台体验」而不产生重复卡片
@@ -320,7 +326,7 @@ test('工作台双视图防火墙、实体归并、只读方案草稿交付与�
 
   // 接纳 ADO !77 进入「我的工作」
   const adoItem = triageRegion.locator('[data-triage-key="remote:ado:pr:IdentityCore:77"]');
-  await adoItem.getByRole('button', { name: '接纳为工作' }).click();
+  await adoItem.getByRole('button', { name: '加入我的工作' }).click();
 
   // 自动回到「我的工作」，新接纳的 ADO !77 在列，且「重构工作台体验」行展示聚合后的「2 会话」足迹！
   await expect(page.getByRole('tab', { name: /我的工作/ })).toHaveAttribute('aria-selected', 'true');

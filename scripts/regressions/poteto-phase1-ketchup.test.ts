@@ -1676,7 +1676,7 @@ test(
     assert.match(capturedPrompt, /do NOT force-push/i);
     assert.match(capturedPrompt, /Never run `git push --force`, `git reset --hard`/);
 
-    // Fallback to composer seed when startBotSession throws
+    // Keep the private rollback draft in the assistant, never in the room composer.
     useUI.setState({ butlerView: 'ketchup', composerSeed: null });
     setBotOrchestrationDriversForTests({
       startCodexBotThread: async () => {
@@ -1693,7 +1693,11 @@ test(
       reason: 'seeded_composer_fallback',
     });
     assert.equal(useUI.getState().butlerView, 'conversation');
-    assert.ok(useUI.getState().composerSeed?.text.includes('git revert'));
+    assert.equal(useUI.getState().composerSeed, null);
+    const draft = useCodexWorkspace.getState().composerDraft;
+    assert.match(draft, /git revert/);
+    assert.match(draft, /Patch/);
+    assert.doesNotMatch(draft, /untrusted_|SECURITY FENCE|000011112222/);
   }),
 );
 

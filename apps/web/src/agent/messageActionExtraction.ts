@@ -50,6 +50,10 @@ export interface WorkItemPrefill {
 
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
+function localDate(date: Date) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
 function validDate(value: unknown): string | undefined {
   const due = optionalString(value, 'due');
   if (!due) return undefined;
@@ -104,7 +108,7 @@ export async function extractMessageAction(
         content: [
           t('agent.extraction.sys1'),
           t('agent.extraction.sys2'),
-          t('agent.extraction.sys3', { date: `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}` }),
+          t('agent.extraction.sys3', { date: localDate(now) }),
           t('agent.extraction.sys4'),
           t('agent.extraction.sys5'),
           t('agent.extraction.sys6'),
@@ -124,14 +128,29 @@ export async function extractMessageAction(
       },
     ],
   });
-  return parseDraft(value, input);
+  const draft = parseDraft(value, input);
+  // Only remove the relative day when the date field already says exactly that.
+  // The time, delivery constraints and original message must remain available.
+  const day = draft.description?.match(/^(今天|明天|后天)(?=上午|中午|下午|晚上|早上|凌晨|\d{1,2}[:：点])/u)?.[1];
+  if (day && draft.due) {
+    const date = new Date(now);
+    date.setDate(date.getDate() + ['今天', '明天', '后天'].indexOf(day));
+    if (localDate(date) === draft.due) draft.description = draft.description?.slice(day.length);
+  }
+  return draft;
 }
 
 export function toTodoPrefill(draft: MessageActionDraft, originalText: string): TodoPrefill {
+  let detail = draft.description?.trim() ?? '';
+  if (draft.title.includes(detail)) detail = '';
+  if (detail.startsWith(draft.title)) {
+    const rest = detail.slice(draft.title.length);
+    if (/^[\s:：，。,.·—]/u.test(rest)) detail = rest.replace(/^[\s:：，。,.·—]+/u, '');
+  }
   return {
     ...draft.source,
     excerpt: originalText,
-    note: draft.title,
+    note: detail ? `${draft.title}\n${detail}` : draft.title,
     due: draft.due,
   };
 }

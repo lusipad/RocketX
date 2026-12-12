@@ -38,6 +38,7 @@ import {
   mergeTriageItemIntoCard,
   readCurrentTriageInboxItems,
   resetWorkIntelligenceForTests,
+  runWorkDraftPreInvestigator,
   runWorkIntelligencePipeline,
   setWorkIntelligenceModelRunnerForTests,
   snoozeTriageItem,
@@ -49,6 +50,7 @@ import {
   setWorkRemoteRadarDriversForTests,
 } from '../../apps/web/src/agent/workRemoteRadar';
 import { buildCardEntityFootprint } from '../../apps/web/src/lib/workIntelligence';
+import { getLocalePreference, setLocalePreference, t } from '../../apps/web/src/i18n';
 import { resolveButlerAccountScope } from '../../apps/web/src/stores/butlerMemory';
 import { useTodos } from '../../apps/web/src/stores/todos';
 import { useWorkbench } from '../../apps/web/src/stores/workbench';
@@ -102,6 +104,56 @@ function resetAll() {
     focusWorkId: null,
   });
 }
+
+test('同一个 PR 从待办进入工作卡，分析失败时只报告已知事实，执行指令保留原始证据', async () => {
+  resetAll();
+  const locale = getLocalePreference();
+  const htmlUrl = 'https://github.com/acme/desk/pull/42';
+  const headSha = '1234abcd5678';
+  try {
+    setLocalePreference('zh-CN');
+    useWorkPanelView.getState().setGithubRadar({
+      configured: true, viewerLogin: 'lin', repos: [{ owner: 'acme', repo: 'desk', workspaceRoots: [] }],
+      issues: [], fetchedAt: Date.now(),
+      prs: [{
+        owner: 'acme', repo: 'desk', number: 42, title: '导出账单', author: 'lin', state: 'open',
+        merged: false, draft: false, headRef: 'feat/export', headSha, baseRef: 'main', requestedReviewers: [],
+        reviewState: 'none', ciState: 'failing', failedCheckNames: ['unit-test-export'], htmlUrl,
+        createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+      }],
+    });
+    const [item] = readCurrentTriageInboxItems();
+    assert.equal(item.title, '导出账单');
+    assert.match(item.reason, /自动检查.*没通过.*报错/);
+    assert.doesNotMatch(item.reason, /unit-test-export/);
+    assert.match(item.subtitle!, /unit-test-export/);
+    setLocalePreference('en-US');
+    assert.match(readCurrentTriageInboxItems()[0].reason, /check.*failed.*error/i);
+    setLocalePreference('zh-CN');
+
+    const card = await useWorkLedger.getState().createCard({ title: item.title, note: htmlUrl, stage: 'in_progress' });
+    setWorkRemoteRadarDriversForTests({
+      fetchGithubPrFailedChecks: async () => ({
+        owner: 'acme', repo: 'desk', prNumber: 42, prTitle: item.title, headRef: 'feat/export', headSha, totalChecks: 1,
+        failedChecks: [{ name: 'unit-test-export', conclusion: 'failure', status: 'completed',
+          detailsUrl: htmlUrl, summary: 'Mismatch', logTail: 'AssertionError: date column', logTruncated: false }],
+      }),
+    });
+    setWorkIntelligenceModelRunnerForTests(async () => { throw new Error('model unavailable'); });
+    assert.equal(await runWorkDraftPreInvestigator(), 1);
+    const brief = useWorkPanelView.getState().preparedBriefs[card.id];
+    assert.match(brief.headline, /#42.*自动检查.*没通过/);
+    assert.match(brief.rootCause, /还没查清/);
+    assert.match(brief.draftPlan[0], /第一条报错/);
+    assert.deepEqual(brief.failedChecks, ['unit-test-export']);
+    assert.doesNotMatch([brief.headline, brief.rootCause, ...brief.draftPlan].join(' '), /AssertionError|untrusted_ci_logs|已完成.*预诊/);
+    assert.match(brief.executionPrompt, /<untrusted_ci_logs>[\s\S]*AssertionError: date column[\s\S]*<\/untrusted_ci_logs>/);
+    assert.match(t('agent.workPanel.draft.readOnlyHint'), /没有修改/);
+  } finally {
+    setLocalePreference(locale);
+    resetAll();
+  }
+});
 
 test('D1 + D2：外部动态与未绑会话隔离进入「待分拣」，高置信同分支/同单据静默归并至已有工作且不重复建卡', async () => {
   resetAll();
@@ -352,7 +404,7 @@ test('D3 + D4：在办卡遇 CI 失败时后台只读预调查并交付方案草
   const now = Date.now();
   const scope = resolveButlerAccountScope();
   const handoffs: Array<{ prompt: string; title: string }> = [];
-  const modelCalls: Array<{ purpose: string; input: string }> = [];
+  const modelCalls: Array<{ purpose: string; systemPrompt: string; input: string }> = [];
 
   const activeCiCard = await useWorkLedger.getState().createCard({
     title: '实现 Token 统计面板导出',
@@ -483,8 +535,8 @@ test('D3 + D4：在办卡遇 CI 失败时后台只读预调查并交付方案草
     },
   });
 
-  setWorkIntelligenceModelRunnerForTests(async ({ purpose, input }) => {
-    modelCalls.push({ purpose, input });
+  setWorkIntelligenceModelRunnerForTests(async ({ purpose, input, systemPrompt }) => {
+    modelCalls.push({ purpose, input, systemPrompt });
     if (purpose === 'draft_brief') {
       assert.match(input, /<untrusted_external_evidence>/);
       assert.match(input, /CSV BOM header mismatch/);
@@ -510,6 +562,9 @@ test('D3 + D4：在办卡遇 CI 失败时后台只读预调查并交付方案草
   const brief = useWorkPanelView.getState().preparedBriefs[activeCiCard.id];
   assert.ok(brief, '应在受阻在办卡上生成已备好的方案草稿');
   assert.match(brief.headline, /UTF-8 BOM/);
+  assert.deepEqual(brief.failedChecks, ['unit-test-export']);
+  assert.match(modelCalls.find((call) => call.purpose === 'draft_brief')!.systemPrompt, /日常用语.*还没查清/);
+  assert.match(modelCalls.find((call) => call.purpose === 'triage_and_entity')!.systemPrompt, /日常用语.*下一步/);
   assert.equal(brief.draftPlan.length, 2);
 
   // 二次轮询同一 headSha 绝不重复拉取日志消耗 Token

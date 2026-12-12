@@ -17,6 +17,7 @@
  *    `buildBotSessionPreamble` for `codexWorkspace` / `ButlerConversation` turns.
  */
 
+import { getLocale, t } from '../i18n';
 import type { AttentionItem } from '../lib/agentAttention';
 import { containsAnySecret } from '../lib/botLookAround';
 import {
@@ -28,7 +29,6 @@ import {
 import {
   BUILTIN_BUTLER_BOT_ID,
   buildBotSessionPreamble,
-  buildButlerPstackPolicy,
   createDefaultLocalButlerBot,
   detectBotSecretPattern,
   isBotPermissionMode,
@@ -40,7 +40,6 @@ import {
 import {
   DEFAULT_VETO_DELAY_SECONDS,
   buildHardRulePromotionSpec,
-  formatVetoCountdown,
   isVetoActionKind,
   type BotVetoActionRecord,
   type RecurrentCorrectionCandidate,
@@ -106,6 +105,8 @@ import { useWorkLedger } from '../stores/workLedger';
 import { capDelegationAutonomy, type WorkAutonomyMode } from './chiefOfStaff';
 import { agentDeviceId } from './device';
 import { renderDispatchSpec } from './dispatchSpec';
+import { partnerSoul } from './partnerPrompt';
+import { butlerTurnPolicy } from './partnerTurn';
 
 const DEFAULT_LOCAL_SCOPE = 'local-user@local';
 const MAILBOX_POLL_LIMIT = 200;
@@ -247,6 +248,7 @@ export interface WorkerOriginLookupQuery {
 export interface StartLightweightBotWorkerInput {
   originBotId: string;
   title: string;
+  displayGoal?: string;
   prompt: string;
   workspaceRoot: string;
   agentId?: string;
@@ -690,7 +692,8 @@ const defaultDrivers: BotOrchestrationDrivers = {
       acp.setActiveSession(existing.sessionKey);
       if (combinedPrompt) {
         if (existing.status === 'running' || existing.status === 'waiting_approval') {
-          acp.enqueuePrompt(existing.sessionKey, combinedPrompt);
+          // Resolve the chief's method when dequeued so edits made while busy take effect.
+          acp.enqueuePrompt(existing.sessionKey, bot.id === BUILTIN_BUTLER_BOT_ID && trimmedPrompt ? trimmedPrompt : combinedPrompt);
         } else {
           await acp.sendPrompt(existing.sessionKey, combinedPrompt, { injectMemory: false });
         }
@@ -1206,7 +1209,7 @@ export async function startLightweightBotWorker(
     cleanedAcceptance.length > 0
       ? cleanedAcceptance
       : [
-          `Complete "${title}" in workspace and report structured findings/changes back to Bot "${originBot.name}".`,
+          t('agent.reminder.workerSuccess', { title, bot: originBot.name }),
         ];
 
   let card: NativeWorkCard;
@@ -1221,10 +1224,10 @@ export async function startLightweightBotWorker(
     card = await ledger.createCard({
       requestId: normalizeOptionalString(input.requestId) ?? createUuid(`bot-worker-${originBot.slug}`),
       title,
-      note: `Delegated by Bot ${originBot.name} (${originBot.id}) · Workspace: ${baseWorkspaceRoot}`,
+      note: t('agent.reminder.workerNote', { bot: originBot.name, repo: baseWorkspaceRoot.split(/[\\/]/).pop() || baseWorkspaceRoot }),
       priority: 2,
       stage: 'in_progress',
-      goal: prompt.slice(0, 600),
+      goal: (input.displayGoal?.trim() || prompt).slice(0, 600),
       ownerKind: 'ai_dispatched',
       autonomyMode: effectiveAutonomy,
       visibility: 'private',
@@ -1252,7 +1255,7 @@ export async function startLightweightBotWorker(
           repo: baseWorkspaceRoot,
           rid: card.rid,
           headSha: null,
-          title: `Workspace: ${baseWorkspaceRoot}`,
+          title: t('agent.reminder.project', { path: baseWorkspaceRoot }),
           webUrl: null,
           stateSnapshot: 'workspace',
         })
@@ -1282,7 +1285,7 @@ export async function startLightweightBotWorker(
         repo: null,
         rid: card.rid,
         headSha: worktree.headSha,
-        title: `Worktree: ${worktree.branch}`,
+        title: t('agent.reminder.branchCreated', { branch: worktree.branch }),
         webUrl: null,
         stateSnapshot: 'isolated_worktree',
       })
@@ -2027,19 +2030,27 @@ function isSkippedOnlyBecauseBotPaused(
   return Boolean(target?.paused);
 }
 
+function displayWakeupSummary(directive: BotWakeupDirective): string {
+  // Keep the original execution envelope in the mailbox and model context.
+  if (directive.kind === 'gate' && directive.senderId === 'rocketx:veto_daemon'
+    && directive.dispatchId.startsWith('veto-exec:')) {
+    const approval = directive.summary.match(/^\[Veto Window Approved\] (external_reply|git_push_pr): (.+)$/s);
+    if (approval) return t(approval[1] === 'external_reply' ? 'agent.reminder.checkReply' : 'agent.reminder.checkPush', {
+      detail: approval[2],
+    });
+  }
+  return directive.summary || t('agent.reminder.delivery');
+}
+
 function buildWakeupAttentionItem(
   directive: BotWakeupDirective,
   now: number,
   fallbackReason?: string,
 ): AttentionItem {
-  const eventLabel =
-    directive.handoffKind === 'worker_completion'
-      ? 'Worker Report'
-      : directive.handoffKind === 'workspace_handover'
-        ? 'Workspace Handover'
-        : directive.handoffKind === 'bot_to_bot'
-          ? 'Bot Message'
-          : directive.kind;
+  const eventLabel = t(directive.kind === 'gate' || directive.kind === 'escalation' ? 'agent.reminder.confirm'
+    : directive.handoffKind === 'workspace_handover' ? 'agent.reminder.takeover'
+    : directive.kind === 'ask' ? 'agent.reminder.question'
+    : directive.kind === 'worker_done' ? 'agent.reminder.taskReport' : 'agent.reminder.newMessage');
 
   const isUrgent =
     Boolean(fallbackReason) || directive.kind === 'escalation' || directive.kind === 'gate';
@@ -2057,9 +2068,7 @@ function buildWakeupAttentionItem(
     bucket,
     severity,
     title: `${directive.botName} · ${eventLabel}`,
-    summary: fallbackReason
-      ? `${directive.summary} (${fallbackReason})`
-      : directive.summary,
+    summary: [displayWakeupSummary(directive), fallbackReason].filter(Boolean).join(' '),
     workspaceRoot: directive.workspaceRoot,
     provider: `bot:${directive.botSlug}`,
     targetView: directive.engineKind === 'acp' ? 'acp-hub' : 'conversation',
@@ -2230,19 +2239,19 @@ function buildProposeCreateAttentionItem(
   createdAt: number,
   now: number,
 ): AttentionItem {
-  const details: string[] = [];
-  if (parsed.engineKind) details.push(`engine=${parsed.engineKind}`);
-  if (parsed.permissionMode) details.push(`permission=${parsed.permissionMode}`);
-  if (parsed.templateId) details.push(`template=${parsed.templateId}`);
-  const detailSuffix = details.length > 0 ? ` [${details.join(', ')}]` : '';
+  const scope = !parsed.permissionMode ? '' : t(parsed.permissionMode === 'readonly'
+    ? 'agent.reminder.scopeReadonly' : parsed.permissionMode === 'confirm'
+      ? 'agent.reminder.scopeConfirm' : 'agent.reminder.scopeAuto');
 
   return {
     id: `bot-propose-create:${parsed.slug}:${parsed.messageId}`,
     sourceKind: 'butler_approval',
     bucket: 'needs_you',
     severity: 'high',
-    title: `Bot Creation Proposal · ${parsed.name} (${parsed.slug})`,
-    summary: `Proposed by ${originBot.name} (${originBot.id}) via ${parsed.bridgeSource}: "${parsed.name}" (${parsed.slug}) — ${parsed.purpose}${detailSuffix}. Owner confirmation in Bot Studio is required before creating this Bot.`,
+    title: t('agent.reminder.proposeTitle', { name: parsed.name }),
+    summary: t('agent.reminder.proposeWhy', {
+      from: originBot.name, name: parsed.name, slug: parsed.slug, purpose: parsed.purpose, scope,
+    }),
     workspaceRoot: null,
     provider: `bot:${originBot.slug}`,
     targetView: 'conversation',
@@ -2257,7 +2266,6 @@ function buildBridgeFailureAttentionItem(
   parsed: ParsedBridgeActionEnvelope,
   originBot: BotProfileRecord | null,
   attempts: number,
-  errMsg: string,
   createdAt: number,
   now: number,
 ): AttentionItem {
@@ -2266,8 +2274,12 @@ function buildBridgeFailureAttentionItem(
     sourceKind: 'butler_approval',
     bucket: 'needs_you',
     severity: 'high',
-    title: `${originBot?.name ?? parsed.originBotId} · Bridge Action Failed (${parsed.kind})`,
-    summary: `Bridge action "${parsed.kind}" (${parsed.bridgeSource}) failed after ${attempts} attempts: ${errMsg}`,
+    title: t('agent.reminder.couldNotStart', {
+      bot: originBot?.name ?? t('agent.reminder.helper'),
+      action: t(parsed.kind === 'propose_create' ? 'agent.reminder.add'
+        : parsed.kind === 'handover_workspace' ? 'agent.reminder.handover' : 'agent.reminder.delegate'),
+    }),
+    summary: t('agent.reminder.startFailed', { count: attempts }),
     workspaceRoot: 'workspaceRoot' in parsed ? parsed.workspaceRoot : null,
     provider: `bot:${originBot?.slug ?? parsed.originBotId}`,
     targetView: originBot?.engineKind === 'acp' ? 'acp-hub' : 'conversation',
@@ -2588,7 +2600,6 @@ export async function pollAndDispatchBotWakeups(
                     bridgeAction,
                     originBot,
                     attempts,
-                    errMsg,
                     message.createdAt,
                     activeDrivers.now(),
                   ),
@@ -2672,11 +2683,8 @@ export async function pollAndDispatchBotWakeups(
         wokenCount += 1;
         if (directive.kind === 'worker_done' || directive.kind === 'escalation') {
           emitBackgroundBotDesktopNotification({
-            title:
-              directive.kind === 'escalation'
-                ? `${directive.botName}: escalation received`
-                : `${directive.botName}: worker completed`,
-            body: directive.summary || `Background ${directive.kind} delivered.`,
+            title: buildWakeupAttentionItem(directive, activeDrivers.now()).title,
+            body: displayWakeupSummary(directive),
             tag: `bot-wakeup:${scope}:${directive.messageId}`,
             botId: directive.botId,
             openAttentionDrawer: directive.kind === 'escalation',
@@ -2702,7 +2710,7 @@ export async function pollAndDispatchBotWakeups(
                 buildWakeupAttentionItem(
                   directive,
                   activeDrivers.now(),
-                  `Delivery failed after ${attempts} attempts: ${errMsg}`,
+                  t('agent.reminder.deliveryError', { count: attempts }),
                 ),
               );
             } catch {
@@ -2798,6 +2806,7 @@ function formatLinkedWorkersSummary(workers: readonly WorkerOriginRecord[]): str
 export async function buildActiveBotTurnContext(
   accountScope: string,
   botId?: string | null,
+  mode: 'interactive' | 'ambient' = 'interactive',
 ): Promise<ActiveBotTurnContext> {
   const scope = normalizeScope(accountScope);
   let state = useBotProfiles.getState();
@@ -2832,14 +2841,16 @@ export async function buildActiveBotTurnContext(
 
   const linkedWorkers = listWorkerOriginsForBot(bot.id);
   const linkedWorkersSummary = formatLinkedWorkersSummary(linkedWorkers);
+  const chief = bot.id === BUILTIN_BUTLER_BOT_ID && resolveButlerAccountScope() === scope;
+  const style = chief && mode === 'ambient' ? partnerSoul(scope) : '';
   const identity = buildBotSessionPreamble({
     bot,
-    soulContent: home?.soulContent ?? null,
+    soulContent: [style, home?.soulContent].filter(Boolean).join('\n\n'),
     memoryContent: home?.memoryContent ?? null,
     linkedWorkersSummary,
   });
-  const pstack = bot.id === BUILTIN_BUTLER_BOT_ID && bot.engineKind === 'acp' ? await bundledPstackForAcp(scope) : undefined;
-  const preamble = pstack?.enabled ? buildButlerPstackPolicy(pstack, identity) : identity;
+  const pstack = chief && bot.engineKind === 'acp' && !style ? await bundledPstackForAcp(scope) : undefined;
+  const preamble = chief && !style ? await butlerTurnPolicy(scope, pstack, identity, false, bot.engineKind) : identity;
 
   return {
     accountScope: scope,
@@ -2934,7 +2945,7 @@ export async function startBotSession(
       bot,
       agentId,
       homeDir: bot.homeDir,
-      title: `${bot.name} · Bot Session`,
+      title: bot.name,
       preamble: turnContext.preamble,
       initialPrompt,
       existingSessionKey: bot.activeAcpSessionKey,
@@ -3314,14 +3325,26 @@ function buildVetoScheduledAttentionItem(
   record: BotVetoActionRecord,
   now: number,
 ): AttentionItem {
-  const countdown = formatVetoCountdown(record.expiresAt, now);
+  const action = t(({
+    delegate_worker: 'agent.reminder.delegate', handover_workspace: 'agent.reminder.handover',
+    rule_promotion: 'agent.reminder.promotion', git_push_pr: 'agent.reminder.publish',
+    external_reply: 'agent.reminder.reply',
+  } as const)[record.kind]);
+  const due = new Date(record.expiresAt);
+  const time = due.toLocaleString(getLocale(), {
+    ...(due.toDateString() === new Date(now).toDateString() ? {} : { month: 'short', day: 'numeric' }),
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  });
+  const external = record.kind === 'git_push_pr' || record.kind === 'external_reply';
+  const plan = t(record.expiresAt <= now ? 'agent.reminder.queuedNow'
+    : external ? 'agent.reminder.queueReview' : 'agent.reminder.queued', { time, action });
   return {
     id: `bot-veto:${record.id}`,
     sourceKind: 'work_card',
     bucket: 'working',
     severity: 'info',
-    title: `${bot.name} · Veto Window (${countdown.label}): ${record.title}`,
-    summary: `${record.summary} [${record.kind} · veto window ${countdown.label}]`,
+    title: `${bot.name} · ${record.title}`,
+    summary: `${plan} ${record.summary}`,
     workspaceRoot: bot.linkedWorkspaces[0] ?? null,
     provider: `bot:${bot.slug}`,
     targetView: bot.engineKind === 'acp' ? 'acp-hub' : 'conversation',
@@ -3335,7 +3358,6 @@ function buildVetoScheduledAttentionItem(
 function buildVetoReceiptAttentionItem(
   bot: BotProfileRecord,
   record: BotVetoActionRecord,
-  mailboxMessageId: string,
   workspaceRoot: string | null,
   now: number,
 ): AttentionItem {
@@ -3344,8 +3366,8 @@ function buildVetoReceiptAttentionItem(
     sourceKind: 'work_card',
     bucket: 'done',
     severity: 'info',
-    title: `${bot.name} · Veto Approved (${record.kind})`,
-    summary: `Queued fenced execution envelope for "${record.title}" (mailbox ${mailboxMessageId}).`,
+    title: t('agent.reminder.receipt', { bot: bot.name, title: record.title }),
+    summary: t(record.kind === 'external_reply' ? 'agent.reminder.replyReceipt' : 'agent.reminder.publishReceipt'),
     workspaceRoot,
     provider: `bot:${bot.slug}`,
     targetView: bot.engineKind === 'acp' ? 'acp-hub' : 'conversation',
@@ -3512,7 +3534,7 @@ export async function executeReadyVetoAction(
       return { vetoId, executed: false, skipped: true, reason: 'bot_paused' };
     }
 
-    let executionReason = `Executed veto action (${record.kind})`;
+    let executionReason: string;
     let workerDispatchId: string | undefined;
     let mailboxMessageId: string | undefined;
 
@@ -3557,6 +3579,7 @@ export async function executeReadyVetoAction(
           accountScope: scope,
           originBotId: bot.id,
           title,
+          displayGoal: record.summary || title,
           prompt,
           workspaceRoot,
           agentId: optionalPayloadString(payload, 'agentId'),
@@ -3570,7 +3593,7 @@ export async function executeReadyVetoAction(
           requestId: optionalPayloadString(payload, 'requestId') ?? `veto:${vetoId}`,
         });
         workerDispatchId = dispatched.dispatchId;
-        executionReason = `Dispatched worker ${dispatched.dispatchId} (autonomy=${dispatched.autonomyMode})`;
+        executionReason = t('agent.reminder.assigned');
       } else if (record.kind === 'handover_workspace') {
         const targetBotRef = requirePayloadString(payload, 'targetBot');
         const workspaceRoot = assertSafeWorkspaceRoot(
@@ -3615,7 +3638,7 @@ export async function executeReadyVetoAction(
           maxHops,
         });
         mailboxMessageId = handedOver.message.id;
-        executionReason = `Handed over workspace ${workspaceRoot} to ${handedOver.targetBot.id} (mailbox ${handedOver.message.id})`;
+        executionReason = t('agent.reminder.assignedTo', { name: handedOver.targetBot.name });
       } else if (record.kind === 'git_push_pr' || record.kind === 'external_reply') {
         const parsedEvidence = parseOptionalVetoEvidence(record.evidenceJson);
         const workspaceRoot =
@@ -3667,11 +3690,11 @@ export async function executeReadyVetoAction(
           bodyJson,
         });
         mailboxMessageId = sent.id;
-        executionReason = `Queued fenced ${record.kind} mailbox envelope ${sent.id} for bot ${bot.id}`;
+        executionReason = t(record.kind === 'external_reply' ? 'agent.reminder.replyReceipt' : 'agent.reminder.publishReceipt');
 
         try {
           activeDrivers.surfaceAttention(
-            buildVetoReceiptAttentionItem(bot, record, sent.id, workspaceRoot, activeDrivers.now()),
+            buildVetoReceiptAttentionItem(bot, record, workspaceRoot, activeDrivers.now()),
           );
         } catch {
           // Receipt attention failure must not roll back a queued mailbox execution.
@@ -3815,6 +3838,7 @@ async function runSingleVetoDrainPass(
   }
 
   const settledForLookAround: Array<{ id: string; status: 'executed' | 'vetoed' }> = [];
+  let notification = '';
 
   for (const record of readyRecords) {
     if (!isPollStillCurrentForScope(epoch, scope)) {
@@ -3823,9 +3847,11 @@ async function runSingleVetoDrainPass(
     const outcome = await executeReadyVetoAction(scope, record);
     if (outcome.executed) {
       executedCount += 1;
+      notification = `${record.title} · ${outcome.reason}`;
       settledForLookAround.push({ id: record.id, status: 'executed' });
     } else if (!outcome.skipped && outcome.error) {
       failedCount += 1;
+      notification = t('agent.reminder.failedAction', { title: record.title });
       errors.push(`Veto "${record.id}" (${record.kind}): ${outcome.error}`);
     }
   }
@@ -3853,12 +3879,10 @@ async function runSingleVetoDrainPass(
   }
 
   if (executedCount > 0 || failedCount > 0) {
-    const parts: string[] = [];
-    if (executedCount > 0) parts.push(`${executedCount} executed`);
-    if (failedCount > 0) parts.push(`${failedCount} failed`);
     emitBackgroundBotDesktopNotification({
-      title: failedCount > 0 ? 'Bot auto-veto completed with failures' : 'Bot auto-veto executed',
-      body: `Auto-veto queue: ${parts.join(', ')}.`,
+      title: t(failedCount > 0 ? 'agent.reminder.queueFailed' : 'agent.reminder.queueStarted'),
+      body: executedCount + failedCount === 1 ? notification
+        : t('agent.reminder.queueCounts', { started: executedCount, failed: failedCount }),
       tag: `bot-veto-drain:${scope}`,
       openAttentionDrawer: true,
     });
@@ -4023,7 +4047,7 @@ export async function planAndStartNarrowPrPipeline(input: {
   }
 
   const stage1 = plan.stages[0];
-  const stageOneTitle = truncateText(`[pstack 1/4 ${stage1.id}] ${plan.title}`, 200);
+  const stageOneTitle = truncateText(t('agent.reminder.stepOne', { title: plan.title }), 200);
   const workerAgentId =
     explicitCoderId
       ? (explicitCoderId === 'codex' ? undefined : explicitCoderId)
@@ -4040,13 +4064,10 @@ export async function planAndStartNarrowPrPipeline(input: {
   const shouldUseVeto =
     input.useVetoWindow !== undefined ? Boolean(input.useVetoWindow) : optimisticEnabled;
 
+  const vetoSummary = t('agent.reminder.stepDetail', {
+    files: plan.budget.maxFiles, lines: plan.budget.maxChangedLines, reviewer: plan.reviewer.reviewerAgentId,
+  });
   if (shouldUseVeto) {
-    const vetoSummary = truncateText(
-      `Stage 1/4 (${stage1.id}): reproduce "${plan.title}" with a failing RED test first ` +
-        `(budget <= ${plan.budget.maxFiles} files, <= ${plan.budget.maxChangedLines} lines; ` +
-        `reviewer: ${plan.reviewer.reviewerAgentId}, heterogeneous=${String(plan.reviewer.heterogeneous)}).`,
-      2000,
-    );
     const created = await scheduleVetoedBotAction({
       accountScope: scope,
       botId: bot.id,
@@ -4080,6 +4101,7 @@ export async function planAndStartNarrowPrPipeline(input: {
     accountScope: scope,
     originBotId: bot.id,
     title: stageOneTitle,
+    displayGoal: vetoSummary,
     prompt: stage1.prompt,
     workspaceRoot: plan.workspaceRoot,
     acceptance: stage1.acceptance,
@@ -4145,14 +4167,16 @@ export async function promoteRecurrentCorrectionToWorker(input: {
     input.useVetoWindow !== undefined ? Boolean(input.useVetoWindow) : optimisticEnabled;
 
   const spec = buildHardRulePromotionSpec(input.candidate, bot.name);
-  const safeTitle = truncateText(spec.title, 200);
+  const safeTitle = truncateText(t('agent.reminder.rule', {
+    topic: sanitizeOutcomeReason(input.candidate.topic, 120),
+  }), 200);
+  const vetoSummary = t('agent.reminder.ruleWhy', {
+    count: input.candidate.count,
+    action: t(spec.targetKind === 'regression_test' ? 'agent.reminder.ruleTest'
+      : spec.targetKind === 'lint_rule' ? 'agent.reminder.ruleLint' : 'agent.reminder.ruleArch'),
+  });
 
   if (shouldUseVeto) {
-    const vetoSummary = truncateText(
-      `Promote repeated lesson (${input.candidate.count}x, ${input.candidate.fingerprint}) ` +
-        `into ${spec.targetKind} in workspace ${workspaceRoot} (isolated worktree).`,
-      2000,
-    );
     const created = await scheduleVetoedBotAction({
       accountScope: scope,
       botId: bot.id,
@@ -4186,6 +4210,7 @@ export async function promoteRecurrentCorrectionToWorker(input: {
     accountScope: scope,
     originBotId: bot.id,
     title: safeTitle,
+    displayGoal: vetoSummary,
     prompt: spec.prompt,
     workspaceRoot,
     acceptance: spec.acceptance,

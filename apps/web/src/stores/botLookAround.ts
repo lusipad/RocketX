@@ -126,7 +126,7 @@ export interface BotLookAroundActions {
     accountScope: string,
     suggestionId: string,
     status: Exclude<BotSuggestionStatus, 'open'>,
-    options?: { vetoActionId?: string; nowMs?: number },
+    options?: { vetoActionId?: string; nowMs?: number; skipTitleSuppression?: boolean },
   ) => BotProactiveSuggestion | null;
   attachVetoToSuggestion: (
     accountScope: string,
@@ -365,6 +365,13 @@ function sanitizeRef(raw: unknown): BotSuggestionRef | undefined {
   assignString('externalId', 256);
   assignString('repo', 200);
   assignString('headSha', 80);
+  if (Array.isArray(obj.ciChecks) && obj.ciChecks.length > 0 && obj.ciChecks.length <= 64
+    && obj.ciChecks.every((key) => typeof key === 'string' && key.length <= 512 && !containsAnySecret(key))) {
+    ref.ciChecks = [...obj.ciChecks];
+  }
+  if (typeof obj.ciObservedAt === 'number' && Number.isFinite(obj.ciObservedAt)) {
+    ref.ciObservedAt = obj.ciObservedAt;
+  }
 
   if (
     typeof obj.prNumber === 'number' &&
@@ -1195,9 +1202,9 @@ export const useBotLookAround = create<BotLookAroundStore>((set, get) => ({
         safeNow,
         SUGGESTION_LIMITS.maxDismissedKeys,
       );
-      // Only explicit dismissals block normalizedTitleKey; vetoes block only exact dedupeKey
-      // so a new failing SHA on the same PR title still surfaces.
-      if (status === 'dismissed' && existing.normalizedTitleKey.length > 0) {
+      // CI titles are human-readable and omit the SHA. Dismissing this run must not suppress a new one.
+      if (status === 'dismissed' && !options?.skipTitleSuppression
+        && existing.kind !== 'ci_failed' && existing.normalizedTitleKey.length > 0) {
         nextDismissedTitleKeys = upsertTimestampMap(
           bucket.dismissedTitleKeys,
           existing.normalizedTitleKey,

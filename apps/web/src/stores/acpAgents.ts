@@ -491,6 +491,7 @@ export interface AcpAgentsState {
 }
 
 const controllers = new Map<string, AcpController>();
+const appliedButlerMethods = new WeakMap<AcpController, string>();
 const activePrompts = new Map<string, Promise<{ stopReason: string }>>();
 const permissionResolvers = new Map<
   string,
@@ -1337,7 +1338,13 @@ export const useAcpAgents = create<AcpAgentsState>((set, get) => {
       }
       if (accountScope !== resolveButlerAccountScope()) throw new Error(t('agent.acp.error.accountSwitchedNotSent'));
       const visibleText = visibleButlerPrompt(trimmed);
-      const policyRequest = visibleText === trimmed ? getAcpHostBridge().butlerMethodForSession?.(sessionKey, accountScope) : undefined;
+      const previousMethod = appliedButlerMethods.get(controller);
+      const policyRequest = visibleText === trimmed && canUsePersonalMemory()
+        ? getAcpHostBridge().butlerMethodForSession?.(sessionKey, accountScope, Boolean(previousMethod))
+        : undefined;
+      // The initial Bot prompt also carries its identity. Compare only the method across later direct sends.
+      const methodKey = (wrapped: string) => wrapped.split(/\n\n<rocketx_bot_identity>|<\/rocketx_butler_pstack>/u, 1)[0].trimEnd();
+      let nextMethod = visibleText !== trimmed ? methodKey(trimmed) : undefined;
       if (policyRequest) {
         const policy = await policyRequest;
         if (accountScope !== resolveButlerAccountScope() || controllers.get(sessionKey) !== controller) {
@@ -1345,7 +1352,10 @@ export const useAcpAgents = create<AcpAgentsState>((set, get) => {
         }
         const current = get().sessions[sessionKey];
         if (current?.status === 'running' || current?.status === 'waiting_approval') throw new Error(t('agent.acp.error.sessionBusy'));
-        if (policy) promptText = `${policy}\n\n${promptText}`;
+        if (policy && canUsePersonalMemory()) {
+          nextMethod = methodKey(policy);
+          if (nextMethod !== previousMethod) promptText = `${policy}\n\n${promptText}`;
+        }
       }
 
       const userMsgId = `u:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`;
@@ -1376,6 +1386,7 @@ export const useAcpAgents = create<AcpAgentsState>((set, get) => {
         const prompt = controller.prompt(promptText, session.acpSessionId);
         activePrompts.set(sessionKey, prompt);
         const result = await prompt.finally(() => { if (activePrompts.get(sessionKey) === prompt) activePrompts.delete(sessionKey); });
+        if (nextMethod) appliedButlerMethods.set(controller, nextMethod);
         updateSession(sessionKey, (prev) => {
           const finalText = prev.streamingText.trim();
           const finalThoughts = prev.streamingThought.trim();

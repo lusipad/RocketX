@@ -34,6 +34,7 @@ mod mcp_registry;
 mod native;
 mod native_service;
 mod ocr;
+mod partner_packs;
 mod pi;
 mod proc;
 mod pty_daemon;
@@ -1836,6 +1837,7 @@ fn main() {
             pi::pi_runtime_probe,
             pi::pi_config_read,
             pi::resolve_bundled_pstack_entry,
+            partner_packs::resolve_partner_pack,
             pi::pi_config_write,
             pi::pi_endpoint_probe,
             pi::pi_local_gateways_scan,

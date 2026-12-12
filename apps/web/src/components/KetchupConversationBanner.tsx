@@ -3,7 +3,7 @@ import { ArrowRight, Sparkles } from 'lucide-react';
 import { useAllFollowupRecords } from '../agent/messageFollowupRecords';
 import { buildChangesSinceAwayDigest } from '../agent/workDelegationContinuity';
 import { useT } from '../i18n';
-import { buildKetchupFeed, type KetchupAttentionInput } from '../lib/ketchupFeed';
+import { buildKetchupFeed, closedKetchupCardIds, type KetchupAttentionInput } from '../lib/ketchupFeed';
 import { useAcpAgents } from '../stores/acpAgents';
 import { useAgentAttention } from '../stores/agentAttention';
 import { useAuth } from '../stores/auth';
@@ -12,6 +12,7 @@ import { useBotProfiles } from '../stores/botProfiles';
 import { useBotTrust } from '../stores/botTrust';
 import { useButlerCognition } from '../stores/butlerCognition';
 import { resolveButlerAccountScope } from '../stores/butlerMemory';
+import { useKetchupLater } from '../stores/ketchupLater';
 import { useUI } from '../stores/ui';
 import { useWorkLedger } from '../stores/workLedger';
 
@@ -22,13 +23,7 @@ export interface KetchupConversationBannerProps {
   accountScope: string;
 }
 
-/**
- * Single slim status pill in the Team / Butler conversation view.
- * Renders zero DOM when no Ketchup items need attention so chat stays calm,
- * and links directly to the canonical Ketchup home surface otherwise.
- */
-export function KetchupConversationBanner({ accountScope }: KetchupConversationBannerProps) {
-  const t = useT();
+export function useKetchupCounts(accountScope: string) {
   const authScope = useAuth(() => resolveButlerAccountScope());
   const normalizedAuthScope = authScope.trim() || DEFAULT_LOCAL_SCOPE;
   const normalizedScope = accountScope.trim() || normalizedAuthScope;
@@ -50,10 +45,10 @@ export function KetchupConversationBanner({ accountScope }: KetchupConversationB
   const workEvidences = useWorkLedger((state) => state.evidences);
   const workActions = useWorkLedger((state) => state.actions);
   const followupRecords = useAllFollowupRecords();
+  const deferredUntil = useKetchupLater(s => s.byScope.get(normalizedScope));
 
-  const { pendingCount, vetoCount } = useMemo(() => {
+  return useMemo(() => {
     void followupRecords;
-    void workCards;
     void workEvidences;
     void workActions;
 
@@ -122,6 +117,8 @@ export function KetchupConversationBanner({ accountScope }: KetchupConversationB
       insights: scopedInsights,
       awayNeedsDecision: digest.needsDecision,
       attentionItems,
+      closedCardIds: isCurrentAuthScope ? closedKetchupCardIds(workCards) : undefined,
+      deferredUntil,
     });
 
     return {
@@ -138,6 +135,7 @@ export function KetchupConversationBanner({ accountScope }: KetchupConversationB
     botVetoActions,
     cognitionInsights,
     cognitionScope,
+    deferredUntil,
     followupRecords,
     isCurrentAuthScope,
     liveAttentionSignals,
@@ -148,7 +146,11 @@ export function KetchupConversationBanner({ accountScope }: KetchupConversationB
     workCards,
     workEvidences,
   ]);
+}
 
+export function KetchupConversationBanner({ accountScope }: KetchupConversationBannerProps) {
+  const t = useT();
+  const { pendingCount, vetoCount } = useKetchupCounts(accountScope);
   if (pendingCount === 0) return null;
 
   const summaryText =

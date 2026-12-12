@@ -249,7 +249,8 @@ test('外部反馈回路：ADO 结构化事件提取、三级关联、乱序旧�
     revokedCard,
   );
   assert.equal(revokedCheck.stale, true);
-  assert.match(revokedCheck.reason, /revoked_at/);
+  assert.match(revokedCheck.reason, /暂停.*撤销授权/);
+  assert.doesNotMatch(revokedCheck.reason, /revoked_at|水位线/);
 });
 
 test('崩溃恢复对账：重启后先对比 Session 最新事件水位线，已送达动作不重复发送', () => {
@@ -306,6 +307,10 @@ test('崩溃恢复对账：重启后先对比 Session 最新事件水位线，�
   assert.equal(outcomes[0].nextState, 'verifying_delivery');
   assert.equal(outcomes[1].actionId, 'act-2');
   assert.equal(outcomes[1].nextState, 'verifying_delivery');
+  for (const outcome of outcomes) {
+    assert.match(outcome.reason, /送达|收到/);
+    assert.doesNotMatch(outcome.reason, /水位|回执|turn-\d/);
+  }
 });
 
 test('隐私防火墙与外部占用降级：私密任务禁止派发到房间共享会话，只读会话支持安全导入上下文', () => {
@@ -429,10 +434,12 @@ test('验收证据门禁：Session 空闲或证据过期时禁止直接标记已
     'utf8',
   );
   assert.match(todosPageSource, /t\('pages\.todos\.butlerKanbanTitle'\)/);
-  assert.match(zhCN['pages.todos.butlerKanbanTitle'], /统一看板/);
+  assert.equal(zhCN['pages.todos.butlerKanbanTitle'], '我的工作');
+  assert.match(todosPageSource, /setButlerView\('kanban'\)/);
   assert.ok(enUS['pages.todos.butlerKanbanTitle'].trim());
   assert.match(todosPageSource, /t\('pages\.todos\.advanceInKanbanTitle'\)/);
-  assert.match(zhCN['pages.todos.advanceInKanbanTitle'], /统一看板/);
+  assert.equal(zhCN['pages.todos.advanceInKanbanTitle'], '在工作面板中打开这件事');
+  assert.match(todosPageSource, /openWorkPanel\(todo\.id\)/);
   assert.ok(enUS['pages.todos.advanceInKanbanTitle'].trim());
   assert.match(todosPageSource, /WorkKanbanBoard/);
 });

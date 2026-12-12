@@ -117,6 +117,7 @@ export function syncProactiveSignalsSnapshot(now: number = Date.now()): boolean 
   // 2. Track ACP sub-agent lifecycle transitions.
   const acpSessions = useAcpAgents.getState().sessions;
   for (const session of Object.values(acpSessions)) {
+    if (session.accountScope && session.accountScope !== currentScope) continue;
     const prev = acpWatermarks.get(session.sessionKey);
     const currentPermIds = new Set(session.pendingPermissions.map((p) => p.requestId));
 
@@ -252,8 +253,7 @@ export function syncProactiveSignalsSnapshot(now: number = Date.now()): boolean 
         salience: 'high',
         summary: t('agent.cognition.obs.workCardWait', {
           title: card.title,
-          waitState,
-          reason: card.state.waitReason || card.state.nextStep || '',
+          reason: card.state.waitReason?.trim() || card.state.nextStep?.trim() || t(`agent.workSup.wait.${waitState}`),
         }),
         ref: { todoId: card.id },
       });
@@ -271,10 +271,9 @@ export function syncProactiveSignalsSnapshot(now: number = Date.now()): boolean 
       source: 'work_ledger',
       kind: 'dispatch_awaiting_approval',
       salience: 'high',
-      summary: t('agent.cognition.obs.dispatchApproval', {
-        title: card?.title || action.todoId,
-        kind: action.actionKind,
-      }),
+      summary: card?.title
+        ? t('agent.cognition.obs.workCardWait', { title: card.title, reason: t(`agent.workSup.approve.${action.actionKind}`) })
+        : t(`agent.workSup.approve.${action.actionKind}`),
       ref: { todoId: action.todoId, actionId: action.id },
     });
   }
@@ -335,17 +334,23 @@ export function syncProactiveSignalsSnapshot(now: number = Date.now()): boolean 
         ref: { rid: sub.rid },
       });
     } else if (lm > prevLm) {
+      const waitingCard = selfUserId && lastMessage?.tmid && lastMessage.u?._id && fromOtherUser && ledger.hydrated
+        ? ledger.cards.find((card) => !card.done && card.rid === sub.rid && card.mid === lastMessage.tmid
+          && card.state?.stage !== 'done' && card.state?.waitState === 'waiting_external')
+        : undefined;
       ingestAndTrack({
         dedupeKey: `chat:msg:${sub.rid}:${lm}`,
         at: now,
         source: 'chat',
         kind: 'room_message',
-        salience: 'low',
+        salience: waitingCard ? 'high' : 'low',
         summary: t('agent.cognition.obs.roomMessage', {
           room: roomName,
           preview,
         }),
-        ref: { rid: sub.rid },
+        ref: waitingCard
+          ? { rid: sub.rid, mid: lastMessage?._id, todoId: waitingCard.id }
+          : { rid: sub.rid },
       });
     }
   }

@@ -887,7 +887,7 @@ export const zhChat = {
   'chat.butlerBridge.workCardPrefix': '工作卡',
   'chat.butlerBridge.goalPrefix': '目标',
   'chat.butlerBridge.nextStepPrefix': '下一步',
-  'chat.butlerBridge.watchpointPrefix': '盯梢触发',
+  'chat.butlerBridge.watchpointPrefix': '跟进提醒',
   'chat.butlerBridge.sharedSkillPrefix': '共享技能',
   'chat.butlerBridge.fromRoomPrefix': '来自群聊上下文',
   'chat.butlerBridge.handlePromptSuffix': '请基于以上群聊消息分析需要如何处理或拆解任务：',

@@ -7,6 +7,7 @@ import { enCommon } from './common';
 import { enNav } from './nav';
 import { enPages } from './pages';
 import { enPanels } from './panels';
+import { enPartners } from './partners';
 import { enSettings } from './settings';
 import { enWorkbench } from './workbench';
 
@@ -16,6 +17,7 @@ export const enUS = {
   ...enNav,
   ...enChat,
   ...enPanels,
+  ...enPartners,
   ...enSettings,
   ...enPages,
   ...enWorkbench,

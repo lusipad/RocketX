@@ -1,6 +1,8 @@
+import { t } from '../i18n';
 import type { NativeWorkCard } from '../platform/desktopCommands';
 import { useAuth } from '../stores/auth';
 import { resolveButlerAccountScope } from '../stores/butlerMemory';
+import { useChat } from '../stores/chat';
 import { useWorkLedger } from '../stores/workLedger';
 import {
   followupRecords,
@@ -14,6 +16,7 @@ import {
 import { readFollowupWorkEvidence, type FollowupWorkEvidence } from './messageFollowupEvidence';
 import { createWorkAccountGuard } from './workAccountGuard';
 import { evaluateCardCompletionGate } from './workCoordinator';
+import { describeWorkCard } from './workflowReport';
 
 export type DecisionChannel = 'room' | 'dm' | 'panel';
 
@@ -232,6 +235,7 @@ export interface DelegationStatusSummary {
   id: string;
   title: string;
   sourceLabel: string;
+  detail: string;
   cardId: string | null;
   recordKey: string | null;
   origin: { rid?: string | null; sourceId?: string | null; rootId?: string | null };
@@ -295,6 +299,22 @@ function computeMissingCriteria(card: NativeWorkCard | null): { missing: string[
       ),
   );
   return { missing, canMarkDone: false };
+}
+
+function followupDetail(record: FollowupRecord, card: NativeWorkCard | null): string {
+  if (record.frozen) return t('agent.workPanel.awayDigest.frozen');
+  if (record.question && !record.question.resolution) return record.question.text;
+  if (record.deliveredReceipt) return record.deliveredReceipt.text.split('\n')[0].slice(0, 120);
+  if (record.status === 'unavailable') return t('agent.workPanel.awayDigest.unavailable');
+  if (record.status === 'needs_setup') return t('agent.workPanel.awayDigest.setup');
+  return card
+    ? describeWorkCard(card, useWorkLedger.getState().evidences)
+    : t('agent.workPanel.awayDigest.waiting');
+}
+
+function roomSource(record: FollowupRecord, card: NativeWorkCard | null): string {
+  const sub = useChat.getState().subscriptions[record.rid];
+  return [t('agent.workPanel.awayDigest.room'), card?.state.projectKey || sub?.fname || sub?.name].filter(Boolean).join(' · ');
 }
 
 function summarizeVerifiedFacts(
@@ -396,8 +416,9 @@ export function resolveDelegationQuery(
         : null;
     summaries.push({
       id: key,
-      title: card?.title || rec.sourcePreview || `群话题 ${rec.rid}`,
-      sourceLabel: card ? `群委托 · ${card.state.projectKey || rec.rid}` : `群委托 · ${rec.rid}`,
+      title: card?.title || rec.sourcePreview || t('agent.workPanel.awayDigest.topic'),
+      sourceLabel: roomSource(rec, card),
+      detail: followupDetail(rec, card),
       cardId: card?.id ?? null,
       recordKey: key,
       origin: { rid: rec.rid, sourceId: rec.sourceId, rootId: rec.rootId },
@@ -420,7 +441,8 @@ export function resolveDelegationQuery(
     summaries.push({
       id: `card:${card.id}`,
       title: card.title,
-      sourceLabel: card.state.projectKey || card.adoProject || '工作面板',
+      sourceLabel: card.state.projectKey || card.adoProject || t('agent.workPanel.awayDigest.board'),
+      detail: describeWorkCard(card, ledger.evidences, ledger.actions.some(a => a.todoId === card.id && a.state === 'awaiting_approval')),
       cardId: card.id,
       recordKey: null,
       origin: { rid: card.rid, sourceId: card.mid, rootId: card.mid },
@@ -527,8 +549,8 @@ export function buildChangesSinceAwayDigest(
     const key = recordKey(rec);
     const card = findLinkedCardForFollowup(rec, ledger.cards);
     if (card) coveredCards.add(card.id);
-    const title = card?.title || rec.sourcePreview || `群话题 ${rec.rid}`;
-    const sourceLabel = card?.state.projectKey ? `群委托 · ${card.state.projectKey}` : `群委托 · ${rec.rid}`;
+    const title = card?.title || rec.sourcePreview || t('agent.workPanel.awayDigest.topic');
+    const sourceLabel = roomSource(rec, card);
     const updatedAt = Math.max(rec.updatedAt ?? 0, card?.updatedAt ?? 0);
     const origin = { rid: rec.rid, sourceId: rec.sourceId, rootId: rec.rootId };
 
@@ -561,16 +583,11 @@ export function buildChangesSinceAwayDigest(
     }
 
     if (rec.status !== 'done' && updatedAt >= sinceTs) {
-      const { missing } = computeMissingCriteria(card);
       waitingExternal.push({
         id: key,
         title,
         sourceLabel,
-        detail: rec.frozen
-          ? `已冻结对外发送：${rec.frozen.reason}`
-          : missing.length > 0
-            ? `尚缺证据：${missing.join('、')}`
-            : '正在等待外部条件满足',
+        detail: followupDetail(rec, card),
         cardId: card?.id ?? null,
         recordKey: key,
         origin,
@@ -582,7 +599,7 @@ export function buildChangesSinceAwayDigest(
   for (const card of ledger.cards) {
     if (coveredCards.has(card.id) || card.state.waitState === 'canceled') continue;
     const updatedAt = card.updatedAt || card.createdAt;
-    const sourceLabel = card.state.projectKey || card.adoProject || '工作面板';
+    const sourceLabel = card.state.projectKey || card.adoProject || t('agent.workPanel.awayDigest.board');
     const origin = { rid: card.rid, sourceId: card.mid, rootId: card.mid };
     const pendingApproval = ledger.actions.some(
       (a) => a.todoId === card.id && a.state === 'awaiting_approval',
@@ -596,7 +613,7 @@ export function buildChangesSinceAwayDigest(
         id: `card:${card.id}`,
         title: card.title,
         sourceLabel,
-        detail: card.state.waitReason || '需要你拍板或批准后继续',
+        detail: describeWorkCard(card, ledger.evidences, pendingApproval),
         cardId: card.id,
         recordKey: null,
         origin,
@@ -612,7 +629,7 @@ export function buildChangesSinceAwayDigest(
         id: `card:${card.id}`,
         title: card.title,
         sourceLabel,
-        detail: '已确认完成归档',
+        detail: describeWorkCard(card, ledger.evidences),
         cardId: card.id,
         recordKey: null,
         origin,
@@ -622,15 +639,11 @@ export function buildChangesSinceAwayDigest(
     }
 
     if (card.state.waitState === 'waiting_external' || card.state.stage === 'verifying') {
-      const { missing } = computeMissingCriteria(card);
       waitingExternal.push({
         id: `card:${card.id}`,
         title: card.title,
         sourceLabel,
-        detail:
-          missing.length > 0
-            ? `尚缺证据：${missing.join('、')}`
-            : card.state.waitReason || '等待外部结果或人工核验',
+        detail: describeWorkCard(card, ledger.evidences),
         cardId: card.id,
         recordKey: null,
         origin,

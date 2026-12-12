@@ -134,6 +134,8 @@ export interface BotSuggestionRef {
   repo?: string;
   prNumber?: number;
   headSha?: string;
+  ciChecks?: string[];
+  ciObservedAt?: number;
 }
 
 export interface BotProactiveSuggestion {

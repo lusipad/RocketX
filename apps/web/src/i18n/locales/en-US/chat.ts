@@ -889,7 +889,7 @@ export const enChat = {
   'chat.butlerBridge.workCardPrefix': 'Work Card',
   'chat.butlerBridge.goalPrefix': 'Goal',
   'chat.butlerBridge.nextStepPrefix': 'Next step',
-  'chat.butlerBridge.watchpointPrefix': 'Watchpoint',
+  'chat.butlerBridge.watchpointPrefix': 'Follow-up',
   'chat.butlerBridge.sharedSkillPrefix': 'Shared Skill',
   'chat.butlerBridge.fromRoomPrefix': 'From room context',
   'chat.butlerBridge.handlePromptSuffix': 'Please analyze these room messages and suggest next actions or tasks:',

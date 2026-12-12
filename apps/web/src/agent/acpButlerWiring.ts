@@ -13,7 +13,8 @@ import {
   useButlerMemory,
 } from '../stores/butlerMemory';
 import { useWorkLedger } from '../stores/workLedger';
-import { BUILTIN_BUTLER_BOT_ID, buildButlerPstackPolicy } from '../lib/botProfiles';
+import { BUILTIN_BUTLER_BOT_ID } from '../lib/botProfiles';
+import { butlerTurnPolicy } from './partnerTurn';
 import { useBotProfiles } from '../stores/botProfiles';
 
 const PRESERVED_SNAPSHOT_KEYS = [
@@ -238,14 +239,18 @@ export function installAcpButlerWiring(): void {
   wired = true;
   registerAcpHostBridge({
     resolveAccountScope: resolveButlerAccountScope,
-    butlerMethodForSession: (sessionKey, accountScope) => {
+    butlerMethodForSession: (sessionKey, accountScope, hadMethod) => {
       const ownsSession = () => {
         const profiles = useBotProfiles.getState();
         return profiles.accountScope === accountScope && profiles.bots.some((bot) =>
           bot.id === BUILTIN_BUTLER_BOT_ID && bot.engineKind === 'acp' && bot.activeAcpSessionKey === sessionKey);
       };
       if (!ownsSession()) return undefined;
-      return bundledPstackForAcp(accountScope).then((entry) => entry && ownsSession() ? buildButlerPstackPolicy(entry) : undefined);
+      return bundledPstackForAcp(accountScope).then(async (entry) => {
+        if (!ownsSession()) return undefined;
+        const policy = await butlerTurnPolicy(accountScope, entry, '', Boolean(entry || hadMethod), 'acp');
+        return ownsSession() && resolveButlerAccountScope() === accountScope && policy ? policy : undefined;
+      });
     },
     syncSessionToLedger: syncAcpSessionToLedger,
     findOriginalWorkTodoId: (input) => {

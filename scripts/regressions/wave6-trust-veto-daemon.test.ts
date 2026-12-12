@@ -768,7 +768,8 @@ test('DP10 botOrchestrationRuntime: scheduleVetoedBotAction resolves delay prece
     assert.equal(rDefault.delaySeconds, DEFAULT_VETO_DELAY_SECONDS);
     assert.equal(notices.length, 1);
     assert.equal(notices[0].severity, 'info');
-    assert.match(notices[0].title, /Veto Window/);
+    assert.match(notices[0].title, /Default delay test/);
+    assert.match(notices[0].summary, /自动.*取消|automatically.*cancel/i);
 
     // Preference delay overrides default
     useBotTrust.getState().setBotVetoPreference(SCOPE_A, bot.id, { delaySeconds: 900 });
@@ -1128,7 +1129,8 @@ test('DP10 botOrchestrationRuntime: planAndStartNarrowPrPipeline & promoteRecurr
     assert.equal(dispatched.mode, 'dispatched');
     assert.ok(dispatched.refId);
     assert.equal(codexWorkers.length, 1);
-    assert.match(codexWorkers[0].title, /repro_red_test/);
+    assert.match(codexWorkers[0].title, /(?:先复现问题|Reproduce the issue).*1\/4.*Fix quoting regex/);
+    assert.equal(dispatched.plan.stages[0].id, 'repro_red_test');
     assert.match(codexWorkers[0].prompt, /Do NOT implement the production fix/i);
 
     // 3. veto_queued via optimisticModeByBotId[botId]
@@ -1148,6 +1150,7 @@ test('DP10 botOrchestrationRuntime: planAndStartNarrowPrPipeline & promoteRecurr
     assert.ok(queued.refId);
     const queuedRec = useBotTrust.getState().vetoActions.find((v) => v.id === queued.refId);
     assert.equal(queuedRec?.kind, 'delegate_worker');
+    assert.equal(JSON.parse(queuedRec!.payloadJson).stageId, 'repro_red_test');
     assert.equal(queuedRec?.delaySeconds, 600);
 
     // Explicit useVetoWindow: false overrides optimisticMode
