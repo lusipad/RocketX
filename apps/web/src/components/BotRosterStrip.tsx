@@ -13,6 +13,7 @@ import { selectOpenSuggestions, useBotLookAround } from '../stores/botLookAround
 import { useBotProfiles } from '../stores/botProfiles';
 import { useBotTrust } from '../stores/botTrust';
 import { useKetchupLater } from '../stores/ketchupLater';
+import { DEFAULT_PROACTIVE_CHECKS, useProactiveChecks } from '../stores/proactiveChecks';
 import { useChiefIdentity } from './useChiefIdentity';
 import PartnerAvatar from './PartnerAvatar';
 
@@ -73,6 +74,11 @@ export function BotRosterStrip({
   const vetoActions = useBotTrust((s) => s.vetoActions);
   const trustStatsByBotId = useBotTrust((s) => s.trustStatsByBotId);
   const optimisticModeByBotId = useBotTrust((s) => s.optimisticModeByBotId);
+  const proactiveOn = useProactiveChecks((s) => (
+    s.accountScope === normalizedScope ? s.settings.enabled : DEFAULT_PROACTIVE_CHECKS.enabled
+  ));
+  const hydrateProactive = useProactiveChecks((s) => s.hydrate);
+  useEffect(() => { hydrateProactive(normalizedScope); }, [hydrateProactive, normalizedScope]);
 
   const visibleBots = storeAccountScope === normalizedScope ? bots : [];
   const lookMatchesScope = lookScope === normalizedScope;
@@ -152,7 +158,7 @@ export function BotRosterStrip({
                     time: formatRosterLookTime(lastLookAt, Date.now(), t),
                   })
                 : '';
-            const pillTitle = `${baseTitle} · ${t(mode.hint)}${statsSuffix}${lookSuffix}`;
+            const pillTitle = `${baseTitle} · ${t(mode.hint)}${statsSuffix}${lookSuffix}${proactiveOn ? '' : ` · ${t('agent.proactive.avatarOffTitle')}`}`;
 
             const settingsLabel = t('agent.bots.configureBotAria', { name: displayName });
             return (
@@ -163,7 +169,8 @@ export function BotRosterStrip({
                   onClick={() => multiple ? selectBot(bot.id) : onOpenStudio(bot.id)}
                   onDoubleClick={multiple ? () => onOpenStudio(bot.id) : undefined}
                   className="flex min-w-0 flex-1 items-center gap-2.5 rounded-xl px-2 py-2 text-left">
-                  <span className="relative flex shrink-0 items-center justify-center text-lg" aria-hidden="true">
+                  <span className={`relative flex shrink-0 items-center justify-center text-lg transition ${proactiveOn ? '' : 'opacity-60 grayscale'}`}
+                    aria-hidden="true" data-proactive={proactiveOn ? 'on' : 'off'}>
                     {isChief ? <PartnerAvatar {...chief} size={36} /> : (
                       <span className="flex h-9 w-9 items-center justify-center rounded-full" style={{ backgroundColor: `color-mix(in srgb, ${dotColor} 12%, transparent)` }}>
                         {bot.avatarEmoji}

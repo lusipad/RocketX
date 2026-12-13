@@ -60,7 +60,7 @@ test('私人房间 AI 自然进入对话态，共享托管继续由 AgentPanel �
   assert.ok(enUS['chat.area.selectAiProjectAria'].length > 0);
   assert.match(chatArea, /onClick=\{\(\) => setPanel\(\{ kind: 'agent', tmid: agentSessionKey \}\)\}/);
 
-  assert.match(butlerPanel, /ROOM_THREAD_STORAGE_KEY = 'rcx-room-codex-threads-v1'/);
+  assert.match(butlerPanel, /roomAiThreadId as roomThreadId/);
   assert.match(butlerPanel, /useCodexWorkspace\.getState\(\)\.send/);
   assert.doesNotMatch(butlerPanel, /usePrivateRoomDsh|privateRoomDshKey/);
   assert.match(butlerPanel, /<PanelShell[\s\S]*resizable/);

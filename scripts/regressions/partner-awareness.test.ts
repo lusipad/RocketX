@@ -35,6 +35,7 @@ beforeEach(() => {
   useAcpAgents.setState({ sessions: {} });
   useButlerMemory.setState({ memoryPaused: false, memories: [] });
   state().hydrate(true);
+  state().setAmbientEnabled(true);
 });
 
 function observe(summary: string, salience: 'low' | 'high' = 'high', rid = 'release') {
@@ -81,7 +82,7 @@ test('a prompt includes at most 25 unhandled items and defers the rest until a s
   assert.equal(prompt().match(/choice-/g)?.length, 25);
   assert.equal(await state().evaluatePulse(now), true);
   assert.equal(prompt().match(/choice-/g)?.length, 2);
-  assert.equal(await state().evaluatePulse(now + 90_000), true);
+  assert.equal(await state().evaluatePulse(now + 15 * 60_000), true);
   assert.doesNotMatch(prompt(), /choice-/);
 });
 
@@ -128,13 +129,13 @@ test('failed background calls retain observations, back off across hydration and
   assert.equal(state().observations[0].consumedAt, undefined);
   assert.equal(state().autoWakeTimestamps.length, 0);
   state().hydrate(true);
-  await state().evaluatePulse(now + 30_000);
+  await state().evaluatePulse(now + 5 * 60_000);
   assert.equal(calls, 1);
-  await state().evaluatePulse(now + 90_000);
+  await state().evaluatePulse(now + 15 * 60_000);
   assert.equal(calls, 2);
-  await state().evaluatePulse(now + 180_000);
+  await state().evaluatePulse(now + 30 * 60_000);
   assert.equal(calls, 2);
-  assert.equal(await state().evaluatePulse(now + 3_600_000), true);
+  assert.equal(await state().evaluatePulse(now + 60 * 60_000), true);
   assert.equal(state().autoWakeTimestamps.length, 1);
   assert.ok(state().observations[0].consumedAt);
   assert.equal(await state().evaluatePulse(now + 7_200_000), false);

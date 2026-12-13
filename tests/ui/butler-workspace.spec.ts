@@ -827,7 +827,7 @@ test('私人房间 Codex 的流式 Markdown 完成时不替换消息节点', asy
     const { useCodexWorkspace } = await loadWorkspace();
     const answer = '## 房间结论\n\n第一段。\n\n- 私人结果';
     const current = useCodexWorkspace.getState();
-    const threadId = current.activeThreadId as string;
+    const threadId = Object.values(JSON.parse(localStorage.getItem('rcx-room-codex-threads-v1') ?? '{}'))[0] as string;
     const baseThread = current.threadStates[threadId];
     const updateThread = (patch: Record<string, unknown>) => {
       useCodexWorkspace.setState((state: any) => ({
@@ -891,8 +891,7 @@ test('私人房间 AI 面板切换房间时不会短暂显示上一房间的会�
   await page.evaluate(async (secret) => {
     const loadWorkspace = new Function('return import("/src/stores/codexWorkspace.ts")') as () => Promise<any>;
     const { useCodexWorkspace } = await loadWorkspace();
-    const current = useCodexWorkspace.getState();
-    const threadId = current.activeThreadId as string;
+    const threadId = Object.values(JSON.parse(localStorage.getItem('rcx-room-codex-threads-v1') ?? '{}'))[0] as string;
     useCodexWorkspace.setState((state: any) => ({
       messages: [
         { id: 'general-private-user', role: 'user', text: 'General 私人问题' },
@@ -1435,11 +1434,15 @@ test('旧 DeepSeek 偏好的私人房间会话在 Pi 中继续，并与原共享
   await panel.getByRole('button', { name: '发送到私人房间 AI' }).click();
   await expect(panel.getByText(/已处理：检查私人的发布笔记/)).toBeVisible();
   await expect(panel.getByText('请总结 Release checklist', { exact: true })).toHaveCount(0);
-  const privateId = await page.evaluate(async () => {
+  const { privateId, activeThreadId } = await page.evaluate(async () => {
     const { useCodexWorkspace } = await import('/src/stores/codexWorkspace.ts');
-    return useCodexWorkspace.getState().activeThreadId;
+    return {
+      privateId: Object.values(JSON.parse(localStorage.getItem('rcx-room-codex-threads-v1') ?? '{}'))[0] as string,
+      activeThreadId: useCodexWorkspace.getState().activeThreadId,
+    };
   });
   expect(privateId).toMatch(/^thread-/);
+  expect(activeThreadId).not.toBe(privateId);
 
   await panel.getByRole('button', { name: '设置管家模型与权限' }).click();
   await expect(page.getByRole('region', { name: 'Codex 任务' })).toContainText('检查私人的发布笔记');

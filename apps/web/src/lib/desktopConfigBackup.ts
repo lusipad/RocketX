@@ -45,6 +45,11 @@ const SCOPED_BACKUP_BASES = [
   'rcx-butler-attention',
 ] as const;
 
+const COLON_SCOPED_BACKUP_PREFIXES = [
+  'rcx-proactive-checks-v1:',
+  'rcx-butler-guide-v1:',
+] as const;
+
 export interface ClientStateBackupSnapshot {
   schema: typeof CLIENT_STATE_BACKUP_SCHEMA;
   updatedAt: number;
@@ -54,6 +59,7 @@ export interface ClientStateBackupSnapshot {
 function isAllowedBackupKey(key: string): boolean {
   if (key === 'rcx-auth') return false;
   if (EXACT_BACKUP_KEYS.has(key)) return true;
+  if (COLON_SCOPED_BACKUP_PREFIXES.some((prefix) => key.startsWith(prefix))) return true;
   return SCOPED_BACKUP_BASES.some((base) => key === base || key.startsWith(`${base}#`));
 }
 

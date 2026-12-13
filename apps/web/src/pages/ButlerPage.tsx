@@ -10,6 +10,7 @@ import ButlerAssistantCenter from '../components/ButlerAssistantCenter';
 import ButlerConversation from '../components/ButlerConversation';
 import ButlerConversationBrief, { type ConversationWorkTarget } from '../components/ButlerConversationBrief';
 import ButlerConversationHistory from '../components/ButlerConversationHistory';
+import ButlerGuideSurface from '../components/ButlerGuideSurface';
 import ButlerPluginsPage from '../components/ButlerPluginsPage';
 import ButlerRoutines from '../components/ButlerRoutines';
 import ButlerTokenUsagePanel from '../components/ButlerTokenUsagePanel';
@@ -24,6 +25,7 @@ import { useSharedAgent } from '../stores/sharedAgent';
 import { useCodexWorkspace } from '../stores/codexWorkspace';
 import { useUI } from '../stores/ui';
 import { useAuth } from '../stores/auth';
+import { isButlerGuideCompleted, useButlerGuide } from '../stores/butlerGuide';
 import { resolveButlerAccountScope } from '../stores/butlerMemory';
 import { subscribeButlerAccountSelection } from '../platform/butlerAccountReady';
 
@@ -170,6 +172,20 @@ export default function ButlerPage() {
   useGlobalAttentionBridge();
   const activeView = useUI((state) => state.butlerView);
   const scope = useAuth(() => resolveButlerAccountScope());
+  const guideScope = useButlerGuide((state) => state.accountScope);
+  const guideCompletedState = useButlerGuide((state) => state.record.completed);
+  const hydrateGuide = useButlerGuide((state) => state.hydrate);
+  const autoOpenedGuideScopeRef = useRef<string | null>(null);
+  const guideCompleted = guideScope === scope ? guideCompletedState : isButlerGuideCompleted(scope);
+  const shouldAutoOpenGuide = activeView === 'ketchup' && !guideCompleted && autoOpenedGuideScopeRef.current !== scope;
+  useEffect(() => {
+    hydrateGuide(scope);
+  }, [hydrateGuide, scope]);
+  useEffect(() => {
+    if (!shouldAutoOpenGuide) return;
+    autoOpenedGuideScopeRef.current = scope;
+    useUI.getState().setButlerView('guide');
+  }, [scope, shouldAutoOpenGuide]);
   const [initialWork, setInitialWork] = useState<(ConversationWorkTarget & { scope: string }) | null>(null);
   useEffect(() => { if (activeView !== 'kanban') setInitialWork(null); }, [activeView]);
   useEffect(() => subscribeButlerAccountSelection(() => setInitialWork(null)), []);
@@ -220,7 +236,9 @@ export default function ButlerPage() {
   return (
     <div className="butler-workspace">
       <main className="butler-workspace-stage min-h-0 min-w-0 flex-1 overflow-hidden">
-        {activeView === 'kanban' ? (
+        {activeView === 'guide' || shouldAutoOpenGuide ? (
+          <ManagedSurface><ButlerGuideSurface accountScope={scope} /></ManagedSurface>
+        ) : activeView === 'kanban' ? (
           <ManagedSurface><WorkKanbanBoard defaultViewMode="list" initialWork={initialWork?.scope === scope ? initialWork : null} /></ManagedSurface>
         ) : activeView === 'ketchup' ? (
           <ManagedSurface><KetchupHomeSurface accountScope={scope} /></ManagedSurface>

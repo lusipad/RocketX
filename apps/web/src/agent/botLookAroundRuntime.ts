@@ -84,6 +84,7 @@ import { usePrefs } from '../stores/prefs';
 import { useUI } from '../stores/ui';
 import { useWorkLedger } from '../stores/workLedger';
 import { useWorkPanelView } from '../stores/workPanelView';
+import { proactiveChecksEnabled } from '../stores/proactiveChecks';
 import type { CodexPermissionPreset } from './AppServerController';
 import { recordBotDecisionCheckpoint } from './botHarnessTrailRuntime';
 import {
@@ -2482,6 +2483,7 @@ export async function tickAllBotsLookAround(
   const bots = await ensureBotsHydrated(scope);
   if (
     signal?.aborted
+    || !proactiveChecksEnabled(scope)
     || !isScopeFenceValid(scope, epoch, initialAuthScope)
     || !isLookStoreAlignedWithScope(scope)
     || bots.length === 0
@@ -2817,6 +2819,9 @@ export async function syncRemoteRadarToProactiveLoop(
   }
 
   await retireObsoleteCi(scope, summary, safeNow, () => isScopeFenceValid(scope, epoch, initialAuthScope));
+  if (!proactiveChecksEnabled(scope)) {
+    return { observationsAdded: 0, suggestionsAdded: 0, vetosEnqueued: 0 };
+  }
   const activeBotId = useBotProfiles.getState().activeBotId;
 
   let observationsAdded = 0;

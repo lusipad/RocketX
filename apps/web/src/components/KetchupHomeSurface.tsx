@@ -38,6 +38,7 @@ import { useKetchupLater } from '../stores/ketchupLater';
 import { useChiefIdentity } from './useChiefIdentity';
 import { resolveButlerAccountScope } from '../stores/butlerMemory';
 import { useCodexWorkspace } from '../stores/codexWorkspace';
+import { DEFAULT_PROACTIVE_CHECKS, useProactiveChecks } from '../stores/proactiveChecks';
 import { toast } from '../stores/toast';
 import { useUI } from '../stores/ui';
 import { useVetoFeedback } from '../stores/vetoFeedback';
@@ -507,6 +508,9 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
   const rawRunning = useBotLookAround((s) => s.runningByBotId);
   const hydrateLook = useBotLookAround((s) => s.hydrate);
   const markSeen = useBotLookAround((s) => s.markSuggestionsSeen);
+  const proactiveScope = useProactiveChecks((s) => s.accountScope);
+  const proactiveSettings = useProactiveChecks((s) => s.settings);
+  const hydrateProactive = useProactiveChecks((s) => s.hydrate);
 
   const trustScope = useBotTrust((s) => s.accountScope);
   const rawVetos = useBotTrust((s) => s.vetoActions);
@@ -566,6 +570,7 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
   useEffect(() => {
     void hydrateBots(normalizedScope).catch(() => undefined);
     hydrateLook(normalizedScope);
+    hydrateProactive(normalizedScope);
     hydrateFb(normalizedScope);
     lookSeqRef.current += 1;
     lookPendingRef.current = false;
@@ -581,7 +586,7 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
     setBlockedId(null);
     setBusyRollbackId(null);
     setLookPending(false);
-  }, [normalizedScope, hydrateBots, hydrateLook, hydrateFb]);
+  }, [normalizedScope, hydrateBots, hydrateLook, hydrateProactive, hydrateFb]);
 
   const visibleBots = profileScope === normalizedScope ? rawBots : EMPTY_BOTS;
   const effectiveBotId = visibleBots.some((b) => b.id === activeBotId) ? activeBotId : (visibleBots[0]?.id ?? BUILTIN_BUTLER_BOT_ID);
@@ -873,13 +878,19 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
   }, [feed.decisions, activeDecisionId, openVetoId, confirmId, replyId, evidenceIds, handlePrimary, handleToggleVeto, handleToggleEvidence]);
 
   const isLooking = lookPending || Boolean(scopedRunning[effectiveBotId]);
+  const proactiveEnabled = proactiveScope === normalizedScope ? proactiveSettings.enabled : DEFAULT_PROACTIVE_CHECKS.enabled;
   const activeLook = scopedStates[effectiveBotId];
   const lastLookAt = findLatestRunEnd(activeLook?.runs);
   const lastCheckFailed = lastLookAt !== undefined && activeLook?.runs.some(r => r.endedAt === lastLookAt && (r.outcome === 'error' || r.outcome === 'paused_failures'));
-  const nextSlot = computeLookAroundNextSlot(activeLook?.setting ?? DEFAULT_BOT_LOOK_AROUND_SETTING, { armedAt: activeLook?.armedAt, runs: activeLook?.runs ?? [] }, snapshotNow);
-  const inQuietHours = isWithinQuietHours(snapshotNow, DEFAULT_PROACTIVE_QUIET_HOURS);
+  const nextSlot = proactiveEnabled
+    ? computeLookAroundNextSlot(activeLook?.setting ?? DEFAULT_BOT_LOOK_AROUND_SETTING, { armedAt: activeLook?.armedAt, runs: activeLook?.runs ?? [] }, snapshotNow)
+    : undefined;
+  const inQuietHours = proactiveEnabled && isWithinQuietHours(snapshotNow, DEFAULT_PROACTIVE_QUIET_HOURS);
   const heartbeat = isLooking ? t('agent.ketchup.statusRunning')
     : lastCheckFailed ? t('agent.ketchup.statusFailed')
+    : !proactiveEnabled ? (lastLookAt !== undefined
+        ? `${t('agent.ketchup.statusLastOnly', { last: formatClockTime(lastLookAt, snapshotNow, t) })} · ${t('agent.proactive.summaryOff')}`
+        : t('agent.proactive.summaryOff'))
     : lastLookAt !== undefined && nextSlot !== undefined ? t('agent.ketchup.statusLastNext', { last: formatClockTime(lastLookAt, snapshotNow, t), next: formatClockTime(nextSlot, snapshotNow, t) })
     : lastLookAt !== undefined ? t('agent.ketchup.statusLastOnly', { last: formatClockTime(lastLookAt, snapshotNow, t) })
     : '';

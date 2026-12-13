@@ -56,7 +56,8 @@ test('房间 AI 使用私人 Pi 会话，AI 托管才复用 sharedAgent 的房�
   const panel = read('apps/web/src/components/ButlerPanel.tsx');
   const agentPanel = read('apps/web/src/components/AgentPanel.tsx');
 
-  assert.match(panel, /ROOM_THREAD_STORAGE_KEY = 'rcx-room-codex-threads-v1'/, '私人会话应按账号和房间恢复');
+  assert.match(panel, /roomAiThreadId as roomThreadId/, '私人会话应按账号和房间恢复');
+  assert.match(read('apps/web/src/lib/roomAiThreads.ts'), /ROOM_AI_THREAD_STORAGE_KEY = 'rcx-room-codex-threads-v1'/);
   assert.match(panel, /useCodexWorkspace\.getState\(\)\.send/, 'Pi 私人消息应直接进入个人 thread');
   assert.match(panel, /t\('butler\.roomPanel\.privateNote'\)/, '界面应明确私人可见性');
   assert.match(zhCN['butler.roomPanel.privateNote'], /仅你可见，不会向当前房间发送消息/);

@@ -32,6 +32,7 @@ import { todayKey } from '../stores/todos';
 import { useWorkbench } from '../stores/workbench';
 import { useWorkLedger } from '../stores/workLedger';
 import { useWorkPanelView } from '../stores/workPanelView';
+import { readProactiveChecks } from '../stores/proactiveChecks';
 import { createWorkAccountGuard } from './workAccountGuard';
 
 export const REMOTE_RADAR_THROTTLE_MS = 120_000;
@@ -153,7 +154,11 @@ export async function pollRemoteWorkSources(
   if (!guard.isCurrent()) return;
   const now = Date.now();
   const lastAt = lastRemotePolledAtByScope.get(guard.scope) ?? 0;
-  if (!force && now - lastAt < REMOTE_RADAR_THROTTLE_MS) {
+  // Explicit refreshes always run; background polling follows the user's switch and cadence.
+  const proactive = readProactiveChecks(guard.scope);
+  if (!force && (!proactive.enabled || !proactive.radar)) return;
+  const throttleMs = Math.max(REMOTE_RADAR_THROTTLE_MS, proactive.radarIntervalMinutes * 60_000);
+  if (!force && now - lastAt < throttleMs) {
     return;
   }
   lastRemotePolledAtByScope.set(guard.scope, now);

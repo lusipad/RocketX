@@ -78,6 +78,7 @@ import {
 import { isTauri, isTauriRuntime } from '../lib/http';
 import { isNativeHostSession } from '../lib/nativeWorkOwnership';
 import { desktopNotify } from '../lib/notify';
+import { isRoomAiThreadId } from '../lib/roomAiThreads';
 import { assertDispatchDepthAllowed } from '../lib/orchestrationFence';
 import { workContextPathKey } from '../lib/workContext';
 import {
@@ -2911,8 +2912,14 @@ export class BotSessionBusyError extends Error {}
 
 const pendingHandoffs = new Set<string>();
 
+// A private Room AI thread can never serve as a Bot's default chat thread, even
+// if an older build recorded it there.
+function botChatThreadId(bot: BotProfileRecord): string | null {
+  return isRoomAiThreadId(bot.activeChatThreadId) ? null : bot.activeChatThreadId;
+}
+
 // A briefing item is a new assignment, never a steer or a queued follow-up to whatever the Bot is doing.
-function assertIdleBotSession(bot: BotProfileRecord, threadId = bot.activeChatThreadId): void {
+function assertIdleBotSession(bot: BotProfileRecord, threadId = botChatThreadId(bot)): void {
   if (bot.engineKind === 'acp') {
     const session = bot.activeAcpSessionKey && useAcpAgents.getState().sessions[bot.activeAcpSessionKey];
     if (session && (['running', 'connecting', 'waiting_approval'].includes(session.status)
@@ -3034,7 +3041,7 @@ async function launchBotSession(scope: string, bot: BotProfileRecord, input: Sta
     title: partnerBotName(scope, bot),
     preamble: turnContext.preamble,
     initialPrompt,
-    existingThreadId: bot.activeChatThreadId,
+    existingThreadId: botChatThreadId(bot),
     requireIdle: input.requireIdle,
   });
 

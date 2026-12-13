@@ -37,6 +37,7 @@ import {
 } from '../lib/codexImages';
 import type { ButlerSource } from '../lib/butlerContext';
 import { isTauriRuntime } from '../lib/client';
+import { isRoomAiThreadId } from '../lib/roomAiThreads';
 import { createGitCheckpoint } from '../platform/desktopCommands';
 import {
   BUILTIN_BUTLER_BOT_ID,
@@ -115,6 +116,8 @@ export interface CodexThreadState {
   workspaceRoot: string;
   ownerBotId?: string;
   backgroundWorker?: boolean;
+  /** Private Room AI thread: never the main conversation or a Bot's default thread. */
+  roomPrivate?: boolean;
   runtimeSelection?: CodexRuntimeSelection;
   status: CodexWorkspaceStatus;
   error: string | null;
@@ -166,9 +169,16 @@ interface CodexWorkspaceState {
   connect: (options?: { refreshThreads?: boolean }) => Promise<void>;
   refreshCatalog: () => Promise<void>;
   refreshThreads: () => Promise<void>;
-  startThread: (name?: string, onCreated?: (threadId: string) => void) => Promise<string>;
+  startThread: (
+    name?: string,
+    onCreated?: (threadId: string) => void,
+    options?: { roomPrivate?: boolean; workspaceRoot?: string },
+  ) => Promise<string>;
   startTask: (text: string, name?: string, target?: { workspaceRoot: string; background: boolean }) => Promise<string>;
-  resumeThread: (threadId: string, target?: { workspaceRoot: string; background: boolean }) => Promise<void>;
+  resumeThread: (
+    threadId: string,
+    target?: { workspaceRoot: string; background: boolean; roomPrivate?: boolean },
+  ) => Promise<void>;
   refreshFromCodex: () => Promise<number>;
   handoffToCodex: () => Promise<'opened-existing' | 'unavailable'>;
   renameThread: (threadId: string, name: string) => Promise<void>;
@@ -224,6 +234,7 @@ function recordActiveBotChatThread(threadId: string): void {
   const botState = useBotProfiles.getState();
   const currentAccountScope = resolveButlerAccountScope();
   if (botState.bots.length === 0 || botState.accountScope !== currentAccountScope) return;
+  if (useCodexWorkspace.getState().threadStates[threadId]?.roomPrivate || isRoomAiThreadId(threadId)) return;
   const activeBot = botState.bots.find((bot) => bot.id === botState.activeBotId);
   if (!activeBot) return;
   setThreadState(threadId, (thread) => ({ ...thread, ownerBotId: activeBot.id }));
@@ -1281,15 +1292,17 @@ export const useCodexWorkspace = create<CodexWorkspaceState>((set, get) => ({
     if (controller === runtime && get().scope === scope) set({ threads });
   },
 
-  startThread: async (name, onCreated) => {
+  startThread: async (name, onCreated, options) => {
     return withControllerOperation(async () => {
-      const workspaceRoot = get().workspaceRoot;
+      const roomPrivate = options?.roomPrivate === true;
+      const explicitRoot = options?.workspaceRoot?.trim();
+      const workspaceRoot = explicitRoot || get().workspaceRoot;
       const scope = get().scope;
       const previousThreadId = get().activeThreadId;
       const runtimeSelection = selection();
       await ensureControllerWorkspace(workspaceRoot);
       const runtime = controller;
-      if (!runtime || get().scope !== scope || get().workspaceRoot !== workspaceRoot) {
+      if (!runtime || get().scope !== scope || (!explicitRoot && get().workspaceRoot !== workspaceRoot)) {
         throw new Error(t('agent.codexWorkspace.newTaskSwitched'));
       }
       const thread = await runtime.startThread(runtimeSelection, name, workspaceRoot);
@@ -1300,14 +1313,15 @@ export const useCodexWorkspace = create<CodexWorkspaceState>((set, get) => ({
           [thread.id]: {
             ...emptyThreadState('ready'),
             workspaceRoot,
+            ...(roomPrivate ? { roomPrivate: true } : {}),
             runtimeSelection,
           },
         },
-        composerDraft: '',
+        ...(!roomPrivate ? { composerDraft: '' } : {}),
       }));
-      if (get().activeThreadId === previousThreadId && get().workspaceRoot === workspaceRoot) setActiveThread(thread.id, 'ready');
+      if (!roomPrivate && get().activeThreadId === previousThreadId && get().workspaceRoot === workspaceRoot) setActiveThread(thread.id, 'ready');
       const butlerRoot = get().butlerWorkspaceRoot;
-      if (butlerRoot && workspacePathKey(workspaceRoot) === workspacePathKey(butlerRoot)) {
+      if (!roomPrivate && butlerRoot && workspacePathKey(workspaceRoot) === workspacePathKey(butlerRoot)) {
         recordActiveBotChatThread(thread.id);
       }
       onCreated?.(thread.id);
@@ -1355,12 +1369,14 @@ export const useCodexWorkspace = create<CodexWorkspaceState>((set, get) => ({
   },
 
   resumeThread: async (threadId, target) => {
+    const detached = Boolean(target?.background || target?.roomPrivate);
     const requestId = ++resumeThreadRequestId;
     if (!controller) await get().connect();
     let activeController = controller!;
     const existing = get().threadStates[threadId];
     if (existing) {
-      if (!target?.background) setActiveThread(threadId, existing.status);
+      if (target?.roomPrivate && !existing.roomPrivate) setThreadState(threadId, (thread) => ({ ...thread, roomPrivate: true }));
+      if (!detached) setActiveThread(threadId, existing.status);
       await ensureControllerWorkspace(existing.workspaceRoot || get().workspaceRoot);
       try {
         const loaded = await activeController.readThread(threadId);
@@ -1383,6 +1399,7 @@ export const useCodexWorkspace = create<CodexWorkspaceState>((set, get) => ({
         [threadId]: {
           ...currentThreadState(state, threadId),
           backgroundWorker: target?.background,
+          ...(target?.roomPrivate ? { roomPrivate: true } : {}),
           workspaceRoot,
           runtimeSelection,
           status: 'connecting',
@@ -1391,7 +1408,7 @@ export const useCodexWorkspace = create<CodexWorkspaceState>((set, get) => ({
         },
       },
     }));
-    if (!target?.background) setActiveThread(threadId, 'connecting');
+    if (!detached) setActiveThread(threadId, 'connecting');
     try {
       const loadThread = async () => {
         await ensureControllerWorkspace(workspaceRoot);
@@ -1439,7 +1456,7 @@ export const useCodexWorkspace = create<CodexWorkspaceState>((set, get) => ({
           },
         },
       }));
-      if (!target?.background && requestId === resumeThreadRequestId && get().activeThreadId === threadId) setActiveThread(thread.id, 'ready');
+      if (!detached && requestId === resumeThreadRequestId && get().activeThreadId === threadId) setActiveThread(thread.id, 'ready');
     } catch (error) {
       if (!isActiveWriterError(error)) {
         setThreadState(threadId, (thread) => ({
@@ -1470,7 +1487,7 @@ export const useCodexWorkspace = create<CodexWorkspaceState>((set, get) => ({
           },
         },
       }));
-      if (!target?.background && requestId === resumeThreadRequestId && get().activeThreadId === threadId) setActiveThread(threadId, 'external');
+      if (!detached && requestId === resumeThreadRequestId && get().activeThreadId === threadId) setActiveThread(threadId, 'external');
     }
   },
 

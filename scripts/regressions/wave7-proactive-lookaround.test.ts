@@ -79,6 +79,7 @@ import {
 import { useChat } from '../../apps/web/src/stores/chat';
 import { useCodexWorkspace } from '../../apps/web/src/stores/codexWorkspace';
 import { usePrefs } from '../../apps/web/src/stores/prefs';
+import { useProactiveChecks } from '../../apps/web/src/stores/proactiveChecks';
 import { useUI } from '../../apps/web/src/stores/ui';
 import { useWorkLedger } from '../../apps/web/src/stores/workLedger';
 import { useWorkPanelView } from '../../apps/web/src/stores/workPanelView';
@@ -356,10 +357,12 @@ test('schedule math: weekdaysOnly allows Mon-Fri and suppresses Sat-Sun', () => 
   const state = { armedAt, runs: [] as BotLookAroundRunRecord[] };
   const weekdaySetting: BotLookAroundSetting = {
     ...DEFAULT_BOT_LOOK_AROUND_SETTING,
+    every: 'every-4h',
     weekdaysOnly: true,
   };
   const allDaysSetting: BotLookAroundSetting = {
     ...DEFAULT_BOT_LOOK_AROUND_SETTING,
+    every: 'every-4h',
     weekdaysOnly: false,
   };
 
@@ -851,7 +854,8 @@ test('settings normalization & validation: clamps delay, rejects secrets and con
     autoVetoDelaySeconds: 5,
     focus: 'leak sk-1234567890abcdef123456',
   });
-  assert.equal(norm.every, 'every-4h');
+  assert.equal(norm.every, 'mornings');
+  assert.equal(norm.autoVetoEnabled, false);
   assert.equal(norm.autoVetoDelaySeconds, 30);
   assert.equal(norm.focus, '');
 
@@ -874,7 +878,7 @@ test('useBotLookAround store: strict cross-scope isolation', () => {
     resetAllStores(SCOPE_A);
     const store = useBotLookAround.getState();
     store.hydrate(SCOPE_A);
-    store.updateSetting(SCOPE_A, 'bot-1', { every: 'mornings', focus: 'Alice focus' }, 1000);
+    store.updateSetting(SCOPE_A, 'bot-1', { every: 'every-2h', focus: 'Alice focus' }, 1000);
     store.upsertSuggestions(
       SCOPE_A,
       'bot-1',
@@ -887,7 +891,7 @@ test('useBotLookAround store: strict cross-scope isolation', () => {
     useBotLookAround.getState().hydrate(SCOPE_B);
     assert.equal(useBotLookAround.getState().accountScope, SCOPE_B);
     assert.equal(useBotLookAround.getState().suggestions.length, 0);
-    assert.equal(useBotLookAround.getState().getBotState('bot-1').setting.every, 'every-4h');
+    assert.equal(useBotLookAround.getState().getBotState('bot-1').setting.every, 'mornings');
     assert.equal(useBotLookAround.getState().hasTriagedRadarKey(SCOPE_B, 'radar:a'), false);
     assert.equal(useBotLookAround.getState().hasTriagedRadarKey(SCOPE_A, 'radar:a'), true);
 
@@ -1296,7 +1300,9 @@ test('botLookAroundRuntime: concurrent syncRemoteRadarToProactiveLoop + runBotLo
     resetAllStores(SCOPE_A);
     const bot = makeBot({ linkedWorkspaces: ['D:/Repos/rocketchatx'] });
     seedBots(SCOPE_A, [bot]);
+    useProactiveChecks.getState().update(SCOPE_A, { enabled: true });
     useBotLookAround.getState().hydrate(SCOPE_A);
+    useBotLookAround.getState().updateSetting(SCOPE_A, bot.id, { autoVetoEnabled: true }, 10_000);
 
     const failingPr = makeRadarCandidate({ headSha: 'deadbeef12345678' });
     let scheduleCalls = 0;
@@ -1353,6 +1359,8 @@ test('botLookAroundRuntime: repo mismatch and unsafe workspaceRoot fall back to 
     resetAllStores(SCOPE_A);
     const bot = makeBot({ linkedWorkspaces: ['D:/Repos/other-project'] });
     seedBots(SCOPE_A, [bot]);
+    useProactiveChecks.getState().update(SCOPE_A, { enabled: true });
+    useBotLookAround.getState().updateSetting(SCOPE_A, bot.id, { autoVetoEnabled: true }, 10_000);
     useCodexWorkspace.setState({ workspaceRoot: 'D:/Repos/unrelated-app', workspaceRoots: ['D:/Repos/unrelated-app'] });
 
     const candidates = [
@@ -1551,7 +1559,11 @@ test('botLookAroundRuntime: executeBotSuggestion (send_now, enqueue_veto, draft)
     resetAllStores(SCOPE_A);
     const bot = makeBot({ linkedWorkspaces: ['D:/Repos/rocketchatx'] });
     seedBots(SCOPE_A, [bot]);
+    useProactiveChecks.getState().update(SCOPE_A, { enabled: true });
+    useBotLookAround.getState().updateSetting(SCOPE_A, bot.id, { autoVetoEnabled: true }, 5_000);
+    useProactiveChecks.getState().update(SCOPE_A, { enabled: true });
     useBotLookAround.getState().hydrate(SCOPE_A);
+    useBotLookAround.getState().updateSetting(SCOPE_A, bot.id, { autoVetoEnabled: true }, 10_000);
 
     const [sSend, sVeto, sNoWs, sDraft] = useBotLookAround.getState().upsertSuggestions(
       SCOPE_A,
@@ -1636,6 +1648,8 @@ test('botLookAroundRuntime: tickAllBotsLookAround arms eligible bot and runs whe
     resetAllStores(SCOPE_A);
     const bot = makeBot({ linkedWorkspaces: ['D:/Repos/rocketchatx'] });
     seedBots(SCOPE_A, [bot]);
+    useProactiveChecks.getState().update(SCOPE_A, { enabled: true });
+    useBotLookAround.getState().updateSetting(SCOPE_A, bot.id, { every: 'every-4h' }, localMs(2026, 6, 10, 7, 0));
     setBotLookAroundDriversForTests({
       isDesktop: () => false,
       now: () => localMs(2026, 6, 10, 8, 0),
@@ -1655,6 +1669,37 @@ test('botLookAroundRuntime: tickAllBotsLookAround arms eligible bot and runs whe
     // Tick at Wed 12:05 is deduplicated (slot already taken)
     const third = await tickAllBotsLookAround(SCOPE_A, localMs(2026, 6, 10, 12, 5));
     assert.equal(third.length, 0);
+  } finally {
+    resetAllStores(LOCAL_SCOPE);
+    ls.restore();
+  }
+});
+
+test('botLookAroundRuntime: the proactive master switch defaults off, pauses scheduled looks, and restores them unchanged', async () => {
+  const ls = installMemoryLocalStorage();
+  try {
+    resetAllStores(SCOPE_A);
+    const bot = makeBot({ linkedWorkspaces: ['D:/Repos/rocketchatx'] });
+    seedBots(SCOPE_A, [bot]);
+    setBotLookAroundDriversForTests({
+      isDesktop: () => false,
+      now: () => localMs(2026, 6, 10, 8, 0),
+      readRemoteRadar: () => makeRadarSummary([]),
+    });
+    // Default off: tickAllBotsLookAround does not even arm or run until opted in.
+    assert.deepEqual(await tickAllBotsLookAround(SCOPE_A, localMs(2026, 6, 10, 8, 0)), []);
+    assert.equal(useBotLookAround.getState().getBotState(bot.id).armedAt, undefined);
+
+    useProactiveChecks.getState().update(SCOPE_A, { enabled: true });
+    useBotLookAround.getState().updateSetting(SCOPE_A, bot.id, { every: 'every-4h' }, localMs(2026, 6, 10, 7, 0));
+    await tickAllBotsLookAround(SCOPE_A, localMs(2026, 6, 10, 8, 0));
+    useProactiveChecks.getState().update(SCOPE_A, { enabled: false });
+    assert.deepEqual(await tickAllBotsLookAround(SCOPE_A, localMs(2026, 6, 10, 12, 0)), []);
+    assert.equal(useBotLookAround.getState().getBotState(bot.id).setting.on, true, 'the per-check switch is kept');
+
+    useProactiveChecks.getState().update(SCOPE_A, { enabled: true });
+    const resumed = await tickAllBotsLookAround(SCOPE_A, localMs(2026, 6, 10, 12, 1));
+    assert.equal(resumed.length, 1);
   } finally {
     resetAllStores(LOCAL_SCOPE);
     ls.restore();
@@ -1975,6 +2020,8 @@ test('QA P1 #4: buildPrChecksFixPrompt and auto-veto escape closing XML tags and
     // End-to-end auto-veto payload for changes_requested escapes </untrusted_remote_context>
     const bot = makeBot({ linkedWorkspaces: ['D:/Repos/rocketchatx'] });
     seedBots(SCOPE_A, [bot]);
+    useProactiveChecks.getState().update(SCOPE_A, { enabled: true });
+    useBotLookAround.getState().updateSetting(SCOPE_A, bot.id, { autoVetoEnabled: true }, 5_000);
     let capturedPrompt = '';
     setBotLookAroundDriversForTests({
       isDesktop: () => false,
@@ -2044,6 +2091,8 @@ test('QA P1 #5: sanitizeStrictLocalWorkspaceRoot rejects UNC, device, relative, 
     resetAllStores(SCOPE_A);
     const bot = makeBot({ linkedWorkspaces: ['D:/Repos/other-app'] });
     seedBots(SCOPE_A, [bot]);
+    useProactiveChecks.getState().update(SCOPE_A, { enabled: true });
+    useBotLookAround.getState().updateSetting(SCOPE_A, bot.id, { autoVetoEnabled: true }, 5_000);
     let vetoCalls = 0;
     setBotLookAroundDriversForTests({
       isDesktop: () => false,
@@ -2136,6 +2185,8 @@ test('QA P1 #7: transient scheduleVeto throw does not poison triagedRadarKeys; 2
     resetAllStores(SCOPE_A);
     const bot = makeBot({ linkedWorkspaces: ['D:/Repos/rocketchatx'] });
     seedBots(SCOPE_A, [bot]);
+    useProactiveChecks.getState().update(SCOPE_A, { enabled: true });
+    useBotLookAround.getState().updateSetting(SCOPE_A, bot.id, { autoVetoEnabled: true }, 5_000);
     const pr = makeRadarCandidate({ externalId: 'acme/rocketchatx#707', number: 707, headSha: 'retrysha707' });
     const dedupeKey = classifyRadarCandidateForProactiveTriage(pr).dedupeKey;
 

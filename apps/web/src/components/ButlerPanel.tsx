@@ -24,6 +24,7 @@ import {
   type ButlerSharePayload,
 } from '../lib/butlerChatBridge';
 import { getServerBase, isTauriRuntime } from '../lib/client';
+import { roomAiThreadId as roomThreadId, setRoomAiThreadId as setRoomThreadId } from '../lib/roomAiThreads';
 import { renderMarkdownDoc, StableStreamingMarkdown } from '../lib/markdown';
 import { useStickToBottom } from '../lib/stickToBottom';
 import { useCoalescedStoreProjection } from '../lib/useCodexStreamingText';
@@ -42,53 +43,38 @@ import ButlerSources from './ButlerSources';
 import { CodexGeneratedImages, CodexImageAttachments } from './CodexImagePicker';
 import PanelShell from './PanelShell';
 
-const ROOM_THREAD_STORAGE_KEY = 'rcx-room-codex-threads-v1';
 const ROOM_MESSAGE_SEPARATOR = '\n\n<<<ROCKETX_ROOM_MESSAGE>>>\n';
 
-function roomThreadKey(scope: string, rid: string): string {
-  return `${scope}:${rid}`;
-}
-
-function roomThreadId(scope: string, rid: string): string | undefined {
-  if (typeof localStorage === 'undefined') return undefined;
-  try {
-    const value = JSON.parse(localStorage.getItem(ROOM_THREAD_STORAGE_KEY) ?? '{}') as Record<string, unknown>;
-    const threadId = value[roomThreadKey(scope, rid)];
-    return typeof threadId === 'string' && threadId ? threadId : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function setRoomThreadId(scope: string, rid: string, threadId?: string): void {
-  if (typeof localStorage === 'undefined') return;
-  let value: Record<string, string> = {};
-  try {
-    value = JSON.parse(localStorage.getItem(ROOM_THREAD_STORAGE_KEY) ?? '{}') as Record<string, string>;
-  } catch {
-    value = {};
-  }
-  const key = roomThreadKey(scope, rid);
-  if (threadId) value[key] = threadId;
-  else delete value[key];
-  localStorage.setItem(ROOM_THREAD_STORAGE_KEY, JSON.stringify(value));
-}
-
-export async function prepareRoomWorkspace(): Promise<boolean> {
+/**
+ * Prepares the runtime for a private Room AI thread without switching the main
+ * Butler conversation: the room thread runs in the Butler workspace, but the
+ * user's current workspace and active conversation stay untouched.
+ */
+export async function prepareRoomWorkspace(): Promise<{ root: string; reconnected: boolean }> {
   const workspace = useCodexWorkspace.getState();
   await workspace.ensureDefaultWorkspace();
   const latest = useCodexWorkspace.getState();
   const root = latest.butlerWorkspaceRoot || latest.defaultWorkspaceRoot;
   if (!root) throw new Error(t('butler.workspaceNotReady'));
-  if (latest.workspaceRoot !== root) {
-    await latest.setWorkspaceRoot(root, { reuseRuntime: true });
+  if (['idle', 'interrupted', 'unavailable'].includes(latest.status)) {
+    await latest.connect({ refreshThreads: false });
+    return { root, reconnected: true };
   }
-  const current = useCodexWorkspace.getState();
-  if (['idle', 'interrupted', 'unavailable'].includes(current.status)) {
-    await current.connect({ refreshThreads: false });
-    return true;
-  }
-  return false;
+  return { root, reconnected: false };
+}
+
+function startRoomThread(roomName: string, root: string): Promise<string> {
+  return useCodexWorkspace.getState().startThread(
+    t('butler.roomPanel.threadTitle', { roomName }),
+    undefined,
+    { roomPrivate: true, workspaceRoot: root },
+  );
+}
+
+function resumeRoomThread(threadId: string, root: string): Promise<void> {
+  const workspace = useCodexWorkspace.getState();
+  const workspaceRoot = workspace.threadStates[threadId]?.workspaceRoot || root;
+  return workspace.resumeThread(threadId, { workspaceRoot, background: false, roomPrivate: true });
 }
 
 function roomPrompt(roomTitle: string, rid: string, question: string): string {
@@ -377,23 +363,22 @@ function CodexRoomConversation({ rid, roomName, scope }: { rid: string; roomName
     void (async () => {
       try {
         let savedThreadId = roomThreadId(scope, rid);
-        const runtimeReconnected = await prepareRoomWorkspace();
+        const { root, reconnected } = await prepareRoomWorkspace();
         if (cancelled) return;
         if (savedThreadId) {
-          const current = useCodexWorkspace.getState();
-          if (runtimeReconnected || current.activeThreadId !== savedThreadId) {
+          if (reconnected || !useCodexWorkspace.getState().threadStates[savedThreadId]?.roomPrivate) {
             try {
-              await current.resumeThread(savedThreadId);
+              await resumeRoomThread(savedThreadId, root);
             } catch (reason) {
               const detail = reason instanceof Error ? reason.message : String(reason);
               if (!/not found|unknown thread|不存在|找不到/iu.test(detail)) throw reason;
               setRoomThreadId(scope, rid);
-              savedThreadId = await useCodexWorkspace.getState().startThread(t('butler.roomPanel.threadTitle', { roomName }));
+              savedThreadId = await startRoomThread(roomName, root);
               setRoomThreadId(scope, rid, savedThreadId);
             }
           }
         } else {
-          savedThreadId = await useCodexWorkspace.getState().startThread(t('butler.roomPanel.threadTitle', { roomName }));
+          savedThreadId = await startRoomThread(roomName, root);
           setRoomThreadId(scope, rid, savedThreadId);
         }
         if (!cancelled) setThreadId(savedThreadId);
@@ -416,7 +401,16 @@ function CodexRoomConversation({ rid, roomName, scope }: { rid: string; roomName
     };
   }, [desktopRuntime, rid, roomName, scope, scrollRef, stickToBottom]);
 
-  const openFullConversation = (): void => {
+  const openFullConversation = async (): Promise<void> => {
+    // Opening the room thread in the full view is an explicit choice; it still
+    // never becomes the Butler's default chat thread.
+    const current = roomThreadId(scope, rid);
+    if (current) {
+      const { root } = await prepareRoomWorkspace().catch(() => ({ root: '' }));
+      const workspace = useCodexWorkspace.getState();
+      const workspaceRoot = workspace.threadStates[current]?.workspaceRoot || root;
+      if (workspaceRoot) await workspace.resumeThread(current, { workspaceRoot, background: false }).catch(() => undefined);
+    }
     useChat.getState().setPanel(null);
     useUI.getState().openButlerConversation();
   };
@@ -426,8 +420,8 @@ function CodexRoomConversation({ rid, roomName, scope }: { rid: string; roomName
     setLoadingRoom(true);
     setRoomError(undefined);
     try {
-      await prepareRoomWorkspace();
-      const nextThreadId = await useCodexWorkspace.getState().startThread(t('butler.roomPanel.threadTitle', { roomName }));
+      const { root } = await prepareRoomWorkspace();
+      const nextThreadId = await startRoomThread(roomName, root);
       setRoomThreadId(scope, rid, nextThreadId);
       setThreadId(nextThreadId);
       setInput('');
@@ -448,18 +442,24 @@ function CodexRoomConversation({ rid, roomName, scope }: { rid: string; roomName
     stickToBottom.current = true;
     try {
       let currentThreadId = roomThreadId(scope, rid);
-      const runtimeReconnected = await prepareRoomWorkspace();
-      const workspace = useCodexWorkspace.getState();
+      const { root, reconnected } = await prepareRoomWorkspace();
       if (!currentThreadId) {
-        currentThreadId = await workspace.startThread(t('butler.roomPanel.threadTitle', { roomName }));
+        currentThreadId = await startRoomThread(roomName, root);
         setRoomThreadId(scope, rid, currentThreadId);
-      } else if (runtimeReconnected || workspace.activeThreadId !== currentThreadId) {
-        await workspace.resumeThread(currentThreadId);
+      } else if (reconnected || !useCodexWorkspace.getState().threadStates[currentThreadId]) {
+        await resumeRoomThread(currentThreadId, root);
       }
       setThreadId(currentThreadId);
-      const currentMessages = useCodexWorkspace.getState().threadStates[currentThreadId]?.messages ?? [];
+      const latest = useCodexWorkspace.getState();
+      const roomThread = latest.threadStates[currentThreadId];
+      const currentMessages = roomThread?.messages ?? [];
+      // Always address the room thread explicitly so a send can never land in
+      // whatever conversation the main Butler view currently shows.
       await useCodexWorkspace.getState().send(
         currentMessages.length === 0 ? roomPrompt(roomName, rid, question) : question,
+        [],
+        undefined,
+        { threadId: currentThreadId, workspaceRoot: roomThread?.workspaceRoot || root, scope: latest.scope },
       );
     } catch (reason) {
       setInput(question);
@@ -499,7 +499,7 @@ function CodexRoomConversation({ rid, roomName, scope }: { rid: string; roomName
           <div className="flex min-w-0 items-center gap-2">
             <button
               type="button"
-              onClick={openFullConversation}
+              onClick={() => void openFullConversation()}
               aria-label={t('butler.roomPanel.settingsAria')}
               title={t('butler.roomPanel.settingsTitle')}
               className="flex min-w-0 max-w-40 items-center gap-1 rounded bg-surface px-2 py-0.5 text-ink-2 hover:bg-fill-hover"
@@ -691,7 +691,7 @@ function CodexRoomConversation({ rid, roomName, scope }: { rid: string; roomName
         {pendingRequests.length > 0 ? (
           <button
             type="button"
-            onClick={openFullConversation}
+            onClick={() => void openFullConversation()}
             className="mb-3 flex w-full items-center justify-between rounded-lg border border-warning/30 bg-warning-light px-3 py-2 text-left text-xs text-ink-2"
           >
             <span>{tp(pendingRequests.length, 'butler.roomPanel.pendingApprovalOne', 'butler.roomPanel.pendingApprovalOther')}</span>

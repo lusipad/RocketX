@@ -286,16 +286,19 @@ export function BotLookAroundSettingsCard({
             {t('agent.bots.lookAround.everyLabel')}
           </span>
           <select
-            value={setting.every}
+            value={setting.intervalMinutes !== undefined ? 'custom' : setting.every}
             disabled={!trimmedBotId}
             onChange={(event) => {
-              if (!trimmedBotId) return;
+              if (!trimmedBotId || event.target.value === 'custom') return;
               updateSetting(accountScope, trimmedBotId, {
                 every: event.target.value as LookAroundEvery,
               });
             }}
             className="h-8 w-full rounded-lg border border-line bg-surface-2 px-2.5 text-xs text-ink outline-none transition focus:border-primary disabled:opacity-50"
           >
+            {setting.intervalMinutes !== undefined && (
+              <option value="custom">{t('agent.proactive.customCadence')}</option>
+            )}
             {LOOK_AROUND_EVERY_CHOICES.map((choice) => (
               <option key={choice} value={choice}>
                 {t(EVERY_LABEL_KEYS[choice])}

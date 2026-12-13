@@ -9,6 +9,7 @@ import { useButlerRoomBindings } from '../stores/butlerRoomBindings';
 import { useChat } from '../stores/chat';
 import { useCodexWorkspace } from '../stores/codexWorkspace';
 import { useWorkLedger } from '../stores/workLedger';
+import { proactiveChecksEnabled } from '../stores/proactiveChecks';
 import { installMultiEngineAmbientRunner } from './botLookAroundRuntime';
 
 interface AcpSessionWatermark {
@@ -377,6 +378,7 @@ export function startProactiveLifecycle(): () => void {
     if (debounceTimer) clearTimeout(debounceTimer);
     debounceTimer = setTimeout(() => {
       debounceTimer = null;
+      if (!proactiveChecksEnabled(resolveButlerAccountScope())) return;
       void useButlerCognition.getState().evaluatePulse().catch(() => undefined);
     }, 2_000);
   };
@@ -401,6 +403,8 @@ export function startProactiveLifecycle(): () => void {
 
   const timer = setInterval(() => {
     syncProactiveSignalsSnapshot();
+    // The master switch pauses every model-backed proactive check.
+    if (!proactiveChecksEnabled(resolveButlerAccountScope())) return;
     const cog = useButlerCognition.getState();
     void cog.evaluatePulse().catch(() => undefined);
     void cog.maybeRunDailyDream().catch(() => undefined);

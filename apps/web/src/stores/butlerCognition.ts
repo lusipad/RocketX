@@ -134,10 +134,12 @@ const MAX_PROMPT_OBSERVATIONS = 25;
 const MAX_WATCHPOINTS = 40;
 const MAX_INSIGHTS = 60;
 const MAX_DREAM_JOURNAL = 30;
-const AUTO_WAKE_COOLDOWN_MS = 90_000;
-const WATCHPOINT_WAKE_COOLDOWN_MS = 15_000;
-const MAX_DAILY_AUTO_WAKES = 24;
+const AUTO_WAKE_COOLDOWN_MS = 15 * 60_000;
+const WATCHPOINT_WAKE_COOLDOWN_MS = 60_000;
+const MAX_DAILY_AUTO_WAKES = 8;
 const DREAM_IDLE_MS = 15 * 60_000;
+export const DEFAULT_AMBIENT_ENABLED = false;
+export const DEFAULT_DREAM_ENABLED = false;
 let ambientController: AbortController | undefined;
 let dreamController: AbortController | undefined;
 
@@ -443,8 +445,8 @@ function resolveWorkspaceForBackgroundRun(): string {
 export const useButlerCognition = create<ButlerCognitionState>((set, get) => ({
   accountScope: 'default',
   hydrated: false,
-  ambientEnabled: true,
-  dreamEnabled: true,
+  ambientEnabled: DEFAULT_AMBIENT_ENABLED,
+  dreamEnabled: DEFAULT_DREAM_ENABLED,
   lastUserActivityAt: 0,
   lastUserChannel: null,
   lastAmbientWakeAt: 0,
@@ -474,8 +476,8 @@ export const useButlerCognition = create<ButlerCognitionState>((set, get) => ({
       hydrated: true,
       ambientRunning: false,
       dreamRunning: false,
-      ambientEnabled: saved.ambientEnabled ?? true,
-      dreamEnabled: saved.dreamEnabled ?? true,
+      ambientEnabled: saved.ambientEnabled ?? DEFAULT_AMBIENT_ENABLED,
+      dreamEnabled: saved.dreamEnabled ?? DEFAULT_DREAM_ENABLED,
       lastUserActivityAt: typeof saved.lastUserActivityAt === 'number' ? saved.lastUserActivityAt : 0,
       lastUserChannel: saved.lastUserChannel ?? null,
       lastAmbientWakeAt: typeof saved.lastAmbientWakeAt === 'number' ? saved.lastAmbientWakeAt : 0,

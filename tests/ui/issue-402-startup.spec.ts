@@ -8,6 +8,7 @@ const BACKUP_PAYLOAD = {
     'rcx-owner': 'alice@https://chat.example.com',
     'rcx-user-cache': JSON.stringify({ _id: 'alice', username: 'alice', name: 'Alice' }),
     'rcx-first-run-v1': 'complete',
+    'rcx-butler-guide-v1:alice@https://chat.example.com': JSON.stringify({ completed: true, selectedMode: 'off' }),
     'rcx-locale': 'zh-CN',
     'rcx-calendar': JSON.stringify({
       version: 1,

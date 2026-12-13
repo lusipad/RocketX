@@ -80,7 +80,8 @@ test('桌面端自动准备临时会话与管家会话目录，并把用户目�
   assert.match(zhCN['butler.history.addHostedProject'], /托管项目/);
   assert.ok(enUS['butler.history.addHostedProject'].length > 0);
   assert.match(history, /butlerWorkspaceRoot/);
-  assert.match(panel, /ROOM_THREAD_STORAGE_KEY = 'rcx-room-codex-threads-v1'/);
+  assert.match(panel, /roomAiThreadId as roomThreadId/);
+  assert.match(panel, /roomPrivate: true/);
   assert.match(panel, /prepareRoomWorkspace/);
   assert.match(panel, /latest\.butlerWorkspaceRoot \|\| latest\.defaultWorkspaceRoot/);
   assert.match(panel, /useCodexWorkspace/);

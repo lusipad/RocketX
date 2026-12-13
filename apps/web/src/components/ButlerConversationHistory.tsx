@@ -5,6 +5,7 @@ import {
   BarChart3,
   Bell,
   Blocks,
+  BookOpen,
   Bot,
   CalendarClock,
   ChevronRight,
@@ -58,6 +59,7 @@ import { useUI } from '../stores/ui';
 import { useVetoFeedback } from '../stores/vetoFeedback';
 import { useWorkLedger } from '../stores/workLedger';
 import BotRosterStrip from './BotRosterStrip';
+import ProactiveChecksControl from './ProactiveChecksControl';
 import BotStudioDrawer from './BotStudioDrawer';
 import ButlerProjectConfigDialog, { type ButlerProjectConfigPatch } from './ButlerProjectConfigDialog';
 import ButlerQuotaQuickPill from './ButlerQuotaQuickPill';
@@ -959,6 +961,24 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
             <ArrowLeft size={16} aria-hidden="true" />
           </button>
           <div className="butler-codex-product-title"><strong>{t('butler.history.brandTitle')}</strong></div>
+          <button
+            type="button"
+            data-testid="butler-open-guide-btn"
+            aria-label={t('agent.guide.openBtnAria')}
+            aria-current={activeView === 'guide' ? 'page' : undefined}
+            title={t('agent.guide.openBtnTitle')}
+            onClick={() => {
+              setButlerView('guide');
+              onNavigate?.();
+            }}
+            className={`flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
+              activeView === 'guide'
+                ? 'bg-fill-active text-primary'
+                : 'text-ink-3 hover:bg-fill-hover hover:text-ink'
+            }`}
+          >
+            <BookOpen size={14} aria-hidden="true" />
+          </button>
         </div>
         <BotRosterStrip accountScope={botAccountScope} onOpenStudio={openBotStudio} />
         <div className="mx-3 mb-2 rounded-xl bg-surface-3 p-2.5 text-xs leading-5 text-ink-2">
@@ -1046,6 +1066,24 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
         <div className="flex items-center gap-0.5">
           <button
             type="button"
+            data-testid="butler-open-guide-btn"
+            aria-label={t('agent.guide.openBtnAria')}
+            aria-current={activeView === 'guide' ? 'page' : undefined}
+            title={t('agent.guide.openBtnTitle')}
+            onClick={() => {
+              setButlerView('guide');
+              onNavigate?.();
+            }}
+            className={`flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
+              activeView === 'guide'
+                ? 'bg-fill-active text-primary'
+                : 'text-ink-3 hover:bg-fill-hover hover:text-ink'
+            }`}
+          >
+            <BookOpen size={14} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
             aria-label={t('agent.attention.drawerTitle')}
             aria-expanded={attentionDrawerOpen}
             title={`${t('agent.attention.drawerTitle')} (Alt+Shift+N)`}
@@ -1102,6 +1140,7 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
       </div>
 
       <BotRosterStrip accountScope={botAccountScope} onOpenStudio={openBotStudio} />
+      <ProactiveChecksControl accountScope={botAccountScope} />
 
       {(desktopRuntime || searchOpen) && <header className="px-2.5 pb-1.5">
         {desktopRuntime && <button

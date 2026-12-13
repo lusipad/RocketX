@@ -32,6 +32,13 @@ export const LOOK_AROUND_HOURS: Record<LookAroundEvery, readonly number[]> = {
 /** A look started less than this long before a slot stands in for it. */
 export const LOOK_RECENT_MS = 60 * 60 * 1000;
 
+/** Custom cadences offered in the Butler's proactive-check panel (minutes). */
+export const LOOK_AROUND_INTERVAL_CHOICES = [30, 60, 120, 240, 1440] as const;
+export const MIN_LOOK_AROUND_INTERVAL_MINUTES = 30;
+export const MAX_LOOK_AROUND_INTERVAL_MINUTES = 1440;
+/** Default working window for custom cadences, in minutes after local midnight. */
+export const DEFAULT_LOOK_AROUND_WINDOW = { start: 9 * 60, end: 19 * 60 } as const;
+
 /** Consecutive counted failures that automatically pause Look Around. */
 export const LOOK_FAILURES_TO_PAUSE = 3;
 
@@ -59,16 +66,21 @@ export interface BotLookAroundSetting {
   focus: string;
   autoVetoEnabled: boolean;
   autoVetoDelaySeconds: number;
+  /** Custom cadence in minutes; when set it replaces the `every` preset. */
+  intervalMinutes?: number;
+  /** Working window (minutes after local midnight) used with `intervalMinutes`. */
+  windowStartMinutes?: number;
+  windowEndMinutes?: number;
   /** Timestamp when Look Around was last turned on; earlier slots are never caught up. */
   since?: number;
 }
 
 export const DEFAULT_BOT_LOOK_AROUND_SETTING: BotLookAroundSetting = {
   on: true,
-  every: 'every-4h',
+  every: 'mornings',
   weekdaysOnly: true,
   focus: '',
-  autoVetoEnabled: true,
+  autoVetoEnabled: false,
   autoVetoDelaySeconds: DEFAULT_AUTO_VETO_DELAY_SECONDS,
 };
 
@@ -483,7 +495,7 @@ export function validateLookAroundFocus(focus: string): FocusValidationResult {
 
 /**
  * Normalizes a partial or persisted Look Around setting to safe defaults.
- * Any unknown schedule preset falls back to `every-4h`; secret-bearing `focus`
+ * Any unknown schedule preset falls back to `mornings`; secret-bearing `focus`
  * values are dropped to `''`.
  */
 export function normalizeLookAroundSetting(
@@ -518,6 +530,7 @@ export function normalizeLookAroundSetting(
     typeof raw?.since === 'number' && Number.isFinite(raw.since) && raw.since >= 0
       ? Math.floor(raw.since)
       : undefined;
+  const cadence = normalizeLookAroundCadence(raw);
 
   return {
     on,
@@ -526,7 +539,84 @@ export function normalizeLookAroundSetting(
     focus,
     autoVetoEnabled,
     autoVetoDelaySeconds,
+    ...cadence,
     ...(since !== undefined ? { since } : {}),
+  };
+}
+
+function isWindowMinute(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value < 24 * 60;
+}
+
+/**
+ * Validates the custom cadence fields. An invalid interval drops the whole
+ * custom cadence (falling back to the `every` preset); an invalid window falls
+ * back to the default working window.
+ */
+function normalizeLookAroundCadence(
+  raw?: Partial<Pick<BotLookAroundSetting, 'intervalMinutes' | 'windowStartMinutes' | 'windowEndMinutes'>> | null,
+): Pick<BotLookAroundSetting, 'intervalMinutes' | 'windowStartMinutes' | 'windowEndMinutes'> {
+  const interval = raw?.intervalMinutes;
+  if (
+    typeof interval !== 'number'
+    || !Number.isInteger(interval)
+    || interval < MIN_LOOK_AROUND_INTERVAL_MINUTES
+    || interval > MAX_LOOK_AROUND_INTERVAL_MINUTES
+  ) {
+    return {};
+  }
+  const start = raw?.windowStartMinutes;
+  const end = raw?.windowEndMinutes;
+  const validWindow = isWindowMinute(start) && isWindowMinute(end) && start < end;
+  return {
+    intervalMinutes: interval,
+    windowStartMinutes: validWindow ? start : DEFAULT_LOOK_AROUND_WINDOW.start,
+    windowEndMinutes: validWindow ? end : DEFAULT_LOOK_AROUND_WINDOW.end,
+  };
+}
+
+export interface LookAroundSchedule {
+  /** Slot times as minutes after local midnight, ascending. */
+  slotMinutes: readonly number[];
+  /** Minimum gap between looks; also the initial arming cooldown. */
+  intervalMs: number;
+  /** A look at or after this minute of day may still run a due slot. */
+  activeFromMinute: number;
+  /** No look starts at or after this minute of day (blocks late-night catch-up). */
+  activeUntilMinute: number;
+  /** Prior run within this window before a slot stands in for it. */
+  recentMs: number;
+}
+
+/** Resolves the effective schedule for either a preset or a custom cadence. */
+export function lookAroundSchedule(setting: BotLookAroundSetting): LookAroundSchedule {
+  const cadence = normalizeLookAroundCadence(setting);
+  if (cadence.intervalMinutes !== undefined) {
+    const interval = cadence.intervalMinutes;
+    const start = cadence.windowStartMinutes ?? DEFAULT_LOOK_AROUND_WINDOW.start;
+    const end = cadence.windowEndMinutes ?? DEFAULT_LOOK_AROUND_WINDOW.end;
+    const slotMinutes: number[] = [];
+    if (interval >= MAX_LOOK_AROUND_INTERVAL_MINUTES) {
+      slotMinutes.push(start);
+    } else {
+      for (let minute = start; minute <= end; minute += interval) slotMinutes.push(minute);
+    }
+    const intervalMs = Math.min(interval, MAX_LOOK_AROUND_INTERVAL_MINUTES) * 60 * 1000;
+    return {
+      slotMinutes,
+      intervalMs,
+      activeFromMinute: start,
+      activeUntilMinute: Math.min(24 * 60, end + Math.min(interval, 60)),
+      recentMs: Math.min(LOOK_RECENT_MS, intervalMs / 2),
+    };
+  }
+  const hours = LOOK_AROUND_HOURS[setting.every] ?? LOOK_AROUND_HOURS.mornings;
+  return {
+    slotMinutes: hours.map((hour) => hour * 60),
+    intervalMs: lookAroundIntervalMs(setting.every),
+    activeFromMinute: LOOK_AROUND_DAYTIME_START_HOUR * 60,
+    activeUntilMinute: LOOK_AROUND_DAYTIME_END_HOUR * 60,
+    recentMs: LOOK_RECENT_MS,
   };
 }
 
@@ -569,6 +659,13 @@ export function patchLookAroundSetting(
     patch.autoVetoDelaySeconds !== undefined
       ? clampAutoVetoDelaySeconds(patch.autoVetoDelaySeconds, base.autoVetoDelaySeconds)
       : base.autoVetoDelaySeconds;
+  // Choosing a preset (`every`) without a custom interval returns to that preset.
+  const presetChosen = isLookAroundEvery(patch.every) && patch.intervalMinutes === undefined;
+  const cadence = presetChosen ? {} : normalizeLookAroundCadence({
+    intervalMinutes: patch.intervalMinutes ?? base.intervalMinutes,
+    windowStartMinutes: patch.windowStartMinutes ?? base.windowStartMinutes,
+    windowEndMinutes: patch.windowEndMinutes ?? base.windowEndMinutes,
+  });
 
   return {
     on,
@@ -577,6 +674,7 @@ export function patchLookAroundSetting(
     focus,
     autoVetoEnabled,
     autoVetoDelaySeconds,
+    ...cadence,
     ...(since !== undefined ? { since } : {}),
   };
 }
@@ -656,8 +754,9 @@ export function computeLookAroundDueSlot(
   if (Number.isNaN(nowDate.getTime())) {
     return null;
   }
-  const localHour = nowDate.getHours();
-  if (localHour < LOOK_AROUND_DAYTIME_START_HOUR || localHour >= LOOK_AROUND_DAYTIME_END_HOUR) {
+  const schedule = lookAroundSchedule(setting);
+  const minuteOfDay = nowDate.getHours() * 60 + nowDate.getMinutes();
+  if (minuteOfDay < schedule.activeFromMinute || minuteOfDay >= schedule.activeUntilMinute) {
     return null;
   }
   if (setting.weekdaysOnly && isWeekendDay(nowDate.getDay())) {
@@ -667,11 +766,10 @@ export function computeLookAroundDueSlot(
   const year = nowDate.getFullYear();
   const month = nowDate.getMonth();
   const day = nowDate.getDate();
-  const hours = LOOK_AROUND_HOURS[setting.every] ?? LOOK_AROUND_HOURS['every-4h'];
 
   let slot: number | null = null;
-  for (let i = hours.length - 1; i >= 0; i -= 1) {
-    const candidate = new Date(year, month, day, hours[i], 0, 0, 0).getTime();
+  for (let i = schedule.slotMinutes.length - 1; i >= 0; i -= 1) {
+    const candidate = new Date(year, month, day, 0, schedule.slotMinutes[i], 0, 0).getTime();
     if (candidate <= nowMs) {
       slot = candidate;
       break;
@@ -682,7 +780,7 @@ export function computeLookAroundDueSlot(
     return null;
   }
 
-  const firstAllowedAt = state.armedAt + lookAroundIntervalMs(setting.every);
+  const firstAllowedAt = state.armedAt + schedule.intervalMs;
   if (
     slot < firstAllowedAt ||
     slot < startOfLocalDayMs(nowMs) ||
@@ -692,7 +790,7 @@ export function computeLookAroundDueSlot(
   }
 
   const latestStart = maxRunStartedAt(state.runs);
-  if (latestStart !== null && slot - latestStart < LOOK_RECENT_MS) {
+  if (latestStart !== null && slot - latestStart < schedule.recentMs) {
     return null;
   }
 
@@ -724,7 +822,8 @@ export function computeLookAroundNextSlot(
     return undefined;
   }
 
-  const firstAllowedAt = state.armedAt + lookAroundIntervalMs(setting.every);
+  const schedule = lookAroundSchedule(setting);
+  const firstAllowedAt = state.armedAt + schedule.intervalMs;
   const since = setting.since ?? 0;
   const anchorMs = Math.max(nowMs, firstAllowedAt, since);
   const anchorDate = new Date(anchorMs);
@@ -735,7 +834,6 @@ export function computeLookAroundNextSlot(
   const baseYear = anchorDate.getFullYear();
   const baseMonth = anchorDate.getMonth();
   const baseDay = anchorDate.getDate();
-  const hours = LOOK_AROUND_HOURS[setting.every] ?? LOOK_AROUND_HOURS['every-4h'];
   const latestStart = maxRunStartedAt(state.runs);
 
   for (let dayOffset = 0; dayOffset <= MAX_NEXT_SLOT_SCAN_DAYS; dayOffset += 1) {
@@ -746,12 +844,12 @@ export function computeLookAroundNextSlot(
     const y = dayDate.getFullYear();
     const m = dayDate.getMonth();
     const d = dayDate.getDate();
-    for (let i = 0; i < hours.length; i += 1) {
-      const candidate = new Date(y, m, d, hours[i], 0, 0, 0).getTime();
+    for (let i = 0; i < schedule.slotMinutes.length; i += 1) {
+      const candidate = new Date(y, m, d, 0, schedule.slotMinutes[i], 0, 0).getTime();
       if (candidate <= nowMs || candidate < firstAllowedAt || candidate < since) {
         continue;
       }
-      if (latestStart !== null && candidate - latestStart < LOOK_RECENT_MS) {
+      if (latestStart !== null && candidate - latestStart < schedule.recentMs) {
         continue;
       }
       if (isSlotAlreadyTaken(state.runs, candidate)) {

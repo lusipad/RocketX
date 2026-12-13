@@ -128,12 +128,23 @@ export async function installRocketChatMock(page: Page): Promise<RocketChatMockS
   return { sentMessages, pageErrors, publish: (stream, eventName, args) => publish(stream, eventName, args) };
 }
 
-export async function bootAuthenticated(page: Page): Promise<RocketChatMockState> {
+export async function bootAuthenticated(
+  page: Page,
+  options: { butlerGuideCompleted?: boolean } = {},
+): Promise<RocketChatMockState> {
+  const { butlerGuideCompleted = true } = options;
   const state = await installRocketChatMock(page);
-  await page.addInitScript(({ server, userId }) => {
+  await page.addInitScript(({ server, userId, guideDone }) => {
     localStorage.setItem('rcx-server', server);
     localStorage.setItem('rcx-auth', JSON.stringify({ authToken: 'test-token', userId }));
-    localStorage.setItem('rcx-owner', `${userId}@${server}`);
+    const owner = `${userId}@${server}`;
+    localStorage.setItem('rcx-owner', owner);
+    if (guideDone) {
+      localStorage.setItem(
+        `rcx-butler-guide-v1:${owner}`,
+        JSON.stringify({ completed: true, selectedMode: 'off' }),
+      );
+    }
     localStorage.setItem(
       `rcx-onboarding-v1:${encodeURIComponent(server)}:${userId}`,
       JSON.stringify({
@@ -147,7 +158,7 @@ export async function bootAuthenticated(page: Page): Promise<RocketChatMockState
         },
       }),
     );
-  }, { server: TEST_SERVER, userId: ME._id });
+  }, { server: TEST_SERVER, userId: ME._id, guideDone: butlerGuideCompleted });
   await page.goto('/');
   await page.getByRole('navigation', { name: /^(?:RocketX 主导航|RocketX Primary Navigation)$/ }).waitFor();
   await page.waitForFunction(async () => {

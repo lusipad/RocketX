@@ -11,7 +11,7 @@ import {
 import { enUS } from '../../apps/web/src/i18n/locales/en-US';
 import { zhCN } from '../../apps/web/src/i18n/locales/zh-CN';
 import { setButlerCognitionRunner, useButlerCognition } from '../../apps/web/src/stores/butlerCognition';
-import { useButlerMemory } from '../../apps/web/src/stores/butlerMemory';
+import { resolveButlerAccountScope, useButlerMemory } from '../../apps/web/src/stores/butlerMemory';
 import { useButlerSkills } from '../../apps/web/src/stores/butlerSkills';
 import { useAcpAgents } from '../../apps/web/src/stores/acpAgents';
 import { useChat } from '../../apps/web/src/stores/chat';
@@ -31,8 +31,9 @@ function installMemoryStorage(): void {
 function resetStoresForTest(): void {
   installMemoryStorage();
   resetProactiveLifecycleWatermarksForTests();
+  const scope = resolveButlerAccountScope();
   useButlerCognition.setState({
-    accountScope: 'default',
+    accountScope: scope,
     hydrated: true,
     ambientEnabled: true,
     dreamEnabled: true,
@@ -40,6 +41,7 @@ function resetStoresForTest(): void {
     lastUserChannel: null,
     lastAmbientWakeAt: 0,
     autoWakeTimestamps: [],
+    failedWakeTimestamps: [],
     lastDreamDate: null,
     observations: [],
     watchpoints: [],
@@ -50,7 +52,7 @@ function resetStoresForTest(): void {
     lastError: null,
   });
   useButlerMemory.setState({
-    accountScope: 'default',
+    accountScope: scope,
     memories: [],
     digests: [],
     memoryPaused: false,
