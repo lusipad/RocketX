@@ -11,6 +11,7 @@ import { useAuth } from '../../apps/web/src/stores/auth';
 import { useBotLookAround } from '../../apps/web/src/stores/botLookAround';
 import { useBotProfiles } from '../../apps/web/src/stores/botProfiles';
 import { useBotTrust } from '../../apps/web/src/stores/botTrust';
+import { useProactiveChecks } from '../../apps/web/src/stores/proactiveChecks';
 import { useWorkLedger } from '../../apps/web/src/stores/workLedger';
 
 const scope = 'local-user@local';
@@ -39,6 +40,8 @@ function fixture() {
   useBotTrust.getState().resetForScope(scope);
   useBotLookAround.getState().resetForScope(scope);
   useBotLookAround.getState().hydrate(scope);
+  useProactiveChecks.getState().update(scope, { enabled: true });
+  useBotLookAround.getState().updateSetting(scope, chief.id, { autoVetoEnabled: true });
   const now = Date.now();
   const pr: RemoteWorkItemCandidate = {
     key: 'github:pr:org/chatdemo#42', externalId: 'github_pr:org/chatdemo#42', displayRef: '#42',

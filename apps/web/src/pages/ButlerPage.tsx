@@ -236,10 +236,10 @@ export default function ButlerPage() {
   return (
     <div className="butler-workspace">
       <main className="butler-workspace-stage min-h-0 min-w-0 flex-1 overflow-hidden">
-        {activeView === 'guide' || shouldAutoOpenGuide ? (
-          <ManagedSurface><ButlerGuideSurface accountScope={scope} /></ManagedSurface>
-        ) : activeView === 'kanban' ? (
+        {activeView === 'kanban' ? (
           <ManagedSurface><WorkKanbanBoard defaultViewMode="list" initialWork={initialWork?.scope === scope ? initialWork : null} /></ManagedSurface>
+        ) : activeView === 'guide' || shouldAutoOpenGuide ? (
+          <ManagedSurface><ButlerGuideSurface accountScope={scope} /></ManagedSurface>
         ) : activeView === 'ketchup' ? (
           <ManagedSurface><KetchupHomeSurface accountScope={scope} /></ManagedSurface>
         ) : activeView === 'harness' ? (

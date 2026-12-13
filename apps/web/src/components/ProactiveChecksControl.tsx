@@ -97,7 +97,7 @@ function CheckRow({ title, hint, checked, onChange, children }: {
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="text-xs font-medium text-ink">{title}</div>
-          <p className="mt-0.5 text-2xs leading-4 text-ink-3">{hint}</p>
+          <p className="mt-0.5 text-xs leading-4 text-ink-3">{hint}</p>
         </div>
         <Toggle checked={checked} label={title} onChange={onChange} />
       </div>
@@ -188,7 +188,7 @@ export default function ProactiveChecksControl({ accountScope }: { accountScope:
           </span>
           <span className="min-w-0 flex-1">
             <span className="block font-medium text-ink">{t('agent.proactive.title')}</span>
-            <span data-testid="proactive-checks-summary" className="block truncate text-2xs text-ink-3">{summary}</span>
+            <span data-testid="proactive-checks-summary" className="block truncate text-xs text-ink-3">{summary}</span>
           </span>
           <ChevronDown size={14} aria-hidden="true" className={`shrink-0 text-ink-3 transition-transform ${open ? 'rotate-180' : ''}`} />
         </button>
@@ -199,12 +199,12 @@ export default function ProactiveChecksControl({ accountScope }: { accountScope:
       {open && (
         <fieldset id="proactive-checks-detail" disabled={!enabled}
           className={`space-y-2.5 border-t border-line-soft px-2.5 py-2.5 ${enabled ? '' : 'opacity-55'}`}>
-          {!enabled && <p className="text-2xs text-ink-3">{t('agent.proactive.pausedHint')}</p>}
+          {!enabled && <p className="text-xs text-ink-3">{t('agent.proactive.pausedHint')}</p>}
 
           <CheckRow title={t('agent.proactive.lookAround.title')} hint={t('agent.proactive.lookAround.hint')}
             checked={look.on} onChange={(next) => updateLook(scope, BUILTIN_BUTLER_BOT_ID, { on: next })}>
             <div className="grid grid-cols-[auto_1fr] items-center gap-x-2 gap-y-1.5">
-              <span className="text-2xs text-ink-2">{t('agent.proactive.frequency')}</span>
+              <span className="text-xs text-ink-2">{t('agent.proactive.frequency')}</span>
               <select aria-label={t('agent.proactive.lookAround.frequencyAria')} className={selectClass}
                 value={cadence.intervalMinutes ?? ''}
                 onChange={(event) => event.target.value && saveCadence({ intervalMinutes: Number(event.target.value) })}>
@@ -215,7 +215,7 @@ export default function ProactiveChecksControl({ accountScope }: { accountScope:
                   <option key={minutes} value={minutes}>{intervalLabel(minutes, t)}</option>
                 ))}
               </select>
-              <span className="text-2xs text-ink-2">{t('agent.proactive.window')}</span>
+              <span className="text-xs text-ink-2">{t('agent.proactive.window')}</span>
               <span className="flex items-center gap-1">
                 <input type="time" step={1800} aria-label={t('agent.proactive.windowStartAria')} className={`${selectClass} w-[5.5rem]`}
                   value={formatMinuteOfDay(cadence.start)}
@@ -230,8 +230,8 @@ export default function ProactiveChecksControl({ accountScope }: { accountScope:
                 )}
               </span>
             </div>
-            {windowError && <p role="alert" className="text-2xs text-danger">{t('agent.proactive.windowInvalid')}</p>}
-            <label className="flex items-center gap-2 text-2xs text-ink-2">
+            {windowError && <p role="alert" className="text-xs text-danger">{t('agent.proactive.windowInvalid')}</p>}
+            <label className="flex items-center gap-2 text-xs text-ink-2">
               <input type="checkbox" checked={look.weekdaysOnly}
                 onChange={(event) => updateLook(scope, BUILTIN_BUTLER_BOT_ID, { weekdaysOnly: event.target.checked })} />
               {t('agent.bots.lookAround.weekdaysOnlyLabel')}
@@ -247,7 +247,7 @@ export default function ProactiveChecksControl({ accountScope }: { accountScope:
           <CheckRow title={t('agent.proactive.radar.title')} hint={t('agent.proactive.radar.hint')}
             checked={radarOn} onChange={(next) => updateChecks(scope, { radar: next })}>
             <label className="flex items-center gap-2">
-              <span className="text-2xs text-ink-2">{t('agent.proactive.frequency')}</span>
+              <span className="text-xs text-ink-2">{t('agent.proactive.frequency')}</span>
               <select aria-label={t('agent.proactive.radar.frequencyAria')} className={selectClass}
                 value={radarInterval}
                 onChange={(event) => updateChecks(scope, { radarIntervalMinutes: Number(event.target.value) })}>

@@ -338,7 +338,7 @@ export function ButlerGuideSurface({ accountScope }: ButlerGuideSurfaceProps) {
                 <p className="text-xs leading-relaxed text-ink-2">
                   {t('agent.guide.modeOffDesc')}
                 </p>
-                <span className="mt-auto inline-flex items-center gap-1 pt-1 text-2xs font-medium text-ink-3">
+                <span className="mt-auto inline-flex items-center gap-1 pt-1 text-xs font-medium text-ink-3">
                   {mode === 'off' ? <Check size={12} className="text-primary" aria-hidden="true" /> : null}
                   {t('agent.guide.modeOffCost')}
                 </span>
@@ -369,7 +369,7 @@ export function ButlerGuideSurface({ accountScope }: ButlerGuideSurfaceProps) {
                 <p className="text-xs leading-relaxed text-ink-2">
                   {t('agent.guide.modeLowDesc')}
                 </p>
-                <span className="mt-auto inline-flex items-center gap-1 pt-1 text-2xs font-medium text-ink-3">
+                <span className="mt-auto inline-flex items-center gap-1 pt-1 text-xs font-medium text-ink-3">
                   {mode === 'low' ? <Check size={12} className="text-primary" aria-hidden="true" /> : null}
                   {t('agent.guide.modeLowCost')}
                 </span>
@@ -383,7 +383,7 @@ export function ButlerGuideSurface({ accountScope }: ButlerGuideSurfaceProps) {
               >
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                   <label className="flex flex-col gap-1">
-                    <span className="text-2xs font-medium text-ink-2">{t('agent.guide.lowCadenceLabel')}</span>
+                    <span className="text-xs font-medium text-ink-2">{t('agent.guide.lowCadenceLabel')}</span>
                     <select
                       aria-label={t('agent.guide.lowCadenceLabel')}
                       value={lowInterval}
@@ -396,7 +396,7 @@ export function ButlerGuideSurface({ accountScope }: ButlerGuideSurfaceProps) {
                   </label>
 
                   <label className="flex flex-col gap-1">
-                    <span className="text-2xs font-medium text-ink-2">{t('agent.guide.lowTimeLabel')}</span>
+                    <span className="text-xs font-medium text-ink-2">{t('agent.guide.lowTimeLabel')}</span>
                     <input
                       type="time"
                       step={1800}
@@ -411,7 +411,7 @@ export function ButlerGuideSurface({ accountScope }: ButlerGuideSurfaceProps) {
                   </label>
 
                   <label className="flex flex-col gap-1">
-                    <span className="text-2xs font-medium text-ink-2">{t('agent.guide.lowRadarLabel')}</span>
+                    <span className="text-xs font-medium text-ink-2">{t('agent.guide.lowRadarLabel')}</span>
                     <select
                       aria-label={t('agent.guide.lowRadarLabel')}
                       value={radarInterval}
@@ -429,7 +429,7 @@ export function ButlerGuideSurface({ accountScope }: ButlerGuideSurfaceProps) {
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                  <label className="inline-flex items-center gap-2 text-2xs text-ink-2">
+                  <label className="inline-flex items-center gap-2 text-xs text-ink-2">
                     <input
                       type="checkbox"
                       checked={weekdaysOnly}
@@ -437,12 +437,12 @@ export function ButlerGuideSurface({ accountScope }: ButlerGuideSurfaceProps) {
                     />
                     {t('agent.bots.lookAround.weekdaysOnlyLabel')}
                   </label>
-                  <span className="text-2xs text-ink-3">{t('agent.guide.lowExtraOffNote')}</span>
+                  <span className="text-xs text-ink-3">{t('agent.guide.lowExtraOffNote')}</span>
                 </div>
               </div>
             ) : null}
 
-            <p className="text-2xs leading-relaxed text-ink-3">
+            <p className="text-xs leading-relaxed text-ink-3">
               {t('agent.guide.changeLaterNote')}
             </p>
           </section>

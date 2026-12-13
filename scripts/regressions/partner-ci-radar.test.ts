@@ -12,6 +12,7 @@ import { useBotLookAround } from '../../apps/web/src/stores/botLookAround';
 import { useBotProfiles } from '../../apps/web/src/stores/botProfiles';
 import { useBotTrust } from '../../apps/web/src/stores/botTrust';
 import { useButlerCognition } from '../../apps/web/src/stores/butlerCognition';
+import { useProactiveChecks } from '../../apps/web/src/stores/proactiveChecks';
 import { useWorkLedger } from '../../apps/web/src/stores/workLedger';
 
 const scope = 'local-user@local';
@@ -42,6 +43,8 @@ function fixture() {
   useBotTrust.getState().resetForScope(scope);
   store.getState().resetForScope(scope);
   store.getState().hydrate(scope);
+  useProactiveChecks.getState().update(scope, { enabled: true });
+  store.getState().updateSetting(scope, chief.id, { autoVetoEnabled: true });
   useButlerCognition.getState().hydrate(true);
   let now = Date.now();
   let reads = 0;
