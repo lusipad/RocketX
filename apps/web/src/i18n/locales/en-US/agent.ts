@@ -3631,7 +3631,7 @@ export const enAgent = {
   'agent.guide.configureEngineBtn': 'Configure model',
   'agent.guide.featuresHeading': 'What Butler can help with',
   'agent.guide.featureChatTitle': 'On-demand chat and analysis',
-  'agent.guide.featureChatDesc': 'Ask about room threads, PR diffs, failed builds, or local repos. Tokens are only used when you send a message.',
+  'agent.guide.featureChatDesc': 'Ask about room threads, PR diffs, CI builds, or local repos. Tokens are only used when you send a message.',
   'agent.guide.featureBriefingTitle': 'Briefing and manual checks',
   'agent.guide.featureBriefingDesc': 'Items needing your call gather in Briefing. Click “Check now” anytime to refresh on demand.',
   'agent.guide.featureGuardrailsTitle': 'Clear boundaries and guardrails',

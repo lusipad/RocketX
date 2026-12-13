@@ -1702,7 +1702,12 @@ async function bootAuthenticated(
   await page.addInitScript(({ server, userId }) => {
     localStorage.setItem('rcx-server', server);
     localStorage.setItem('rcx-auth', JSON.stringify({ authToken: 'test-token', userId }));
-    localStorage.setItem('rcx-owner', `${userId}@${server}`);
+    const owner = `${userId}@${server}`;
+    localStorage.setItem('rcx-owner', owner);
+    localStorage.setItem(
+      `rcx-butler-guide-v1:${owner}`,
+      JSON.stringify({ completed: true, selectedMode: 'off' }),
+    );
     localStorage.setItem(
       `rcx-onboarding-v1:${encodeURIComponent(server)}:${userId}`,
       JSON.stringify({
@@ -2140,7 +2145,12 @@ test('已登录账号从设置重跑引导时打开连接流程并保留系统�
     if (sessionStorage.getItem('seeded-test-account')) return;
     sessionStorage.setItem('seeded-test-account', '1');
     localStorage.setItem('rcx-server', server);
-    localStorage.setItem('rcx-owner', `${userId}@${server}`);
+    const owner = `${userId}@${server}`;
+    localStorage.setItem('rcx-owner', owner);
+    localStorage.setItem(
+      `rcx-butler-guide-v1:${owner}`,
+      JSON.stringify({ completed: true, selectedMode: 'off' }),
+    );
     localStorage.setItem('rcx-auth', JSON.stringify({ authToken: 'test-token', userId }));
     localStorage.setItem('rcx-first-run-v1', 'complete');
   }, { server: SERVER, userId: ME._id });
@@ -2309,7 +2319,12 @@ test('团队 Rocket.Chat 地址变化会清理旧会话并要求重新登录', a
     sessionStorage.setItem('rcx-server-change-seeded', '1');
     localStorage.setItem('rcx-server', server);
     localStorage.setItem('rcx-auth', JSON.stringify({ authToken: 'test-token', userId }));
-    localStorage.setItem('rcx-owner', `${userId}@${server}`);
+    const owner = `${userId}@${server}`;
+    localStorage.setItem('rcx-owner', owner);
+    localStorage.setItem(
+      `rcx-butler-guide-v1:${owner}`,
+      JSON.stringify({ completed: true, selectedMode: 'off' }),
+    );
     localStorage.setItem(
       `rcx-onboarding-v1:${encodeURIComponent(server)}:${userId}`,
       JSON.stringify({
