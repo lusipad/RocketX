@@ -1,5 +1,16 @@
 # 更新日志
 
+## v0.61.0 - 2026-12-13
+
+### 管家引导页与默认关闭、低频省 Token 策略
+
+- 新增管家首次使用引导页与可随时重开入口（`ButlerGuideSurface.tsx`、`stores/butlerGuide.ts`、`lib/butlerWorkspace.ts`、`ButlerPage.tsx`、`ButlerConversationHistory.tsx`）：首次进入管家自动介绍按需对话、简报汇总与规则护栏能力，提示当前 AI 引擎配置状态，并引导用户选择「仅手动触发（默认 · 零后台 Token 消耗）」或「低频定时巡检（省 Token）」；引导完成状态按账号隔离持久化并纳入桌面本地状态备份（`desktopConfigBackup.ts`）。
+- 新增「AI 主动检查」总开关与低频调度控制（`ProactiveChecksControl.tsx`、`stores/proactiveChecks.ts`、`lib/botLookAround.ts`、`stores/butlerCognition.ts`、`proactiveLifecycle.ts`、`workRemoteRadar.ts`、`botLookAroundRuntime.ts`、`KetchupHomeSurface.tsx`）：默认关闭主动检查总开关（`enabled: false`），确保首次安装不产生后台静默 Token 消耗；默认采用低频巡检参数（主动环顾默认仅工作日每天一次 `mornings`，远端雷达默认 30 分钟且 0 Token，默认关闭后台感知 `ambientEnabled`、每日整理 `dreamEnabled` 与自动否决修复 `autoVetoEnabled`，后台感知冷却收紧至 15 分钟、日上限 8 次）；支持在侧栏直接暂停或自定义巡检频率与工作时段，暂停状态下简报页不再误报下次巡检时间，同时保留已交办 CI 修复的零 Token 通过收敛。
+
+### 私人房间 AI 会话隔离
+
+- 强化私人房间 AI 会话与总管家主对话的隔离边界（`lib/roomAiThreads.ts`、`ButlerPanel.tsx`、`stores/codexWorkspace.ts`、`botOrchestrationRuntime.ts`）：在聊天房间侧栏新建、恢复或发送私人房间 AI 会话时不再接管主管家当前会话，也不会改写用户当前选中的工作项目目录；对旧版本曾误记为默认会话的房间 AI 线程在派活时自动隔离另开管家会话，防止房间与主工作区上下文串线。
+
 ## v0.60.0 - 2026-12-12
 
 ### 总管家随包搭档、统一身份与记忆召回
