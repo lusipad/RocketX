@@ -1,6 +1,10 @@
 import type { zhNav } from '../zh-CN/nav';
 
 export const enNav = {
+  'nav.workspace.draft': 'Unsent draft',
+  'nav.workspace.newInProject': 'New chat in {project}',
+  'nav.workspace.createHere': 'New chat in this project',
+  'nav.workspace.findThread': 'Search projects or chats',
   'nav.workspace.previous': 'Back',
   'nav.workspace.next': 'Forward',
   'nav.workspace.new': 'New chat',
@@ -251,6 +255,8 @@ export const enNav = {
   'nav.shortcuts.title': 'Keyboard Shortcuts',
   'nav.shortcuts.hint': 'Use Ctrl on Windows and Command on macOS',
   'nav.shortcuts.globalCommandCenter': 'Open Command Center from anywhere on Windows',
+  'nav.shortcuts.findThread': 'Find a conversation in the project sidebar',
+  'nav.shortcuts.threadHistory': 'Go back or forward in the workspace',
   'nav.shortcuts.cmdK': 'Search chats, messages, and contacts',
   'nav.shortcuts.cmdShiftF': 'Search all messages directly',
   'nav.shortcuts.cmdArrows': 'Switch chats in visible list order',

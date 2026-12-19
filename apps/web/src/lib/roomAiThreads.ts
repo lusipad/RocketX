@@ -33,6 +33,10 @@ export function setRoomAiThreadId(scope: string, rid: string, threadId?: string)
   localStorage.setItem(ROOM_AI_THREAD_STORAGE_KEY, JSON.stringify(value));
 }
 
+export function roomAiThreadIds(): ReadonlySet<string> {
+  return new Set(Object.values(readRoomThreadMap()));
+}
+
 export function isRoomAiThreadId(threadId: string | null | undefined): boolean {
   if (!threadId) return false;
   return Object.values(readRoomThreadMap()).includes(threadId);

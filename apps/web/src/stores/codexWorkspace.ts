@@ -175,6 +175,7 @@ interface CodexWorkspaceState {
     options?: { roomPrivate?: boolean; workspaceRoot?: string },
   ) => Promise<string>;
   startTask: (text: string, name?: string, target?: { workspaceRoot: string; background: boolean }) => Promise<string>;
+  showWorkspaceLanding: () => void;
   resumeThread: (
     threadId: string,
     target?: { workspaceRoot: string; background: boolean; roomPrivate?: boolean },
@@ -1366,6 +1367,14 @@ export const useCodexWorkspace = create<CodexWorkspaceState>((set, get) => ({
       });
       return thread.id;
     });
+  },
+
+  // Return to the unsent project draft without creating a thread or stopping a running turn.
+  showWorkspaceLanding: () => {
+    if (handoffInProgress) throw new Error(t('agent.codexWorkspace.handoffInProgress'));
+    if (!get().activeThreadId) return;
+    ++resumeThreadRequestId;
+    setActiveThread(undefined, controller ? 'ready' : 'idle');
   },
 
   resumeThread: async (threadId, target) => {

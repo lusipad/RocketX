@@ -19,7 +19,9 @@ test('管家保留新事项和项目历史，更多功能内保留拉取请求�
   assert.match(zhCN['butler.history.newConversation'], /新管家对话/);
   assert.ok(enUS['butler.history.newConversation'].trim());
   assert.match(history, /startThread\(\)/);
-  assert.match(history, /resumeThread\(thread\.id\)/);
+  assert.match(history, /await visitConversation\(project\?\.path \?\? thread\.cwd, thread\.id\)/);
+  const navigation = readFileSync('apps/web/src/components/threadNavigation.ts', 'utf8');
+  assert.match(navigation, /canVisitThread\(root, id\)\) await target\.resumeThread\(id\)/);
   assert.match(history, /aria-label=\{t\('butler\.history\.aiCollabAria'\)\}/);
   assert.match(zhCN['butler.history.aiCollabAria'], /AI 协作/);
   assert.ok(enUS['butler.history.aiCollabAria'].trim());

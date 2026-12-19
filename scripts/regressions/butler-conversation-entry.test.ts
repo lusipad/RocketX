@@ -31,7 +31,9 @@ test('管家首页由 ButlerPage 承载 Codex 式三工作面，任务面由原�
   assert.match(history, /setButlerView\('routines'\)/);
   assert.match(history, /setButlerView\('plugins'\)/);
   assert.match(history, /await startThread\(\)/);
-  assert.match(history, /await resumeThread\(thread\.id\)/);
+  assert.match(history, /await visitConversation\(project\?\.path \?\? thread\.cwd, thread\.id\)/);
+  const navigation = readFileSync('apps/web/src/components/threadNavigation.ts', 'utf8');
+  assert.match(navigation, /canVisitThread\(root, id\)\) await target\.resumeThread\(id\)/);
   assert.match(history, /title: t\('butler\.chooseWorkspaceTitle'\)/);
   assert.match(zhCN['butler.chooseWorkspaceTitle'], /选择工作区/);
   assert.ok(enUS['butler.chooseWorkspaceTitle'].trim());
@@ -52,7 +54,7 @@ test('管家首页由 ButlerPage 承载 Codex 式三工作面，任务面由原�
   assert.match(zhCN['butler.history.personalProjects'], /个人项目/);
   assert.ok(enUS['butler.history.personalProjects'].trim());
   assert.match(history, /const butlerRoot = useCodexWorkspace\.getState\(\)\.butlerWorkspaceRoot/);
-  assert.match(history, /await setWorkspaceRoot\(butlerRoot\)/);
+  assert.match(history, /const targetRoot = projectPath \|\| butlerRoot;[\s\S]*await setWorkspaceRoot\(targetRoot\)/);
   assert.match(history, /aria-expanded=\{expanded\}/);
   assert.match(history, /const THREAD_PREVIEW_LIMIT = 5/);
   assert.match(history, /const \[historyExpanded, setHistoryExpanded\] = useState\(false\)/);

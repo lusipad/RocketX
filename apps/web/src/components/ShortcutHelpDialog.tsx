@@ -9,6 +9,7 @@ const SHORTCUTS: readonly [string, MessageKey][] = [
   ['Ctrl + Shift + F', 'nav.shortcuts.cmdShiftF'],
   ['Ctrl + ↑ / ↓', 'nav.shortcuts.cmdArrows'],
   ['Ctrl + Shift + ↓', 'nav.shortcuts.cmdShiftDown'],
+  ['Alt + ← / →', 'nav.shortcuts.threadHistory'],
   ['Alt + ↑ / ↓', 'nav.shortcuts.altArrows'],
   ['Alt + 1…9', 'nav.shortcuts.altNumbers'],
   ['Ctrl + /', 'nav.shortcuts.cmdSlash'],
@@ -31,6 +32,7 @@ export default function ShortcutHelpDialog({ onClose }: { onClose: () => void })
     ...(windowsDesktop && config.enabled && globalLabel
       ? [[globalLabel, t('nav.shortcuts.globalCommandCenter')] as [string, string]]
       : []),
+    ...(isTauri ? [['Ctrl + P', t('nav.shortcuts.findThread')] as [string, string]] : []),
     ...SHORTCUTS.map(([keys, descKey]) => [keys, t(descKey)] as [string, string]),
   ];
 

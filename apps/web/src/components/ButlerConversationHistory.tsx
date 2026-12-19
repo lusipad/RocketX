@@ -67,6 +67,10 @@ import BotStudioDrawer from './BotStudioDrawer';
 import ButlerProjectConfigDialog, { type ButlerProjectConfigPatch } from './ButlerProjectConfigDialog';
 import ButlerQuotaQuickPill from './ButlerQuotaQuickPill';
 import { ConfirmDialog } from './Dialog';
+import ThreadDraftMark from './ThreadDraftMark';
+import { roomAiThreadIds } from '../lib/roomAiThreads';
+import { shortcutKeyOf } from '../lib/shortcutKey';
+import { beginButlerNavigation, visitConversation, withThreadTransition } from './threadNavigation';
 import { useKetchupCounts } from './KetchupConversationBanner';
 
 const THREAD_PREVIEW_LIMIT = 5;
@@ -135,23 +139,6 @@ function workspaceName(path: string): string {
 
 function workspaceKey(path: string): string {
   return normalizeEnvironmentPath(path);
-}
-
-// The drawer and sidebar can unmount when switching views. Both drive the same workspace.
-let navigationId = 0;
-export function beginButlerNavigation() {
-  const id = ++navigationId;
-  const account = resolveButlerAccountScope();
-  const { scope } = useCodexWorkspace.getState();
-  const origin = useUI.getState();
-  return (path?: string) => {
-    const ui = useUI.getState();
-    const workspace = useCodexWorkspace.getState();
-    return id === navigationId && resolveButlerAccountScope() === account && workspace.scope === scope
-      && ui.aiRuntimeProvider === origin.aiRuntimeProvider && ui.module === origin.module
-      && ui.butlerView === origin.butlerView && ui.selectedHostedSessionKey === origin.selectedHostedSessionKey
-      && (path === undefined || workspaceKey(workspace.workspaceRoot) === workspaceKey(path));
-  };
 }
 
 function ageLabel(timestamp: number, t: TranslateFn): string {
@@ -237,7 +224,6 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
   const removeWorkspaceRoot = useCodexWorkspace((state) => state.removeWorkspaceRoot);
   const connect = useCodexWorkspace((state) => state.connect);
   const startThread = useCodexWorkspace((state) => state.startThread);
-  const resumeThread = useCodexWorkspace((state) => state.resumeThread);
   const refreshFromCodex = useCodexWorkspace((state) => state.refreshFromCodex);
   const handoffToCodex = useCodexWorkspace((state) => state.handoffToCodex);
   const renameThread = useCodexWorkspace((state) => state.renameThread);
@@ -322,7 +308,26 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
   const desktopRuntime = isTauriRuntime();
   const piRuntime = aiRuntimeProvider === 'pi';
   const nativeRuntime = piRuntime;
+  const canQuickFind = nativeRuntime && desktopRuntime;
   const workspaceScope = userId ? `${getServerBase() || 'same-origin'}:${userId}` : 'local:workspace';
+  useEffect(() => {
+    if (!canQuickFind) return;
+    const find = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey
+        || !(event.ctrlKey || event.metaKey) || shortcutKeyOf(event) !== 'p'
+        || (event.target instanceof Element && event.target.closest('.xterm'))
+        || !toggleSearch.current?.getClientRects().length) return;
+      const modal = document.querySelector('[aria-modal="true"]');
+      if ((modal && !modal.contains(toggleSearch.current)) || document.querySelector('[data-context-menu]')) return;
+      event.preventDefault();
+      if (searchInput.current) {
+        searchInput.current.focus();
+        searchInput.current.select();
+      } else setSearchOpen(true);
+    };
+    document.addEventListener('keydown', find);
+    return () => document.removeEventListener('keydown', find);
+  }, [canQuickFind]);
   const hostedSessions = useHostedSessionItems(hostedSessionsByKey, hostedRemoteCardsByKey);
   const hostedSessionCount = hostedSessions.length;
   const hostedActiveSessionCount = hostedSessions.filter((session) => session.status !== 'ended').length;
@@ -386,9 +391,14 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
   const hostedCodexThreadIds = useMemo(() => new Set(hostedSessions.flatMap((session) => (
     session.local?.codexThreadId ? [session.local.codexThreadId] : []
   ))), [hostedSessions]);
+  // Read the persisted room index once per history refresh, never once per result.
+  const listedThreads = useMemo(() => {
+    const roomThreads = roomAiThreadIds();
+    return threads.filter(thread => !roomThreads.has(thread.id));
+  }, [threads]);
   const personalThreads = useMemo(
-    () => threads.filter((thread) => !hostedCodexThreadIds.has(thread.id)),
-    [hostedCodexThreadIds, threads],
+    () => listedThreads.filter(thread => !threadStates[thread.id]?.roomPrivate && !hostedCodexThreadIds.has(thread.id)),
+    [hostedCodexThreadIds, listedThreads, threadStates],
   );
   const currentWorkspaceThreads = useMemo(
     () => personalThreads.filter((thread) => workspaceKey(thread.cwd) === workspaceKey(workspaceRoot)),
@@ -566,18 +576,6 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
     workCards,
     workSessions,
   ]);
-  const visibleThreads = useMemo(() => {
-    const normalized = query.trim();
-    if (!normalized) return currentWorkspaceThreads;
-    return personalThreads.filter((thread) => pinyinMatch(normalized, thread.name ?? '', thread.preview));
-  }, [currentWorkspaceThreads, personalThreads, query, pinyinReady]);
-  const displayedThreads = useMemo(() => {
-    if (query.trim() || historyExpanded || visibleThreads.length <= THREAD_PREVIEW_LIMIT) return visibleThreads;
-    const recent = visibleThreads.slice(0, THREAD_PREVIEW_LIMIT);
-    const active = visibleThreads.find((thread) => thread.id === activeThreadId);
-    return active && !recent.some((thread) => thread.id === active.id) ? [...recent, active] : recent;
-  }, [activeThreadId, historyExpanded, query, visibleThreads]);
-  const hiddenThreadCount = Math.max(0, visibleThreads.length - displayedThreads.length);
   const configuredEnvironment = workspaceToConfigure
     ? findEnvironmentByPath(environments, workspaceToConfigure)
     : undefined;
@@ -624,6 +622,19 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
     || (threadCounts.get(entry.path) ?? 0) > 0
     || (entry.path === workspaceRoot && Boolean(activeThreadId)));
   const firstHostingProjectIndex = visibleProjectEntries.findIndex((entry) => entry.kind === 'hosting');
+  const projectNames = useMemo(() => new Map(projectEntries.map(entry => [workspaceKey(entry.path), entry.label])), [projectEntries]);
+  const visibleThreads = useMemo(() => {
+    const normalized = query.trim();
+    if (!normalized) return currentWorkspaceThreads;
+    return personalThreads.filter((thread) => pinyinMatch(normalized, thread.name ?? '', thread.preview, projectNames.get(workspaceKey(thread.cwd)) || workspaceName(thread.cwd)));
+  }, [currentWorkspaceThreads, personalThreads, query, pinyinReady, projectNames]);
+  const displayedThreads = useMemo(() => {
+    if (query.trim() || historyExpanded || visibleThreads.length <= THREAD_PREVIEW_LIMIT) return visibleThreads;
+    const recent = visibleThreads.slice(0, THREAD_PREVIEW_LIMIT);
+    const active = visibleThreads.find((thread) => thread.id === activeThreadId);
+    return active && !recent.some((thread) => thread.id === active.id) ? [...recent, active] : recent;
+  }, [activeThreadId, historyExpanded, query, visibleThreads]);
+  const hiddenThreadCount = Math.max(0, visibleThreads.length - displayedThreads.length);
   const hostedSessionGroups = useMemo(() => {
     const groups = new Map<string, HostedSessionGroup>();
 
@@ -659,23 +670,12 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
   const openThread = async (thread: (typeof threads)[number]) => {
     if (searchOpen) closeSearch();
     setCollapsedWorkspace(null);
-    setButlerView('conversation');
     onNavigate?.();
-    const current = beginButlerNavigation();
-    const { activeThreadId, workspaceRoot, status } = useCodexWorkspace.getState();
-    const sameProject = workspaceKey(workspaceRoot) === workspaceKey(thread.cwd);
-    if (sameProject && activeThreadId === thread.id) return;
+    const project = projectEntries.find(entry => workspaceKey(entry.path) === workspaceKey(thread.cwd));
     try {
-      if (!sameProject) {
-        const project = projectEntries.find(entry => workspaceKey(entry.path) === workspaceKey(thread.cwd));
-        await setWorkspaceRoot(project?.path ?? thread.cwd);
-        if (!current(thread.cwd)) return;
-      }
-      if (!sameProject || ['idle', 'connecting', 'unavailable'].includes(status)) await connect();
-      if (!current(thread.cwd)) return;
-      await resumeThread(thread.id);
+      await visitConversation(project?.path ?? thread.cwd, thread.id);
     } catch (reason) {
-      if (current()) toast.error(reason, t('butler.history.openThreadFailed'));
+      toast.error(reason, t('butler.history.openThreadFailed'));
     }
   };
   const pinned = pins.flatMap(id => personalThreads.filter(thread => thread.id === id));
@@ -683,6 +683,7 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
     <nav
       aria-label={t(pinList ? 'nav.workspace.pinned' : 'butler.history.codexHistoryAria')}
       data-pins={pinList || undefined}
+      data-results={!!query.trim() || undefined}
       className="codex-history-nav !min-h-0 !flex-none !overflow-visible !pt-0 !pb-1"
     >
       <ul>
@@ -733,7 +734,12 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
                       title={signalTitle}
                     />
                     {pinList && <Pin size={15} strokeWidth={1.6} aria-hidden="true" />}
-                    <span className="butler-conversation-history-title">{title}</span>
+                    <span className="butler-conversation-history-title">
+                      {title}
+                      {query.trim() && <small className="rx-search-source" title={thread.cwd}>
+                        {projectNames.get(workspaceKey(thread.cwd)) || workspaceName(thread.cwd)}
+                      </small>}
+                    </span>
                     <span className="inline-flex shrink-0 items-center gap-1.5">
                       {signalBucket === 'needs_you' ? (
                         <span
@@ -743,6 +749,8 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
                           {t('agent.attention.buttonLabel')}
                         </span>
                       ) : null}
+                      <ThreadDraftMark threadId={thread.id} root={runtimeState?.workspaceRoot
+                        || (workspaceKey(thread.cwd) === workspaceKey(workspaceRoot) ? workspaceRoot : thread.cwd)} />
                       <time dateTime={new Date(thread.updatedAt * 1_000).toISOString()}>{ageLabel(thread.updatedAt, t)}</time>
                     </span>
                   </button>
@@ -880,30 +888,36 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
     setCollapsedWorkspace(null);
   };
 
-  const createConversation = async (): Promise<void> => {
+  const createConversation = async (projectPath?: string): Promise<void> => {
     if (creating) return;
     setCreating(true);
     setSelectedHostedSessionKey(null);
-    const current = beginButlerNavigation();
     try {
-      await ensureDefaultWorkspace();
-      if (!current()) return;
-      const butlerRoot = useCodexWorkspace.getState().butlerWorkspaceRoot;
-      if (!butlerRoot) throw new Error(t('butler.workspaceNotReady'));
-      if (useCodexWorkspace.getState().workspaceRoot !== butlerRoot) {
-        await setWorkspaceRoot(butlerRoot);
-        if (!current(butlerRoot)) return;
-        await connect();
-      } else if (['idle', 'connecting'].includes(useCodexWorkspace.getState().status)) {
-        await connect();
-      }
-      if (!current(butlerRoot)) return;
-      await startThread();
-      if (!current(butlerRoot)) return;
-      setButlerView('conversation');
-      onNavigate?.();
+      await withThreadTransition(async current => {
+        if (!projectPath) await ensureDefaultWorkspace();
+        if (!current()) return;
+        const butlerRoot = useCodexWorkspace.getState().butlerWorkspaceRoot;
+        const targetRoot = projectPath || butlerRoot;
+        if (!targetRoot) throw new Error(t('butler.workspaceNotReady'));
+        const available = () => !projectPath || !!findEnvironmentByPath(useAgentEnvironments.getState().environments, projectPath)?.enabled;
+        if (!available()) return;
+        if (useCodexWorkspace.getState().workspaceRoot !== targetRoot) {
+          await setWorkspaceRoot(targetRoot);
+          if (!current(targetRoot)) return;
+          await connect();
+        } else if (['idle', 'connecting', 'unavailable'].includes(useCodexWorkspace.getState().status)) {
+          await connect();
+        }
+        if (!current(targetRoot) || !available()) return;
+        await startThread();
+        if (!current(targetRoot)) return;
+        setCollapsedWorkspace(null);
+        if (searchOpen) closeSearch();
+        setButlerView('conversation');
+        onNavigate?.();
+      });
     } catch (reason) {
-      if (current()) toast.error(reason, t('butler.history.createThreadFailed'));
+      toast.error(reason, t('butler.history.createThreadFailed'));
     } finally {
       setCreating(false);
     }
@@ -1082,13 +1096,17 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
           {creating ? <Loader2 size={16} className="animate-spin" /> : <SquarePen size={16} />}
           <span>{t('nav.workspace.new')}</span>
         </button>
-        <button ref={toggleSearch} type="button" onClick={search} aria-expanded={searchOpen}
+        <button ref={toggleSearch} type="button" onClick={search}
+          aria-keyshortcuts={canQuickFind ? 'Control+P Meta+P' : undefined} aria-expanded={searchOpen}
           aria-label={t(searchOpen ? 'butler.history.closeSearchAria' : 'butler.history.openSearchAria')}
           title={t(searchOpen ? 'butler.history.closeSearchAria' : 'butler.history.openSearchAria')}>
           <Search size={16} /><span>{t('nav.workspace.search')}</span>
+          {canQuickFind && <kbd aria-hidden="true" className="rx-shortcut">
+            {typeof navigator !== 'undefined' && /Macintosh/.test(navigator.userAgent) ? '⌘ P' : 'Ctrl P'}
+          </kbd>}
         </button>
         {searchOpen ? (
-          <label className="butler-codex-task-search mt-2">
+          <label className="butler-codex-task-search mb-1 mt-1">
             <Search size={14} aria-hidden="true" />
             <input
               autoFocus
@@ -1112,7 +1130,7 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               aria-label={t('butler.history.openSearchAria')}
-              placeholder={t('butler.history.searchPlaceholder')}
+              placeholder={t('nav.workspace.findThread')}
             />
           </label>
         ) : null}
@@ -1356,6 +1374,7 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
         {!nativeRuntime ? null : query.trim() ? renderThreadHistory() : visibleProjectEntries.map((entry, index) => {
           const active = entry.path === workspaceRoot;
           const expanded = active && collapsedWorkspace !== entry.path;
+          const canCreateHere = desktopRuntime && entry.configurable && findEnvironmentByPath(environments, entry.path)?.enabled;
           const workspaceBucket = foldedSignals.byWorkspace.get(workspaceKey(entry.path));
           return (
             <Fragment key={entry.path}>
@@ -1363,7 +1382,7 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
                 <div className="butler-codex-project-kind" aria-label={t('butler.history.workProjectsAria')}>{t('butler.history.personalProjects')}</div>
               ) : null}
               <section aria-label={t('butler.history.projectSectionAria', { label: entry.label })} data-workspace-kind={entry.kind}>
-                <div className="butler-codex-workspace-row" data-actions={entry.configurable ? '2' : undefined}>
+                <div className="butler-codex-workspace-row" data-actions={canCreateHere ? '3' : entry.configurable ? '2' : undefined}>
                   <button
                     type="button"
                     className="butler-codex-workspace-picker"
@@ -1390,6 +1409,15 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
                   </button>
                   {entry.configurable ? (
                     <div className="butler-codex-workspace-actions">
+                      {canCreateHere && <button
+                        type="button"
+                        aria-label={t('nav.workspace.newInProject', { project: entry.label })}
+                        title={t('nav.workspace.createHere')}
+                        disabled={creating}
+                        onClick={() => void createConversation(entry.path)}
+                      >
+                        <SquarePen size={14} aria-hidden="true" />
+                      </button>}
                       <button
                         type="button"
                         aria-label={t('butler.history.projectConfigAria', { label: entry.label })}
@@ -1399,7 +1427,7 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
                           setWorkspaceToConfigure(entry.path);
                         }}
                       >
-                        <Pencil size={14} aria-hidden="true" />
+                        <SlidersHorizontal size={14} aria-hidden="true" />
                       </button>
                       <button
                         type="button"

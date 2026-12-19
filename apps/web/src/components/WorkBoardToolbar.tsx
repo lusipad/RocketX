@@ -1,9 +1,10 @@
-import { LayoutList, Search, SquareKanban, X } from 'lucide-react';
+import { Folder, ChevronDown, LayoutList, Search, SquareKanban, X } from 'lucide-react';
 import { useRef, type RefObject } from 'react';
 import { useT } from '../i18n';
 import type { WorkPanelViewMode } from '../lib/workCardDigest';
 import WorkContextSearch from './WorkContextSearch';
 import { moveWorkControlFocus } from './workNavigation';
+import './workBoardFilter.css';
 
 export type WorkFilter = 'all' | 'attention' | 'results' | 'waiting_external' | 'paused';
 
@@ -29,7 +30,11 @@ export function WorkFilterTrack<T extends string>({ label, items, selected, onSe
   );
 }
 
-export default function WorkBoardToolbar({ counts, filter, onFilter, layout, onLayout, compact, searchOpen, setSearchOpen, searchContainer, onSelectWork }: {
+export default function WorkBoardToolbar({ project, projects, workIds, onProject, counts, filter, onFilter, layout, onLayout, compact, searchOpen, setSearchOpen, searchContainer, onSelectWork }: {
+  project: string;
+  projects: [string, number][];
+  workIds?: ReadonlySet<string>;
+  onProject: (name: string) => void;
   counts: Record<WorkFilter, number>;
   filter: WorkFilter;
   onFilter: (value: WorkFilter) => void;
@@ -42,6 +47,7 @@ export default function WorkBoardToolbar({ counts, filter, onFilter, layout, onL
   onSelectWork: (id: string) => void;
 }) {
   const t = useT();
+  const selector = useRef<HTMLSelectElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const closeSearch = () => {
     setSearchOpen(false);
@@ -61,6 +67,26 @@ export default function WorkBoardToolbar({ counts, filter, onFilter, layout, onL
           ]}
         />
         <div className="flex items-center gap-1.5">
+          {(projects.length > 1 || project) && (
+            <div className="work-project-filter" data-active={project || undefined}>
+              <label title={project || t('agent.kanban.filter.byProject')}>
+                <Folder size={15} aria-hidden="true" />
+                <span aria-hidden="true">{project || t('agent.kanban.filter.projects')}</span>
+                <ChevronDown size={13} aria-hidden="true" />
+                <select ref={selector} aria-label={t('agent.kanban.filter.byProject')} value={project}
+                  onChange={event => onProject(event.currentTarget.value)}>
+                  <option value="">{t('agent.kanban.filter.projects')}</option>
+                  {projects.map(([name, count]) => <option key={name} value={name}>{name} ({count})</option>)}
+                </select>
+              </label>
+              {project && (
+                <button type="button" aria-label={t('agent.kanban.filter.clearProject')} title={t('agent.kanban.filter.clearProject')}
+                  onClick={() => { onProject(''); selector.current?.focus(); }}>
+                  <X size={14} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          )}
           {!compact && (
             <div role="group" aria-label={t('agent.workPanel.viewModeAria')} className="work-view-switcher" onKeyDown={moveWorkControlFocus}>
               {([
@@ -89,7 +115,7 @@ export default function WorkBoardToolbar({ counts, filter, onFilter, layout, onL
           event.stopPropagation();
           closeSearch();
         }}>
-        <WorkContextSearch compact onSelectWork={onSelectWork} />
+        <WorkContextSearch compact scopeLabel={project} workIds={workIds} onSelectWork={onSelectWork} />
       </div>
     </>
   );

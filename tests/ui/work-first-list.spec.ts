@@ -66,7 +66,12 @@ async function mountWorkList(page: Page, fromNavigation = false) {
     (ReactDOM.default ?? ReactDOM).createRoot(host).render((React.default ?? React).createElement(Board));
   }, fromNavigation);
   if (fromNavigation) {
-    await page.getByRole('navigation', { name: 'RocketX 主导航' }).getByRole('button', { name: /^工作(?:\s|$)/ }).click();
+    const nav = page.getByRole('navigation', { name: 'RocketX 主导航' });
+    if ((page.viewportSize()?.width ?? 1360) < 1024) {
+      await nav.getByRole('button', { name: '展开主导航' }).click();
+      await expect(nav.getByRole('button', { name: '收起主导航' })).toBeInViewport();
+    }
+    await nav.getByRole('button', { name: /^工作(?:\s|$)/ }).click();
     return page.locator('.work-first-board');
   }
   return page.locator('#work-first-under-test');
@@ -323,7 +328,8 @@ test('默认四列看板，原位展开保持卡片坐标，返回保留筛选�
   await expect(board.getByRole('heading', { name: '检查登录页的键盘操作', exact: true })).toBeVisible();
   await board.getByRole('button', { name: '返回我的工作', exact: true }).click();
   await expect(search).toHaveValue('键盘');
-  await expect(search).toBeFocused();
+  await expect(result).toBeFocused();
+  await expect(result).toHaveAttribute('aria-current', 'true');
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath('work-first-list-900.png') });
 });
@@ -540,4 +546,52 @@ test('工作列表键盘导航不会自动触发分拣，折叠、筛选、查�
   await expect(create).toBeFocused();
   await create.press('Enter');
   await expect(goal).toHaveValue('仅保存为草稿');
+});
+
+for (const width of [1360, 390]) test(`筛选工作项目并从搜索返回原结果 ${width}`, async ({ page }, info) => {
+  await page.setViewportSize({ width, height: 830 });
+  const board = await mountWorkList(page);
+  await page.evaluate(async () => {
+    const { useWorkLedger } = await new Function('return import("/src/stores/workLedger.ts")')();
+    const cards = useWorkLedger.getState().cards.map((card: any) =>
+      ['result', 'history'].includes(card.id) ? { ...card, state: { ...card.state, projectKey: 'MotionCore' } } : card);
+    useWorkLedger.setState({ cards });
+  });
+  const project = board.getByRole('combobox', { name: '按项目筛选' });
+  await project.selectOption('MotionCore');
+  await expect(board.getByRole('button', { name: /^全部/ }).first()).toContainText('2');
+  await expect(board.locator('[data-card-id="saved"]')).toHaveCount(0);
+  await expect(board.locator('[data-card-id="result"]')).toBeVisible();
+  if (width > 980) {
+    await board.getByRole('button', { name: '列表', exact: true }).click();
+    await expect(project).toHaveValue('MotionCore');
+    await expect(board.locator('[data-card-id="saved"]')).toHaveCount(0);
+  }
+  await page.screenshot({ path: info.outputPath('project.png') });
+  await board.getByRole('button', { name: /^需我处理/ }).click();
+  await board.getByRole('button', { name: '查看全部工作' }).click();
+  await expect(project).toHaveValue('');
+  await expect(board.getByRole('button', { name: /^全部/ }).first()).toBeFocused();
+  await project.selectOption('MotionCore');
+  await board.getByRole('button', { name: '查找', exact: true }).click();
+  const search = board.getByRole('searchbox', { name: /MotionCore/ });
+  await search.fill('键盘');
+  const matches = board.getByRole('list', { name: '检索结果' });
+  await expect(matches).toHaveCount(0);
+  await search.fill('检查');
+  const result = matches.getByRole('button', { name: '检查断线恢复结果', exact: true });
+  await expect(matches.getByRole('button')).toHaveCount(1);
+  await search.press('ArrowDown');
+  await expect(result).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(board.getByRole('heading', { name: '检查断线恢复结果', exact: true })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(result).toBeFocused();
+  await expect(search).toHaveValue('检查');
+  await expect(project).toHaveValue('MotionCore');
+  await board.getByRole('button', { name: '清除项目筛选' }).click();
+  await expect(project).toHaveValue('');
+  await expect(project).toBeFocused();
+  await expect(matches.getByRole('button', { name: '检查登录页的键盘操作', exact: true }).first()).toBeVisible();
+  expect(await board.evaluate(root => root.scrollWidth <= root.clientWidth)).toBe(true);
 });

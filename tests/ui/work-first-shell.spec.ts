@@ -251,3 +251,89 @@ test('管家按当前工作和已结束轮次只读一次原端结果，来源�
   await expect(notices).toContainText('三次重连都只发送了一条消息');
   expect(await page.evaluate(() => (window as any).__briefReads.length)).toBe(3);
 });
+
+test('项目内新建、跨项目查找和前进后退保持原稿，历史跳转不会重复创建或发送', async ({ page }) => {
+  await page.setViewportSize({ width: 1360, height: 840 });
+  await mountShell(page, 'conversation');
+  const host = page.locator('#work-first-shell');
+  await expect(host.locator('.butler-conversation-pane')).toBeVisible();
+  await page.evaluate(async () => {
+    const load = (path: string) => new Function(`return import(${JSON.stringify(path)})`)();
+    const [{ useCodexWorkspace: workspace }, { useAgentEnvironments }] = await Promise.all([
+      load('/src/stores/codexWorkspace.ts'), load('/src/stores/agentEnvironments.ts'),
+    ]);
+    const roots = ['D:/RocketX/Butler', 'D:/Projects/MotionCore'];
+    useAgentEnvironments.setState({ environments: [{ id: 'motion', name: 'MotionCore', path: roots[1], enabled: true, adoProjects: [] }] });
+    const sample = (id: string, cwd: string, name: string) => ({
+      id, cwd, name, preview: '', updatedAt: Math.floor(Date.now() / 1000), status: { type: 'idle' },
+    });
+    localStorage.setItem('rcx-room-codex-threads-v1', JSON.stringify({ 'design-test:room': 'private-room' }));
+    const calls: string[] = [];
+    (window as any).__threadCalls = calls;
+    workspace.setState({
+      workspaceRoots: roots, workspaceRoot: roots[0], activeThreadId: 'first',
+      threads: [sample('first', roots[0], '发布说明'), sample('second', roots[1], '圆弧内缩'),
+        sample('private-room', roots[1], '仅限房间')],
+      setWorkspaceRoot: async (workspaceRoot: string) => {
+        workspace.setState({ workspaceRoot, activeThreadId: undefined });
+        await new Promise(resolve => setTimeout(resolve, 50));
+      },
+      startThread: async () => {
+        const { workspaceRoot, threads } = workspace.getState();
+        calls.push(workspaceRoot);
+        workspace.setState({ activeThreadId: 'third', threads: [...threads, sample('third', workspaceRoot, '新增的对话')] });
+        return 'third';
+      },
+      resumeThread: async (id: string) => workspace.setState({ activeThreadId: id }),
+      send: async () => { calls.push('send'); },
+    });
+  });
+  const input = host.getByRole('textbox', { name: '给管家的要求' });
+  const row = (name: string) => host.locator('.codex-native-thread-main').filter({ hasText: name });
+  await expect(row('发布说明')).toHaveAttribute('aria-current', 'page');
+  await input.fill('发布前逐条核对');
+  await expect(row('发布说明').getByRole('img', { name: '未发送的草稿' })).toBeVisible();
+  await page.keyboard.press('Control+p');
+  const search = host.getByRole('searchbox', { name: '搜索对话' });
+  await expect(search).toBeFocused();
+  await search.fill('motioncore');
+  await expect(row('圆弧内缩')).toContainText('MotionCore');
+  await expect(row('仅限房间')).toHaveCount(0);
+  await search.press('Enter');
+  await expect(row('圆弧内缩')).toHaveAttribute('aria-current', 'page');
+  await expect(input).toHaveValue('');
+  await input.fill('先确认半径');
+  const previous = host.getByRole('button', { name: '后退', exact: true });
+  const next = host.getByRole('button', { name: '前进', exact: true });
+  await previous.click();
+  await expect(input).toHaveValue('发布前逐条核对');
+  await next.click();
+  await expect(input).toHaveValue('先确认半径');
+  await host.locator('.butler-codex-workspace-picker').filter({ hasText: 'MotionCore' }).hover();
+  await host.getByRole('button', { name: '在 MotionCore 中新建对话' }).click();
+  await expect(row('新增的对话')).toHaveAttribute('aria-current', 'page');
+  await expect(input).toHaveValue('');
+  await expect(row('圆弧内缩').getByRole('img', { name: '未发送的草稿' })).toBeVisible();
+  await previous.focus();
+  await page.keyboard.press('Alt+ArrowLeft');
+  await expect(input).toHaveValue('先确认半径');
+  await input.fill('');
+  await expect(row('圆弧内缩').getByRole('img', { name: '未发送的草稿' })).toHaveCount(0);
+  await next.click();
+  await expect(row('新增的对话')).toHaveAttribute('aria-current', 'page');
+  // An archived thread must disappear from both the list and the history destinations.
+  await page.evaluate(async () => {
+    const { useCodexWorkspace } = await new Function('return import("/src/stores/codexWorkspace.ts")')();
+    useCodexWorkspace.setState((state: any) => ({ threads: state.threads.filter((t: any) => t.id !== 'second') }));
+  });
+  await previous.click();
+  await expect(input).toHaveValue('发布前逐条核对');
+  await page.evaluate(async () => {
+    const { useCodexWorkspace } = await new Function('return import("/src/stores/codexWorkspace.ts")')();
+    useCodexWorkspace.setState({ scope: 'new-account', activeThreadId: undefined, threads: [] });
+  });
+  await expect(previous).toBeDisabled();
+  await expect(next).toBeDisabled();
+  await expect(input).toHaveValue('');
+  expect(await page.evaluate(() => (window as any).__threadCalls)).toEqual(['D:/Projects/MotionCore']);
+});

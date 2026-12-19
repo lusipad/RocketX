@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { beginButlerNavigation } from '../../apps/web/src/components/ButlerConversationHistory';
+import { beginButlerNavigation } from '../../apps/web/src/components/threadNavigation';
 import { useCodexWorkspace } from '../../apps/web/src/stores/codexWorkspace';
 import { useUI } from '../../apps/web/src/stores/ui';
 

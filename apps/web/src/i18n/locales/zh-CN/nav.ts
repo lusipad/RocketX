@@ -1,4 +1,8 @@
 export const zhNav = {
+  'nav.workspace.draft': '未发送的草稿',
+  'nav.workspace.newInProject': '在 {project} 中新建对话',
+  'nav.workspace.createHere': '在此项目中新建对话',
+  'nav.workspace.findThread': '按项目或对话搜索',
   'nav.workspace.previous': '后退',
   'nav.workspace.next': '前进',
   'nav.workspace.new': '新对话',
@@ -249,6 +253,8 @@ export const zhNav = {
   'nav.shortcuts.title': '快捷键',
   'nav.shortcuts.hint': 'Windows 使用 Ctrl，macOS 使用 Command',
   'nav.shortcuts.globalCommandCenter': '从 Windows 任意位置打开指令中心',
+  'nav.shortcuts.findThread': '在项目侧栏查找对话',
+  'nav.shortcuts.threadHistory': '在工作区后退或前进',
   'nav.shortcuts.cmdK': '搜索会话、消息和联系人',
   'nav.shortcuts.cmdShiftF': '直接搜索全部消息',
   'nav.shortcuts.cmdArrows': '按当前可见列表切换会话',

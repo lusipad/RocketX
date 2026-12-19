@@ -33,6 +33,7 @@ import { canAnswerWorkDecision } from './NativeWorkCardControls';
 import WorkCardDelegateBar from './WorkCardDelegateBar';
 import WorkCardPortal from './WorkCardPortal';
 import WorkBoardToolbar, { type WorkFilter } from './WorkBoardToolbar';
+import { useWorkBoardFilter } from './useWorkBoardFilter';
 import WorkInspectionStrip from './WorkInspectionStrip';
 import { AUTONOMY_MODE_LABELS, decisionHeadline, ISSUE_DESCRIPTION_KEYS, PENDING_DESCRIPTION_KEYS, SESSION_CONTROL_BADGES, shortWorkspaceName, WAIT_STATE_LABELS, WORK_GROUPS, WORK_KANBAN_STAGES, type WorkGroup } from './workKanbanConstants';
 import WorkNewForm from './WorkNewForm';
@@ -91,6 +92,7 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
   const butlerMemories = useButlerMemory((state) => state.memories);
   const memoryPaused = useButlerMemory((state) => state.memoryPaused);
 
+  const [projectFilter, setProjectFilter] = useState('');
   const [waitFilter, setWaitFilter] = useState<WorkFilter>('all');
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
   const [multiSelectedIds, setMultiSelectedIds] = useState<string[]>([]);
@@ -166,6 +168,7 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
       if (subscribing) return;
       directoryRequest.current += 1; newWorkTarget.current += 1;
       setNativeSnapshots({}); setNativeEventVersions({}); setSelectedCardId(null); setMultiSelectedIds([]); setResultEntry(null);
+      setProjectFilter(''); setWaitFilter('all'); setSearchOpen(false);
       setChoosingDirectory(false);
       useWorkPanelView.getState().hydrateScope(resolveButlerAccountScope());
     });
@@ -544,15 +547,15 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
   ]);
 
   const effectiveLayout = compactLayout || viewMode === 'list' ? 'list' : 'kanban';
-  const counts = {
-    all: rows.length,
-    attention: rows.filter((row) => row.group === 'attention').length,
-    results: rows.filter((row) => row.group === 'results').length,
-    waiting_external: rows.filter((row) => row.card.state.waitState === 'waiting_external').length,
-    paused: rows.filter((row) => row.card.state.waitState === 'paused').length,
+  const { project, projects, scoped, workIds, counts, filteredRows } = useWorkBoardFilter(rows, projectFilter, waitFilter);
+  const chooseProject = (name: string) => {
+    setProjectFilter(name);
+    if (groupsScroller.current) groupsScroller.current.scrollTop = 0;
   };
-  const filteredRows = rows.filter(row => waitFilter === 'all' || (waitFilter === 'attention' || waitFilter === 'results'
-    ? row.group === waitFilter : row.card.state.waitState === waitFilter));
+  const clearFilters = () => {
+    setWaitFilter('all'); chooseProject('');
+    requestAnimationFrame(() => boardContent.current?.querySelector<HTMLButtonElement>('.work-first-filter[aria-pressed="true"]')?.focus());
+  };
   const visibleGroups = WORK_GROUPS.map((group) => ({ ...group, label: t(group.labelKey), rows: filteredRows.filter((row) => row.group === group.key) }))
     .filter((group) => group.rows.length > 0 || (waitFilter === 'all' && effectiveLayout === 'kanban' && group.key !== 'stopped'));
   if (effectiveLayout === 'list') {
@@ -560,8 +563,8 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
     visibleGroups.sort((first, second) => priority.indexOf(first.key) - priority.indexOf(second.key));
   }
   const selectedCard = cards.find((card) => card.id === selectedCardId) ?? null;
-  const activeCount = rows.filter((row) => row.group === 'active' && row.card.state.waitState !== 'waiting_external').length;
-  const queuedCount = rows.filter((row) => row.snapshot?.admissionWait && row.snapshot.admissionWait.reason !== 'recovery_required').length;
+  const activeCount = scoped.filter((row) => row.group === 'active' && row.card.state.waitState !== 'waiting_external').length;
+  const queuedCount = scoped.filter((row) => row.snapshot?.admissionWait && row.snapshot.admissionWait.reason !== 'recovery_required').length;
   const featured = filteredRows.find(row => row.group === 'attention' && row.decision)
     ?? filteredRows.find(row => row.group === 'attention') ?? filteredRows.find(row => row.group === 'results');
   const rawFeatureText = featured && (featured.reason || featured.latestEvidence?.summary || featured.latestEvidence?.title || featured.resultReply?.text || featured.card.state.nextStep || featured.digest || featured.card.title);
@@ -800,6 +803,7 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
                 />
               )}
               <WorkBoardToolbar
+                key={selectedAccountScope} project={project} projects={projects} workIds={workIds} onProject={chooseProject}
                 counts={counts} filter={waitFilter} compact={compactLayout} layout={viewMode}
                 onFilter={(filter) => { setWaitFilter(filter); if (groupsScroller.current) groupsScroller.current.scrollTop = 0; }}
                 onLayout={(layout) => { setViewMode(layout); if (groupsScroller.current) groupsScroller.current.scrollTop = 0; }}
@@ -812,7 +816,7 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
                   {visibleGroups.map((group) => {
                     const groupRows = group.rows;
                     const canDrop = Boolean(group.dropTarget && effectiveLayout === 'kanban');
-                    const collapsible = effectiveLayout === 'list' && waitFilter === 'all';
+                    const collapsible = effectiveLayout === 'list' && waitFilter === 'all' && !project;
                     const collapsed = collapsible && !!collapsedGroups[group.key];
                     return (
                       <section key={group.key} aria-label={group.label} className="work-first-group" data-empty={!groupRows.length} data-stage={group.key} data-collapsed={collapsed || undefined}
@@ -835,7 +839,8 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
                   })}
                 </div>
                 {(filteredRows.some((row) => row.group === 'history') || (effectiveLayout === 'kanban' && waitFilter === 'all')) && (
-                  <details className="work-control-history" data-drop-active={dropGroupKey === 'history' || undefined}
+                  <details className="work-control-history" open={!!project && filteredRows.length > 0 && filteredRows.every(row => row.group === 'history')}
+                    data-drop-active={dropGroupKey === 'history' || undefined}
                     onDragOver={effectiveLayout === 'kanban' ? (e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; if (dropGroupKey !== 'history') setDropGroupKey('history'); } : undefined}
                     onDragLeave={effectiveLayout === 'kanban' ? () => { if (dropGroupKey === 'history') setDropGroupKey(null); } : undefined}
                     onDrop={effectiveLayout === 'kanban' ? (e) => handleGroupDrop(e, 'done') : undefined}>
@@ -848,7 +853,7 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
                     {empty ? <span className="work-empty-sheet"><ListChecks size={26} aria-hidden="true" /></span> : <Inbox size={28} className="text-ink-3" aria-hidden="true" />}
                     <h2 className="text-base font-medium text-ink">{empty ? t('agent.kanban.emptyAllTitle') : t('agent.kanban.emptyFilteredTitle')}</h2>
                     <p className="text-sm text-ink-3">{empty ? t('agent.kanban.emptyAllDesc') : t('agent.kanban.emptyFilteredDesc')}</p>
-                    {empty ? entryActions : <button type="button" onClick={() => setWaitFilter('all')} className="work-first-secondary-button">{t('agent.kanban.viewAllWork')}</button>}
+                    {empty ? entryActions : <button type="button" onClick={clearFilters} className="work-first-secondary-button">{t('agent.kanban.viewAllWork')}</button>}
                   </div>
                 )}
               </div>
