@@ -1,5 +1,9 @@
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpLeft,
   ArrowUpRight,
+  AtSign,
   BookmarkPlus,
   Bot,
   Brain,
@@ -7,23 +11,24 @@ import {
   ChevronDown,
   CircleAlert,
   Copy,
+  FileText,
   FolderOpen,
   GitBranch,
   GitCompare,
+  ListTree,
   ListChecks,
   Loader2,
-  Mic,
   MoreHorizontal,
   PanelLeft,
   PanelRight,
   RefreshCw,
-  Send,
-  Settings,
+  Slash,
   Square,
+  SquareKanban,
   Terminal,
   X,
 } from 'lucide-react';
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { openCodexNewThread } from '../agent/codexTransfer';
 import { useI18n, useT, type MessageKey, type TranslateFn } from '../i18n';
 import {
@@ -36,7 +41,7 @@ import { PI_CONFIGURED_STORAGE_KEY } from '../lib/runtimeMode';
 import { openDesktopDialog } from '../platform/desktopDialog';
 import { revealDesktopPath } from '../platform/desktopOpener';
 import { renderMarkdownDoc, StableStreamingMarkdown, type MarkdownLinkRenderer } from '../lib/markdown';
-import { createGitCheckpoint, diffWorkspaceGit, listWorkspaceFiles } from '../platform/desktopCommands';
+import { createGitCheckpoint, diffWorkspaceGit } from '../platform/desktopCommands';
 import { useStickToBottom } from '../lib/stickToBottom';
 import { resolvePortalWorkContext } from '../lib/workContext';
 import { buildMultiCardDelegationPrompt } from '../lib/workDelegationPrompt';
@@ -45,8 +50,6 @@ import { appendCodexImages, type CodexImageInput } from '../lib/codexImages';
 import {
   applyComposerReplacement,
   detectComposerTrigger,
-  rankSlashCommands,
-  type ActiveComposerToken,
   type RankedSlashOption,
 } from '../lib/composerCommands';
 import { useAgentComposerDraft, useAgentComposerDrafts, type AgentComposerRequest } from '../stores/agentComposerDrafts';
@@ -66,7 +69,7 @@ import {
   readChatToButlerDrag,
 } from '../lib/butlerChatBridge';
 import { useWorkLedger } from '../stores/workLedger';
-import { buildSkillExecutionPrompt, useButlerSkills } from '../stores/butlerSkills';
+import { useButlerSkills } from '../stores/butlerSkills';
 import { useAuth } from '../stores/auth';
 import { useBotProfiles } from '../stores/botProfiles';
 import { ChiefSpeaker, useThreadChief } from './useChiefIdentity';
@@ -86,11 +89,11 @@ import {
   recallForPrompt,
   type MemoryCandidate,
 } from '../agent/memoryAutoRecall';
+import { ButlerComposerContext, ComposerInsert, conversationProject } from './ButlerComposerContext';
 import ButlerConversationHistory from './ButlerConversationHistory';
 import {
   Activity,
   ApprovalCard,
-  ComposerMenu,
   DelegationTreeCard,
   InputCard,
   type ComposerChoice,
@@ -107,10 +110,12 @@ import ButlerSplitStage from './ButlerSplitStage';
 import { findLeafByPaneKind, type PaneKind } from '../lib/splitLayout';
 import { useSplitWorkbench } from '../stores/splitWorkbench';
 import { ExternalContinuationBanner, ExternalOpenMenu } from './ExternalContinuationBar';
-import { ButlerComposerFilePopover, ButlerComposerSlashPopover } from './ButlerComposerPopovers';
+import {
+  ButlerComposerFilePopover, ButlerComposerSlashPopover, ButlerComposerOptions,
+  insertComposerTrigger, navigateConversationMenu, useComposerPicker, useConversationMenu,
+} from './ButlerComposerPopovers';
 import PiQuickOnboardingCard from './PiQuickOnboardingCard';
 import AgentComposerFeedback from './AgentComposerFeedback';
-import LocalVoiceControls from './LocalVoiceControls';
 import CodexImagePicker, {
   CodexGeneratedImages,
   CodexImageAttachments,
@@ -132,6 +137,18 @@ function ConversationMessage({
   const [skillNameDraft, setSkillNameDraft] = useState('');
   const [savingSkill, setSavingSkill] = useState(false);
   const [copiedReply, setCopiedReply] = useState(false);
+  const copiedTimer = useRef<ReturnType<typeof setTimeout>>();
+  useEffect(() => () => clearTimeout(copiedTimer.current), []);
+  const copyReply = async () => {
+    try {
+      await navigator.clipboard.writeText(entry.text);
+      setCopiedReply(true);
+      clearTimeout(copiedTimer.current);
+      copiedTimer.current = setTimeout(() => setCopiedReply(false), 1500);
+    } catch {
+      toast.error(t('chat.common.copyFailed'));
+    }
+  };
 
   const parsedUser = useMemo(() => {
     if (isAssistant || !entry.text) {
@@ -243,18 +260,11 @@ function ConversationMessage({
             <>
               <button
                 type="button"
-                onClick={() => {
-                  const writer = typeof navigator !== 'undefined' ? navigator.clipboard?.writeText(entry.text) : undefined;
-                  if (writer) {
-                    void writer.then(() => {
-                      setCopiedReply(true);
-                      setTimeout(() => setCopiedReply(false), 1500);
-                    }).catch(() => {});
-                  }
-                }}
+                onClick={() => void copyReply()}
+                aria-live="polite"
                 className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-xs text-ink-3 transition hover:bg-fill-hover hover:text-ink"
               >
-                {copiedReply ? <Check size={12} className="text-success" /> : <Copy size={12} />}
+                {copiedReply ? <Check size={14} className="text-success" /> : <Copy size={14} />}
                 <span>{t(copiedReply ? 'common.copied' : 'common.copy')}</span>
               </button>
               <ShareToRoomButton
@@ -284,7 +294,7 @@ function ConversationMessage({
                 }}
                 className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-xs text-ink-3 transition hover:bg-fill-hover hover:text-ink"
               >
-                <BookmarkPlus size={12} />
+                <BookmarkPlus size={14} />
                 <span>{t('butler.skills.saveFromMessage')}</span>
               </button>
             </>
@@ -296,7 +306,8 @@ function ConversationMessage({
                 value={skillNameDraft}
                 onChange={(e) => setSkillNameDraft(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
+                  if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+                  if (e.key === 'Enter' && !savingSkill) {
                     e.preventDefault();
                     void handleSaveAsSkill();
                   } else if (e.key === 'Escape') {
@@ -445,10 +456,6 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
   const handoffToCodex = useCodexWorkspace((state) => state.handoffToCodex);
   const send = useCodexWorkspace((state) => state.send);
   const interrupt = useCodexWorkspace((state) => state.interrupt);
-  const setModel = useCodexWorkspace((state) => state.setModel);
-  const setEffort = useCodexWorkspace((state) => state.setEffort);
-  const setPermissionPreset = useCodexWorkspace((state) => state.setPermissionPreset);
-  const setFollowUpMode = useCodexWorkspace((state) => state.setFollowUpMode);
   const clearComposerDraft = useCodexWorkspace((state) => state.clearComposerDraft);
   const composerTarget = { kind: 'butler' as const, scope, workspaceRoot, recipientId: activeThreadId ?? null };
   const { key: composerKey, draft } = useAgentComposerDraft(composerTarget);
@@ -485,14 +492,14 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
   const [recalledExpanded, setRecalledExpanded] = useState(false);
   const [memoryCandidate, setMemoryCandidate] = useState<MemoryCandidate | null>(null);
   const { selected: partnerId } = usePartnerShelf(botAccountScope);
-  const [composerToken, setComposerToken] = useState<ActiveComposerToken | null>(null);
-  const [pickerFiles, setPickerFiles] = useState<string[]>([]);
-  const [pickerLoading, setPickerLoading] = useState(false);
-  const [pickerIndex, setPickerIndex] = useState(0);
-  const [diffSummary, setDiffSummary] = useState<{ additions: number; deletions: number; files: number } | null>(null);
-  const [voicePanelOpen, setVoicePanelOpen] = useState(false);
+  const {
+    composerToken, setComposerToken, pickerFiles, pickerLoading, pickerIndex, setPickerIndex,
+    rankedSlashCommands, pickerCount, pickerOpen,
+  } = useComposerPicker(workspaceRoot);
+  const pickerId = useId();
+  const [isDropTarget, setDropTarget] = useState(false);
+  const [diffSummary, setDiffSummary] = useState<{ workspace: string; branch: string | null; additions: number; deletions: number; files: number } | null>(null);
   const [portalTab, setPortalTab] = useState<PortalTab>('workcard');
-  const setModule = useUI((state) => state.setModule);
   const setButlerView = useUI((state) => state.setButlerView);
   const butlerSidebarCollapsed = useUI((state) => state.butlerSidebarCollapsed);
   const toggleButlerSidebarCollapsed = useUI((state) => state.toggleButlerSidebarCollapsed);
@@ -516,6 +523,9 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
   const historyCloseRef = useRef<HTMLButtonElement>(null);
   const historyPanelRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const moreMenuRef = useConversationMenu();
+  const transcriptEndRef = useRef<HTMLDivElement>(null);
+  const [showJump, setShowJump] = useState(false);
   const autoOpenedArtifactMessageRef = useRef<string>();
   const activeThread = threads.find((thread) => thread.id === activeThreadId);
   const activeModel = models.find((model) =>
@@ -609,13 +619,16 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
     && Boolean(workspaceRoot)
     && !externalWriterLocked
     && !['idle', 'connecting', 'interrupted', 'external', 'unavailable'].includes(status);
+  const showWelcome = desktopRuntime && Boolean(workspaceRoot) && !running && messages.length === 0
+    && !['idle', 'connecting', 'unavailable', 'external', 'interrupted'].includes(status);
+  const centerComposer = (showWelcome || !desktopRuntime) && !terminalOpen;
   const refreshLabel = status === 'external' ? t('butler.conversation.continueInRocketX') : t('butler.conversation.syncSession');
   const composerPlaceholder = status === 'external'
     ? t('butler.conversation.placeholderExternal')
     : running
       ? t(followUpMode === 'steer' ? 'butler.conversation.placeholderSteer' : 'butler.conversation.placeholderQueue')
-      : activeThreadId ? t('butler.conversation.placeholderFollowUp') : t('butler.conversation.placeholderEmpty');
-  const title = activeThread?.name?.trim() || activeThread?.preview.trim() || t('butler.conversation.newTaskTitle');
+      : activeThreadId ? t('butler.conversation.placeholderFollowUp') : t('butler.conversation.startPrompt');
+  const title = activeThread?.name?.trim() || activeThread?.preview.trim() || t('butler.conversation.newChat');
   const modelChoices = useMemo<ComposerChoice[]>(() => models.map((model) => ({
     id: model.model,
     label: formatModelLabel(model.model, t, model.displayName),
@@ -652,7 +665,10 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
       : undefined;
   }, [activeThreadId, workspaceRoot]);
 
-
+  useEffect(() => {
+    setComposerToken(null);
+    setDropTarget(false);
+  }, [composerKey, canCompose]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -683,62 +699,6 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [desktopRuntime, toggleButlerSidebarCollapsed, workspaceRoot]);
 
-  useEffect(() => {
-    if (composerToken?.kind !== 'file' || !desktopRuntime || !workspaceRoot?.trim()) {
-      setPickerFiles([]);
-      return;
-    }
-    let cancelled = false;
-    setPickerLoading(true);
-    void listWorkspaceFiles(workspaceRoot, composerToken.query, 40)
-      .then((list) => {
-        if (!cancelled) {
-          setPickerFiles(list);
-          setPickerIndex(0);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setPickerFiles([]);
-      })
-      .finally(() => {
-        if (!cancelled) setPickerLoading(false);
-      });
-    return () => { cancelled = true; };
-  }, [composerToken, desktopRuntime, workspaceRoot]);
-
-  const butlerSkills = useButlerSkills((state) => state.skills);
-  const hydrateSkills = useButlerSkills((state) => state.hydrate);
-  useEffect(() => {
-    void hydrateSkills();
-  }, [hydrateSkills]);
-
-  const rankedSlashCommands = useMemo<RankedSlashOption[]>(
-    () => (composerToken?.kind === 'slash'
-      ? rankSlashCommands(
-          composerToken.query,
-          t,
-          butlerSkills
-            .filter((item) => item.enabled)
-            .map((item) => ({
-              id: item.id,
-              slug: item.slug,
-              name: item.name,
-              description: item.description,
-              promptTemplate: buildSkillExecutionPrompt(item),
-              category: item.category,
-              runCount: item.runCount,
-            })),
-        )
-      : []),
-    [butlerSkills, composerToken, t],
-  );
-
-  useEffect(() => {
-    if (composerToken?.kind === 'slash') {
-      setPickerIndex(0);
-    }
-  }, [composerToken?.kind, composerToken?.query]);
-
   const refreshDiffSummary = useCallback(async () => {
     if (!isTauriRuntime() || !workspaceRoot?.trim()) {
       setDiffSummary(null);
@@ -746,13 +706,15 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
     }
     try {
       const snap = await diffWorkspaceGit(workspaceRoot, null);
+      if (useCodexWorkspace.getState().workspaceRoot !== workspaceRoot) return;
       setDiffSummary({
+        workspace: workspaceRoot, branch: snap.branch,
         additions: snap.totalAdditions,
         deletions: snap.totalDeletions,
         files: snap.files.length,
       });
     } catch {
-      setDiffSummary(null);
+      if (useCodexWorkspace.getState().workspaceRoot === workspaceRoot) setDiffSummary(null);
     }
   }, [workspaceRoot]);
 
@@ -771,6 +733,7 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
     if (!historyOpen) return;
     requestAnimationFrame(() => historyCloseRef.current?.focus());
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         closeHistory();
@@ -835,12 +798,40 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
     queuedMessages,
   ], composerKey);
 
+  // Observe the end of the transcript, so scrolling never updates React state
+  // for each pixel and the existing per-thread reading position stays intact.
+  const hasTranscript = desktopRuntime && Boolean(workspaceRoot) && (messages.length > 0 || running || status === 'external' || status === 'interrupted');
+  useEffect(() => {
+    const end = transcriptEndRef.current;
+    if (!end || !hasTranscript) {
+      setShowJump(false);
+      return;
+    }
+    const observer = new IntersectionObserver(([entry]) => setShowJump(!entry.isIntersecting), {
+      root: scrollRef.current, rootMargin: '0px 0px 64px',
+    });
+    observer.observe(end);
+    return () => observer.disconnect();
+  }, [hasTranscript, scrollRef]);
+
+  const jumpToLatest = () => {
+    const transcript = scrollRef.current;
+    if (!transcript) return;
+    stickToBottom.current = true;
+    transcript.scrollTop = transcript.scrollHeight;
+    onScroll();
+    textareaRef.current?.focus({ preventScroll: true });
+  };
+
   const chooseWorkspace = async (): Promise<void> => {
     if (!isTauriRuntime()) throw new Error(t('butler.conversation.desktopOnlyChooseWorkspace'));
+    const before = useCodexWorkspace.getState();
     const path = await openDesktopDialog({ directory: true, multiple: false, title: t('butler.chooseWorkspaceTitle') });
-    if (typeof path !== 'string') return;
+    const now = useCodexWorkspace.getState();
+    if (typeof path !== 'string' || before.scope !== now.scope || before.workspaceRoot !== now.workspaceRoot || before.activeThreadId !== now.activeThreadId) return;
     await setWorkspaceRoot(path);
-    await connect();
+    const next = useCodexWorkspace.getState();
+    if (next.scope === before.scope && next.workspaceRoot === path) await connect();
   };
 
   const privateChat = !linkedCard || linkedCard.state.visibility === 'private';
@@ -1039,17 +1030,20 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
 
   const suggestions = useMemo(() => [
     {
-      title: t('butler.conversation.suggestion.clarifyTitle'),
+      Icon: ListTree,
+      title: t('agent.ketchup.launch.clarify'),
       description: t('butler.conversation.suggestion.clarifyDesc'),
       prompt: t('butler.conversation.suggestion.clarifyPrompt'),
     },
     {
-      title: t('butler.conversation.suggestion.changesTitle'),
+      Icon: GitCompare,
+      title: t('agent.ketchup.launch.changes'),
       description: t('butler.conversation.suggestion.changesDesc'),
       prompt: t('butler.conversation.suggestion.changesPrompt'),
     },
     {
-      title: t('butler.conversation.suggestion.notesTitle'),
+      Icon: FileText,
+      title: t('agent.ketchup.launch.notes'),
       description: t('butler.conversation.suggestion.notesDesc'),
       prompt: t('butler.conversation.suggestion.notesPrompt'),
     },
@@ -1142,32 +1136,30 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
       <section className="butler-conversation-pane flex-1 min-h-0" aria-label={t('butler.conversation.paneAria')}>
         <header className="butler-conversation-header work-first-conversation-header rcx-glass-header" style={splitStageActive ? { height: 'max-content', minHeight: 52, flexWrap: 'wrap', rowGap: 6, columnGap: 8, paddingInline: 12, paddingBlock: 6 } : undefined}>
           <div className="flex items-center gap-2 min-w-0">
+            <button
+              ref={historyButtonRef}
+              type="button"
+              aria-label={t('butler.page.openTaskListAria')}
+              title={t('butler.page.openTaskListAria')}
+              aria-expanded={historyOpen}
+              onClick={() => setHistoryOpen(true)}
+              className="butler-conversation-mobile-switcher"
+            >
+              <PanelLeft size={15} aria-hidden="true" />
+              <span>{t('butler.conversation.tasksMobileLabel')}</span>
+            </button>
             {butlerSidebarCollapsed ? (
               <button
                 type="button"
                 onClick={toggleButlerSidebarCollapsed}
                 title={t('butler.sidebar.expandTitle')}
                 aria-label={t('butler.sidebar.expandAria')}
-                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-ink-3 transition-colors hover:bg-fill-hover hover:text-ink"
+                className="hidden lg:flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-ink-3 transition-colors hover:bg-fill-hover hover:text-ink"
               >
                 <PanelLeft size={16} />
               </button>
             ) : null}
-            {chief && (
-              <span title={chief.name} className="inline-flex shrink-0 items-center gap-1.5">
-                <PartnerAvatar {...chief} size={26} />
-                <span className="max-w-[8em] truncate text-xs font-medium text-ink-2 max-sm:sr-only">{chief.name}</span>
-              </span>
-            )}
-            <h2 className="text-sm font-semibold text-ink truncate">{title}</h2>
-            {workspaceRoot && !splitStageActive ? (
-              <span
-                title={workspaceRoot}
-                className="hidden xl:inline-flex max-w-[140px] shrink-0 items-center truncate rounded-md bg-fill-1 px-2 py-0.5 font-mono text-xs text-ink-3"
-              >
-                {workspaceRoot.split(/[\\/]/).filter(Boolean).at(-1)}
-              </span>
-            ) : null}
+            <h2 title={title} className="text-sm font-medium text-ink truncate">{title}</h2>
             {linkedCard ? (
               <button
                 type="button"
@@ -1185,10 +1177,12 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
           <div className={`butler-conversation-header-actions${splitStageActive ? ' flex-wrap gap-1' : ''}`}>
             {workspaceRoot && desktopRuntime ? (
               <>
-                <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-line-soft bg-fill-1 p-0.5">
+                <div className="conversation-tools">
                   <button
                     type="button"
                     aria-pressed={terminalOpen}
+                    aria-label={t('agent.terminal.buttonLabel')}
+                    aria-keyshortcuts="Control+J Meta+J"
                     title={t('agent.terminal.buttonTitle')}
                     onClick={() => setTerminalOpen((current) => !current)}
                     className={`inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[6px] px-2.5 text-xs transition ${
@@ -1197,12 +1191,14 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
                         : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
                     }`}
                   >
-                    <Terminal size={13} aria-hidden="true" />
+                    <Terminal size={16} aria-hidden="true" />
                     <span>{t('agent.terminal.buttonLabel')}</span>
                   </button>
                   <button
                     type="button"
                     aria-pressed={diffOpen}
+                    aria-label={t('agent.diff.buttonLabel')}
+                    aria-keyshortcuts="Control+D Meta+D"
                     title={t('agent.diff.buttonTitle')}
                     onClick={() => {
                       setDiffOpen((current) => {
@@ -1217,9 +1213,9 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
                         : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
                     }`}
                   >
-                    <GitCompare size={13} aria-hidden="true" />
+                    <GitCompare size={16} aria-hidden="true" />
                     <span>{t('agent.diff.buttonLabel')}</span>
-                    {diffSummary && diffSummary.files > 0 ? (
+                    {diffSummary?.workspace === workspaceRoot && diffSummary.files > 0 ? (
                       <span className="ml-0.5 font-mono text-xs">
                         <span className="text-success">+{diffSummary.additions}</span>
                         /
@@ -1249,19 +1245,8 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
                 {!splitStageActive ? <span aria-hidden="true" className="mx-1 h-3.5 w-px shrink-0 bg-line" /> : null}
               </>
             ) : null}
-            <button type="button" className="codex-native-open-app" onClick={() => setButlerView('kanban')}>{t('butler.conversation.workBoard')} <ArrowUpRight size={14} aria-hidden="true" /></button>
+            <button type="button" className="codex-native-open-app conversation-board" aria-label={t('butler.conversation.workBoard')} title={t('butler.conversation.workBoard')} onClick={() => setButlerView('kanban')}><SquareKanban size={16} aria-hidden="true" /><span>{t('butler.conversation.workBoard')}</span></button>
             {!splitStageActive ? <span aria-hidden="true" className="mx-1 h-3.5 w-px shrink-0 bg-line" /> : null}
-            <button
-              ref={historyButtonRef}
-              type="button"
-              aria-label={t('butler.page.openTaskListAria')}
-              aria-expanded={historyOpen}
-              onClick={() => setHistoryOpen(true)}
-              className="butler-conversation-mobile-switcher"
-            >
-              <PanelLeft size={15} aria-hidden="true" />
-              {t('butler.conversation.tasksMobileLabel')}
-            </button>
             {activeThreadId && status === 'external' ? (
               <button
                 type="button"
@@ -1277,9 +1262,14 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
                 {refreshingFromCodex ? t('butler.conversation.refreshing') : refreshLabel}
               </button>
             ) : null}
-            <details className="work-first-conversation-actions">
-              <summary aria-label={t('butler.conversation.moreActionsAria')}><MoreHorizontal size={16} aria-hidden="true" /></summary>
-              <div>
+            <details className="work-first-conversation-actions" ref={moreMenuRef} onKeyDown={navigateConversationMenu}>
+              <summary aria-label={t('butler.conversation.moreActionsAria')} title={t('butler.conversation.moreActionsAria')}><MoreHorizontal size={17} aria-hidden="true" /></summary>
+              <div onClick={(event) => {
+                if ((event.target as Element).closest('button:enabled') && moreMenuRef.current) {
+                  moreMenuRef.current.open = false;
+                  moreMenuRef.current.querySelector('summary')?.focus();
+                }
+              }}>
               {workspaceRoot ? <p title={workspaceRoot}>{workspaceRoot === defaultWorkspaceRoot || workspaceRoot === butlerWorkspaceRoot ? t('butler.workspace.butlerSession') : workspaceRoot.split(/[\\/]/).filter(Boolean).at(-1)}</p> : null}
               {linkedBranch ? <p title={linkedBranch}><GitBranch size={12} aria-hidden="true" />{linkedBranch}</p> : null}
               {activeThreadId && status !== 'external' ? (
@@ -1306,24 +1296,32 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
             <button
               type="button"
               aria-label={t(portalOpen ? 'butler.conversation.collapsePortalAria' : 'butler.conversation.openPortalAria')}
+              title={t(portalOpen ? 'butler.conversation.collapsePortalAria' : 'butler.conversation.openPortalAria')}
+              aria-keyshortcuts="Alt+P"
               aria-pressed={portalOpen}
               onClick={() => setPortalOpen((current) => !current)}
               className="codex-native-open-app"
             >
-              <PanelRight size={14} aria-hidden="true" />
-              {t('butler.conversation.detailsAndResults')}
+              <PanelRight size={16} aria-hidden="true" />
+              <span>{t('butler.conversation.detailsAndResults')}</span>
             </button>
           </div>
         </header>
 
-        {workBrief}
-        <KetchupConversationBanner accountScope={botAccountScope} />
+        <div className="conversation-inbox">
+          {workBrief}
+          <KetchupConversationBanner accountScope={botAccountScope} />
+        </div>
+        <div className="conversation-canvas" data-start={centerComposer || undefined} data-web={!desktopRuntime || undefined}>
         <main ref={scrollRef} onScroll={onScroll} className="codex-native-transcript">
           {!desktopRuntime ? (
             <div className="codex-native-landing">
-              {chief ? <PartnerAvatar {...chief} size={44} /> : <span><Bot size={24} aria-hidden="true" /></span>}
+              {chief ? <PartnerAvatar {...chief} size={52} /> : <span><Bot size={26} aria-hidden="true" /></span>}
               <h1>{t('butler.conversation.webLandingTitle')}</h1>
               <p>{t('butler.conversation.webLandingDesc')}</p>
+              <button type="button" onClick={() => setButlerView('kanban')}>
+                {t('agent.workPanel.inspect.uncommittedOpenCardAction')}<ArrowUpRight size={15} aria-hidden="true" />
+              </button>
             </div>
           ) : !workspaceRoot ? (
             <div className="codex-native-landing">
@@ -1362,21 +1360,11 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
                 </details> : <PiQuickOnboardingCard />}
               </div>
             </div>
-          ) : messages.length === 0 && !running && status !== 'external' && status !== 'interrupted' ? (
+          ) : showWelcome ? (
             <div className="codex-native-landing work-first-welcome">
-              {chief ? <PartnerAvatar {...chief} size={44} /> : <span><Bot size={22} aria-hidden="true" /></span>}
-              <h1>{t('butler.conversation.welcomeHeading')}</h1>
-              <div className="codex-native-suggestions work-first-suggestions">
-                {suggestions.map((suggestion) => (
-                  <button key={suggestion.title} type="button" disabled={!canCompose || !draft.loaded || Boolean(draft.pending)} onClick={() => {
-                    setInput(input.trim() ? `${input}\n${suggestion.prompt}` : suggestion.prompt);
-                    textareaRef.current?.focus();
-                  }}>
-                    <span className="font-medium text-ink block mb-0.5">{suggestion.title}</span>
-                    <span className="text-xs text-ink-3 block">{suggestion.description}</span>
-                  </button>
-                ))}
-              </div>
+              <h1>{workspaceRoot === defaultWorkspaceRoot || workspaceRoot === butlerWorkspaceRoot
+                ? t('butler.conversation.welcomeHeading')
+                : t('butler.conversation.projectHeading', { project: conversationProject(workspaceRoot) })}</h1>
             </div>
           ) : (
             <BotCardReplyContext.Provider value={{ accountScope: botAccountScope, botId: activeBotId, onSendReply: handleCardReply, onDraftReply: handleCardDraft }}>
@@ -1433,9 +1421,16 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
                   <DelegationTreeCard key={`del-${delegation.eventId}`} delegation={delegation} />
                 ))}
 
+              {running && !events.length && !streamingText && !requests.length ? (
+                <div className="conversation-progress" role="status">
+                  <Loader2 size={15} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                  {activityStatus}
+                </div>
+              ) : null}
               {events.length > 0 ? (
                 <details className="codex-native-activities" aria-label={t('butler.conversation.activityAria')}>
                   <summary>
+                    {running && <Loader2 size={14} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />}
                     <span>{activityStatus}</span>
                     <small className="codex-native-activity-latest">{latestActivity?.title}</small>
                     <small className="codex-native-activity-count">{tp(events.length, 'butler.conversation.activityCountOne', 'butler.conversation.activityCountOther')}</small>
@@ -1466,6 +1461,7 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
               {error && status !== 'interrupted'
                 ? <div className="codex-native-inline-error" role="alert">{error}</div>
                 : null}
+              <div ref={transcriptEndRef} aria-hidden="true" />
             </div>
             </ChiefSpeaker.Provider>
             </BotCardReplyContext.Provider>
@@ -1474,6 +1470,12 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
 
         {terminalOpen && !splitTerminalDocked && workspaceRoot && desktopRuntime ? renderTerminalDrawer(false) : null}
         <footer className="butler-conversation-footer codex-native-footer">
+          {showJump && !pickerOpen && (
+            <button type="button" className="conversation-jump" onClick={jumpToLatest}
+              title={t('chat.messageList.scrollToBottom')} aria-label={t('chat.messageList.scrollToBottom')}>
+              <ArrowDown size={17} aria-hidden="true" />
+            </button>
+          )}
           {workspaceRoot && desktopRuntime ? (
             <ExternalContinuationBanner
               workspaceRoot={workspaceRoot}
@@ -1487,13 +1489,19 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
           ) : null}
           <div
             className="codex-native-composer work-first-composer"
+            data-drop={isDropTarget || undefined}
+            onDragLeave={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropTarget(false);
+            }}
             onDragOver={(event) => {
               if (!canCompose) return;
               if (hasChatToButlerDrag(event.dataTransfer) || event.dataTransfer.types.includes('Files')) {
                 event.preventDefault();
+                setDropTarget(true);
               }
             }}
             onDrop={(event) => {
+              setDropTarget(false);
               if (!canCompose) return;
               const chatPayload = readChatToButlerDrag(event.dataTransfer);
               if (chatPayload) {
@@ -1520,7 +1528,7 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
               }
             }}
           >
-            <div className="work-first-composer-target" id="butler-composer-target">
+            <div className="work-first-composer-target" id="butler-composer-target" data-compact={!planMode && !linkedCard || undefined}>
               {chief ? <PartnerAvatar {...chief} size={18} /> : <Bot size={13} aria-hidden="true" />}
               <span className="max-w-[10em] truncate">{chief?.name ?? t('butler.conversation.sendToButler')}</span>
               <span aria-hidden="true">·</span>
@@ -1531,73 +1539,88 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
                 </span>
               ) : null}
             </div>
-            <ButlerMemoryNotices
-              accountScope={botAccountScope}
-              partnerId={isChief && privateChat ? partnerId : null}
-              recalledMemories={recalledMemories}
-              setRecalledMemories={setRecalledMemories}
-              recalledExpanded={recalledExpanded}
-              onToggleRecalledExpanded={() => setRecalledExpanded((prev) => !prev)}
-              memoryPaused={memoryPaused}
-              memoryCandidate={memoryCandidate}
-              onDismissCandidate={() => setMemoryCandidate(null)}
-              workspaceRoot={workspaceRoot}
-            />
             <ButlerComposerFilePopover
+              id={pickerId}
               open={composerToken?.kind === 'file'}
               loading={pickerLoading}
               files={pickerFiles}
               activeIndex={pickerIndex}
+              onHighlight={setPickerIndex}
               onSelect={applyFileSelection}
             />
             <ButlerComposerSlashPopover
+              id={pickerId}
               open={composerToken?.kind === 'slash'}
               commands={rankedSlashCommands}
               activeIndex={pickerIndex}
+              onHighlight={setPickerIndex}
               onSelect={applySlashSelection}
             />
-            <AgentComposerFeedback draft={draft} onRetry={retryRequest} />
-            {readingImages ? <p role="status" className="text-xs text-ink-3">{t('butler.conversation.readingImagesNotice')}</p> : null}
-            {status === 'external' ? (
-              <div id="codex-external-composer-notice" className="codex-native-composer-notice" role="status">
-                <CircleAlert size={14} aria-hidden="true" />
-                <span>{t('butler.conversation.externalComposerNotice')}</span>
-              </div>
-            ) : null}
-            <fieldset disabled={readingImages} className="m-0 border-0 p-0"><CodexImagePreviews images={images} onChange={setImages} /></fieldset>
-            {composerWorkRefs.length > 0 && (
-              <div
-                aria-label={t('agent.workPanel.delegateBar.regionAria')}
-                className="flex flex-wrap items-center gap-1.5 px-1 pb-1.5"
-              >
-                {composerWorkRefs.map((ref) => (
-                  <span
-                    key={ref.id}
-                    data-testid="composer-work-ref-chip"
-                    className="inline-flex max-w-[220px] items-center gap-1 rounded-full border border-primary/25 bg-primary/8 px-2 py-0.5 text-xs text-ink"
-                  >
-                    <span className="truncate font-medium">{ref.title}</span>
-                    <button
-                      type="button"
-                      onClick={() => removeComposerWorkRef(ref.id)}
-                      aria-label={t('agent.workPanel.delegateBar.removeChipAria', { title: ref.title })}
-                      className="rounded-full p-0.5 text-ink-3 transition hover:bg-fill-hover hover:text-ink"
-                    >
-                      <X size={11} aria-hidden="true" />
-                    </button>
-                  </span>
-                ))}
-                <button
-                  type="button"
-                  onClick={clearComposerWorkRefs}
-                  className="ml-auto text-xs text-ink-3 hover:text-ink"
+            <div className="conversation-attachments">
+              <ButlerMemoryNotices
+                accountScope={botAccountScope}
+                partnerId={isChief && privateChat ? partnerId : null}
+                recalledMemories={recalledMemories}
+                setRecalledMemories={setRecalledMemories}
+                recalledExpanded={recalledExpanded}
+                onToggleRecalledExpanded={() => setRecalledExpanded((prev) => !prev)}
+                memoryPaused={memoryPaused}
+                memoryCandidate={memoryCandidate}
+                onDismissCandidate={() => setMemoryCandidate(null)}
+                workspaceRoot={workspaceRoot}
+              />
+              <AgentComposerFeedback draft={draft} onRetry={retryRequest} />
+              {readingImages ? <p role="status" className="text-xs text-ink-3">{t('butler.conversation.readingImagesNotice')}</p> : null}
+              {status === 'external' ? (
+                <div id="codex-external-composer-notice" className="codex-native-composer-notice" role="status">
+                  <CircleAlert size={14} aria-hidden="true" />
+                  <span>{t('butler.conversation.externalComposerNotice')}</span>
+                </div>
+              ) : null}
+              <fieldset disabled={readingImages} className="m-0 border-0 p-0"><CodexImagePreviews images={images} onChange={setImages} /></fieldset>
+              {composerWorkRefs.length > 0 && (
+                <div
+                  aria-label={t('agent.workPanel.delegateBar.regionAria')}
+                  className="flex flex-wrap items-center gap-1.5 px-1 pb-1.5"
                 >
-                  {t('agent.workPanel.delegateBar.clearBtn')}
-                </button>
-              </div>
-            )}
+                  {composerWorkRefs.map((ref) => (
+                    <span
+                      key={ref.id}
+                      data-testid="composer-work-ref-chip"
+                      className="inline-flex max-w-[220px] items-center gap-1 rounded-full border border-primary/25 bg-primary/8 px-2 py-0.5 text-xs text-ink"
+                    >
+                      <span className="truncate font-medium">{ref.title}</span>
+                      <button
+                        type="button"
+                        onClick={() => removeComposerWorkRef(ref.id)}
+                        aria-label={t('agent.workPanel.delegateBar.removeChipAria', { title: ref.title })}
+                        className="rounded-full p-0.5 text-ink-3 transition hover:bg-fill-hover hover:text-ink"
+                      >
+                        <X size={11} aria-hidden="true" />
+                      </button>
+                    </span>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={clearComposerWorkRefs}
+                    className="ml-auto text-xs text-ink-3 hover:text-ink"
+                  >
+                    {t('agent.workPanel.delegateBar.clearBtn')}
+                  </button>
+                </div>
+              )}
+            </div>
             <textarea
               ref={textareaRef}
+              aria-autocomplete="list"
+              aria-controls={pickerOpen ? pickerId : undefined}
+              aria-activedescendant={pickerOpen && pickerIndex < pickerCount ? `${pickerId}-${pickerIndex}` : undefined}
+              onBlur={() => setComposerToken(null)}
+              onSelect={(event) => {
+                if (composerToken && (event.currentTarget.selectionStart !== composerToken.end || event.currentTarget.selectionEnd !== composerToken.end)) {
+                  setComposerToken(null);
+                }
+              }}
               data-work-composer="pi"
               data-work-session-id={activeThreadId ?? ''}
               value={input}
@@ -1615,8 +1638,9 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
                 void pasteCodexImages(event, images, setImages, setReadingImages);
               }}
               onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
                 if (composerToken) {
-                  const listLen = composerToken.kind === 'file' ? pickerFiles.length : rankedSlashCommands.length;
+                  const listLen = pickerCount;
                   if (event.key === 'ArrowDown' && listLen > 0) {
                     event.preventDefault();
                     setPickerIndex((i) => (i + 1) % listLen);
@@ -1627,7 +1651,11 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
                     setPickerIndex((i) => (i - 1 + listLen) % listLen);
                     return;
                   }
-                  if ((event.key === 'Enter' || event.key === 'Tab') && listLen > 0 && !event.nativeEvent.isComposing) {
+                  if (event.key === 'Enter' && !event.shiftKey && composerToken.kind === 'file' && pickerLoading) {
+                    event.preventDefault();
+                    return;
+                  }
+                  if ((event.key === 'Enter' || event.key === 'Tab') && listLen > 0 && !event.shiftKey) {
                     event.preventDefault();
                     if (composerToken.kind === 'file' && pickerFiles[pickerIndex]) {
                       applyFileSelection(pickerFiles[pickerIndex]);
@@ -1647,7 +1675,7 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
                   void interrupt();
                   return;
                 }
-                if (event.key !== 'Enter' || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+                if (event.key !== 'Enter') return;
                 if ((event.metaKey || event.ctrlKey) && event.shiftKey) {
                   event.preventDefault();
                   const opposite = followUpMode === 'steer' ? 'queue' : 'steer';
@@ -1670,11 +1698,26 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
               }
               rows={1}
             />
-            <div className="codex-native-composer-bar">
-              <div>
+            <div className="codex-native-composer-bar" onKeyDown={navigateConversationMenu}>
+              <ComposerInsert>
                 <CodexImagePicker key={composerKey} images={images} onChange={setImages} disabled={!canCompose || readingImages} onReadingChange={setReadingImages} />
                 <button
+                  type="button" className="codex-native-tool-button" title={t('agent.composer.filePickerHeading')}
+                  disabled={!canCompose || !draft.loaded} onClick={() => insertComposerTrigger('@', textareaRef.current, input, setInput, setComposerToken)}
+                  aria-label={t('agent.composer.filePickerAria')}
+                >
+                  <AtSign size={16} aria-hidden="true" />
+                </button>
+                <button
+                  type="button" className="codex-native-tool-button" title={t('agent.composer.slashPickerHeading')}
+                  disabled={!canCompose || !draft.loaded} onClick={() => insertComposerTrigger('/', textareaRef.current, input, setInput, setComposerToken)}
+                  aria-label={t('agent.composer.slashPickerAria')}
+                >
+                  <Slash size={15} aria-hidden="true" />
+                </button>
+                <button
                   type="button"
+                  aria-label={t('agent.composer.planModeLabel')}
                   aria-pressed={planMode}
                   title={t('agent.composer.planModeTitle')}
                   disabled={!canCompose}
@@ -1685,95 +1728,20 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
                       : 'border-transparent bg-transparent text-ink-3 hover:bg-fill-hover hover:text-ink'
                   }`}
                 >
-                  <ListChecks size={14} aria-hidden="true" />
+                  <ListChecks size={16} aria-hidden="true" />
                   <span>{t('agent.composer.planModeLabel')}</span>
                 </button>
-                <details className="work-first-composer-settings">
-                  <summary
-                    aria-disabled={!canCompose}
-                    onClick={(event) => {
-                      if (!canCompose) event.preventDefault();
-                    }}
-                  >
-                    <Settings size={14} aria-hidden="true" />
-                    {t('butler.conversation.chatSettings')}
-                  </summary>
-                  <div className="work-first-composer-settings-content">
-                <ComposerMenu
-                  ariaLabel={t('butler.conversation.modelAria')}
-                  label={formatModelLabel(selectedModel, t, activeModel?.displayName ?? (selectedModel || t('butler.conversation.modelAria')))}
-                  value={selectedModel}
-                  choices={modelChoices}
-                  disabled={!canCompose}
-                  onChange={(model) => void setModel(model).catch((reason) => toast.error(reason))}
-                  footerAction={{
-                    label: t('butler.conversation.configureModelAndKey'),
-                    icon: <Settings size={13} aria-hidden="true" />,
-                    onClick: () => setModule('settings'),
-                  }}
-                />
-                {activeModel && activeModel.supportedReasoningEfforts && activeModel.supportedReasoningEfforts.length > 0 ? (
-                  <ComposerMenu
-                    ariaLabel={t('butler.conversation.reasoningAria')}
-                    label={selectedEffort ? t('butler.conversation.thinkingWithValue', { value: effortLabel(selectedEffort, t) }) : t('butler.conversation.thinking')}
-                    value={selectedEffort ?? ''}
-                    choices={effortChoices}
-                    disabled={!canCompose}
-                    onChange={(effort) => void setEffort(effort || null).catch((reason) => toast.error(reason))}
-                  />
-                ) : null}
-                <ComposerMenu
-                  ariaLabel={t('butler.conversation.permissionAria')}
-                  label={permissionLabel}
-                  value={permissionPreset}
-                  choices={permissionChoices}
-                  disabled={!canCompose}
-                  onChange={(preset) => void setPermissionPreset(preset as 'ask' | 'auto' | 'full').catch((reason) => toast.error(reason))}
-                />
-                  </div>
-                </details>
-                <details
-                  className="work-first-composer-voice"
-                  onToggle={(event) => {
-                    if (!canCompose) {
-                      event.currentTarget.open = false;
-                      return;
-                    }
-                    setVoicePanelOpen(event.currentTarget.open);
-                  }}
-                >
-                  <summary
-                    aria-disabled={!canCompose}
-                    onClick={(event) => {
-                      if (!canCompose) event.preventDefault();
-                    }}
-                  >
-                    <Mic size={14} aria-hidden="true" />
-                    <span>{t('butler.conversation.voice')}</span>
-                  </summary>
-                  <div>
-                    {voicePanelOpen && <LocalVoiceControls
-                      targetKey={composerKey}
-                      disabled={!canCompose || !draft.loaded || readingImages}
-                      replyText={[...messages].reverse().find((message) => message.role === 'assistant' && !message.pending)?.text ?? ''}
-                      onTranscript={(text) => {
-                        const current = useAgentComposerDrafts.getState().drafts[composerKey]?.text ?? '';
-                        useAgentComposerDrafts.getState().edit(composerKey, { text: [current, text].filter(Boolean).join('\n') });
-                      }}
-                    />}
-                  </div>
-                </details>
-                {running ? (
-                  <ComposerMenu
-                    ariaLabel={t('butler.conversation.followUpModeAria')}
-                    label={t(followUpMode === 'steer' ? 'butler.conversation.followUp.steerLabel' : 'butler.conversation.followUp.queueLabel')}
-                    value={followUpMode}
-                    choices={followUpChoices}
-                    onChange={(mode) => setFollowUpMode(mode as CodexFollowUpMode)}
-                  />
-                ) : null}
-              </div>
-              <div>
+              </ComposerInsert>
+              <ButlerComposerOptions start={centerComposer}
+                composerKey={composerKey} canCompose={canCompose} running={running}
+                voiceEnabled={draft.loaded && !readingImages}
+                modelLabel={formatModelLabel(selectedModel, t, activeModel?.displayName ?? (selectedModel || t('butler.conversation.modelAria')))}
+                effortLabel={selectedEffort ? t('butler.conversation.thinkingWithValue', { value: effortLabel(selectedEffort, t) }) : t('butler.conversation.thinking')}
+                permissionLabel={permissionLabel}
+                modelChoices={modelChoices} effortChoices={effortChoices}
+                permissionChoices={permissionChoices} followUpChoices={followUpChoices}
+              />
+              <div className="conversation-submit">
                 {running ? (
                   <button type="button" aria-label={t('butler.conversation.stopTaskAria')} className="codex-native-stop" onClick={() => void interrupt()}>
                     <Square size={13} fill="currentColor" aria-hidden="true" />
@@ -1786,13 +1754,42 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
                   disabled={!canCompose || !draft.loaded || readingImages || Boolean(draft.pending) || (!input.trim() && images.length === 0 && composerWorkRefs.length === 0)}
                   onClick={() => void submit()}
                 >
-                  <Send size={14} aria-hidden="true" />
-                  <span>{t(running ? (followUpMode === 'steer' ? 'butler.conversation.followUp.steerLabel' : 'butler.conversation.sendFollowUpQueue') : 'butler.conversation.sendButton')}</span>
+                  {draft.pending
+                    ? <Loader2 size={16} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                    : <ArrowUp size={19} strokeWidth={2.25} aria-hidden="true" />}
                 </button>
               </div>
             </div>
           </div>
+          {centerComposer && workspaceRoot && desktopRuntime && (
+            <ButlerComposerContext workspace={workspaceRoot}
+              branch={diffSummary?.workspace === workspaceRoot ? diffSummary.branch : null}
+              canSwitch={canCompose && !readingImages && !draft.pending}
+              onChoose={chooseWorkspace} onDiff={() => { setPortalOpen(false); setDiffOpen(true); }} />
+          )}
         </footer>
+        {showWelcome && (
+          <div className="codex-native-suggestions work-first-suggestions">
+            {suggestions.map((suggestion) => (
+              <button
+                key={suggestion.title}
+                type="button"
+                disabled={!canCompose || !draft.loaded || Boolean(draft.pending)}
+                aria-description={suggestion.description}
+                title={suggestion.prompt}
+                onClick={() => {
+                  setInput(input.trim() ? `${input}\n${suggestion.prompt}` : suggestion.prompt);
+                  textareaRef.current?.focus();
+                }}
+              >
+                <suggestion.Icon size={17} aria-hidden="true" />
+                <span>{suggestion.title}</span>
+                <ArrowUpLeft size={15} aria-hidden="true" />
+              </button>
+            ))}
+          </div>
+        )}
+        </div>
       </section>
         }
       />

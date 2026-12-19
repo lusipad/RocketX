@@ -660,6 +660,11 @@ export const zhChat = {
   'chat.newChat.privateGroup': '私有群组（仅受邀成员可见）',
 
   // ConversationList
+  'chat.conv.actions': '管理会话 · {name}',
+  'chat.conv.noMatch': '没有匹配的会话',
+  'chat.conv.closeSearch': '退出筛选',
+  'chat.conv.searchPlaceholder': '会话名、备注或拼音',
+  'chat.conv.search': '筛选当前列表',
   'chat.conv.editAlias': '修改备注名',
   'chat.conv.setAlias': '设置备注名',
   'chat.conv.unfavorite': '取消收藏',
@@ -692,13 +697,15 @@ export const zhChat = {
   'chat.conv.emptyFiltered': '还没有{filter}',
 
   // ChatArea
+  'chat.area.startConversation': '新建对话',
+  'chat.area.findConversation': '查找会话',
   'chat.area.autoHostingFailed': '自动开启 AI 托管失败',
   'chat.area.localModeTitle': '当前处于本地使用模式',
   'chat.area.localModeDesc': '尚未登录 Rocket.Chat 服务器；AI 管家、统一看板、隔离 Git Worktree 子代理、待办与日历均已就绪，数据保存在本机。',
   'chat.area.openButler': '打开 AI 管家',
   'chat.area.openTodos': '打开统一看板 / 待办',
   'chat.area.connectRc': '连接 Rocket.Chat',
-  'chat.area.emptySelect': '选择一个会话，开始高效沟通',
+  'chat.area.emptySelect': '开始一段对话',
   'chat.area.emptyTipPrefix': '提示：',
   'chat.area.emptyTipSuffix': '快速切换会话',
   'chat.area.agent.running': '正在工作',
@@ -717,6 +724,7 @@ export const zhChat = {
   'chat.area.openAiControlAria': '打开 AI 托管控制面',
   'chat.area.openAiControlTooltip': '打开共享 AI 托管 · {status}{env} · 由 @{username} 托管',
   'chat.area.typing': '{names} 正在输入…',
+  'chat.area.backToList': '返回会话列表',
   'chat.area.backToParent': '回到主会话',
   'chat.area.fromParent': '来自 {name}',
   'chat.area.parentFallback': '主会话',
@@ -741,6 +749,10 @@ export const zhChat = {
   'chat.area.dropFilesHint': '松开即可发送文件',
 
   // Composer
+  'chat.composer.lineBreak': 'Alt + Enter 换行',
+  'chat.composer.ctrlEnterSend': 'Ctrl + Enter 发送',
+  'chat.composer.inputLabel': '输入消息',
+  'chat.composer.tools': '更多消息工具',
   'chat.composer.notifyAll': '通知所有人',
   'chat.composer.notifyHere': '通知在线成员',
   'chat.composer.stickerCollisionFallback': '服务器里已有同名表情，已回退为图片附件发送。',
@@ -805,6 +817,7 @@ export const zhChat = {
   'chat.messageList.batchDeleteTooltip': '批量删除自己的消息',
   'chat.messageList.loadingOlder': '正在加载更早的消息…',
   'chat.messageList.scrollForOlder': '向上滚动加载更早的消息',
+  'chat.messageList.navigation': '聊天记录。按上下方向键浏览消息，按 Enter 打开操作菜单。',
   'chat.messageList.empty': '暂无消息，来说点什么吧',
   'chat.messageList.unreadDivider': '以下为新消息',
   'chat.messageList.backToLatest': '返回最新消息',
@@ -812,6 +825,7 @@ export const zhChat = {
   'chat.messageList.newMessagesOne': '{count} 条新消息',
   'chat.messageList.newMessagesOther': '{count} 条新消息',
 
+  'chat.message.actions': '消息操作',
   'chat.message.clickToLoad': '点击加载',
   'chat.message.imageLoadFailed': '[图片加载失败：{name}]',
   'chat.message.downloadCanceled': '已取消下载',

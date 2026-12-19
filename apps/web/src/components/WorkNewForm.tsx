@@ -48,8 +48,14 @@ export default function WorkNewForm({
       aria-label={t('agent.kanban.newFormAria')}
       className="work-control-new"
       onKeyDown={(event) => {
-        if (event.key === 'Enter' && (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229)) {
+        if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) {
+          if (event.key === 'Enter') event.preventDefault();
+          return;
+        }
+        if (event.key === 'Escape' && !event.defaultPrevented) {
           event.preventDefault();
+          event.stopPropagation();
+          onClose();
         }
       }}
       onSubmit={(event) => {
@@ -71,6 +77,7 @@ export default function WorkNewForm({
       <label className="work-control-field">
         {t('agent.kanban.goalFieldLabel')}
         <textarea
+          autoFocus
           required
           value={goal}
           onChange={(event) => onChangeGoal(event.target.value)}

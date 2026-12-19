@@ -39,6 +39,7 @@ export default function WorkSessionImport({ onSelectWork, onClose, scanning = fa
   close.current = onClose;
   const [provider, setProvider] = useState('all');
   const [project, setProject] = useState('all');
+  const list = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState('');
   const [allTime, setAllTime] = useState(false);
   const [page, setPage] = useState(0);
@@ -70,6 +71,9 @@ export default function WorkSessionImport({ onSelectWork, onClose, scanning = fa
   const visible = filtered.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE);
   const totals = Object.values(results).reduce((counts, result) => ({ ...counts, [result.state]: counts[result.state] + 1 }), { added: 0, existing: 0, failed: 0 });
 
+  useEffect(() => {
+    if (list.current) list.current.scrollTop = 0;
+  }, [provider, project, query, allTime, currentPage]);
   useEffect(() => { setPage(0); setSelected(new Set()); }, [provider, project, query, allTime]);
   useEffect(() => {
     if (owner.current !== accountScope) {
@@ -113,30 +117,37 @@ export default function WorkSessionImport({ onSelectWork, onClose, scanning = fa
     finally { if (request === generation.current) setRefreshing(false); }
   };
 
-  return <section aria-label={t('agent.sessionImport.sectionLabel')} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-line bg-surface-1 p-3 sm:p-4">
+  return <section aria-label={t('agent.sessionImport.sectionLabel')}
+    className="mx-auto flex min-h-0 w-full min-w-0 max-w-5xl flex-1 flex-col overflow-hidden"
+    onKeyDown={event => {
+      if (event.key !== 'Escape' || preview || busy || event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+    }}>
     <div className="flex shrink-0 items-start gap-3">
       <h2 className="min-w-0 flex-1 font-semibold text-ink">{t('agent.sessionImport.title')}</h2>
-      <button type="button" aria-label={t('agent.sessionImport.closeLabel')} onClick={onClose} className="rounded p-1.5 text-ink-3 hover:bg-surface-3"><X size={18} /></button>
+      <button type="button" aria-label={t('agent.sessionImport.closeLabel')} onClick={onClose} className="rounded-lg p-1.5 text-ink-3 transition-colors hover:bg-fill-hover hover:text-ink"><X size={18} /></button>
     </div>
     <details className="mt-2 shrink-0 text-xs leading-relaxed text-ink-3"><summary className="cursor-pointer">{t('agent.sessionImport.scopeSummary')}</summary><p className="mt-1">{t('agent.sessionImport.scopeDetail')}</p></details>
     {scanning && <p role="status" className="mt-2 shrink-0 text-sm text-ink-2">{t('agent.sessionImport.scanningStatus', { count: available.length })}</p>}
     <div className="mt-3 flex shrink-0 flex-wrap gap-2">
-      <input aria-label={t('agent.sessionImport.searchLabel')} value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t('agent.sessionImport.searchPlaceholder')} className="min-w-40 flex-1 rounded border border-line bg-surface-2 px-2 py-1.5 text-sm text-ink" />
-      <select aria-label={t('agent.sessionImport.sourceLabel')} value={provider} onChange={(event) => setProvider(event.target.value)} className="max-w-full rounded border border-line bg-surface-2 px-2 py-1.5 text-sm text-ink"><option value="all">{t('agent.sessionImport.allSources')}</option>{providers.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select>
-      <select aria-label={t('agent.sessionImport.projectLabel')} value={project} onChange={(event) => setProject(event.target.value)} className="max-w-full rounded border border-line bg-surface-2 px-2 py-1.5 text-sm text-ink"><option value="all">{t('agent.sessionImport.allProjects')}</option>{projects.map((path) => <option key={path} value={path}>{path}</option>)}</select>
-      <select aria-label={t('agent.sessionImport.rangeLabel')} value={allTime ? 'all' : 'recent'} onChange={(event) => setAllTime(event.target.value === 'all')} className="rounded border border-line bg-surface-2 px-2 py-1.5 text-sm text-ink"><option value="recent">{t('agent.sessionImport.recent7Days')}</option><option value="all">{t('agent.sessionImport.allTime')}</option></select>
-      <button type="button" disabled={busy || refreshing || scanning} onClick={() => void refresh()} className="inline-flex items-center gap-1 rounded border border-line px-2 py-1.5 text-sm text-ink-2 disabled:opacity-50"><RefreshCw size={14} />{refreshing || scanning ? t('agent.sessionImport.refreshingBtn') : t('agent.sessionImport.refreshListBtn')}</button>
-      <button type="button" disabled={busy} aria-pressed={batchMode} onClick={() => { setBatchMode((value) => !value); setSelected(new Set()); }} className="rounded px-2 py-1.5 text-xs text-ink-3 hover:text-primary disabled:opacity-50">{batchMode ? t('agent.sessionImport.endBatchBtn') : t('agent.sessionImport.batchBtn')}</button>
+      <input autoFocus aria-label={t('agent.sessionImport.searchLabel')} value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t('agent.sessionImport.searchPlaceholder')} className="min-w-40 flex-1 rounded-lg border border-line bg-surface-2 px-2.5 py-1.5 text-xs text-ink" />
+      <select aria-label={t('agent.sessionImport.sourceLabel')} value={provider} onChange={(event) => setProvider(event.target.value)} className="max-w-full rounded-lg border border-line bg-surface-2 px-2.5 py-1.5 text-xs text-ink"><option value="all">{t('agent.sessionImport.allSources')}</option>{providers.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select>
+      <select aria-label={t('agent.sessionImport.projectLabel')} value={project} onChange={(event) => setProject(event.target.value)} className="max-w-full rounded-lg border border-line bg-surface-2 px-2.5 py-1.5 text-xs text-ink"><option value="all">{t('agent.sessionImport.allProjects')}</option>{projects.map((path) => <option key={path} value={path}>{path}</option>)}</select>
+      <select aria-label={t('agent.sessionImport.rangeLabel')} value={allTime ? 'all' : 'recent'} onChange={(event) => setAllTime(event.target.value === 'all')} className="rounded-lg border border-line bg-surface-2 px-2.5 py-1.5 text-xs text-ink"><option value="recent">{t('agent.sessionImport.recent7Days')}</option><option value="all">{t('agent.sessionImport.allTime')}</option></select>
+      <button type="button" disabled={busy || refreshing || scanning} onClick={() => void refresh()} className="work-first-secondary-button disabled:opacity-50"><RefreshCw size={14} className={refreshing || scanning ? 'animate-spin motion-reduce:animate-none' : ''} aria-hidden="true" />{refreshing || scanning ? t('agent.sessionImport.refreshingBtn') : t('agent.sessionImport.refreshListBtn')}</button>
+      <button type="button" disabled={busy} aria-pressed={batchMode} onClick={() => { setBatchMode((value) => !value); setSelected(new Set()); }} className="work-first-view-button aria-pressed:bg-fill-active disabled:opacity-50">{batchMode ? t('agent.sessionImport.endBatchBtn') : t('agent.sessionImport.batchBtn')}</button>
     </div>
     {(scanError === undefined ? error : scanError) && <p role="alert" className="mt-2 shrink-0 text-sm text-danger">{t('agent.sessionImport.scanFailed', { error: (scanError === undefined ? error : scanError) ?? '' })}</p>}
     <div className="mt-3 flex shrink-0 flex-wrap items-center gap-2 border-b border-line pb-3">
       <span className="mr-auto text-xs text-ink-3">{t('agent.sessionImport.scopeCount', { filtered: filtered.length, available: available.length })}</span>
       {batchMode && <button type="button" disabled={busy || refreshing || scanning || !(selected.size || filtered.length)}
         onClick={() => void importSessions(selected.size ? [...selected] : filtered.map((session) => session.id))}
-        className="rounded bg-primary px-3 py-1.5 text-sm text-white disabled:opacity-50">{busy ? t('agent.sessionImport.addingBtn') : selected.size ? t('agent.sessionImport.addSelectedBtn', { count: selected.size }) : t('agent.sessionImport.addRangeBtn', { count: filtered.length })}</button>}
+        className="work-first-primary-button">{busy ? t('agent.sessionImport.addingBtn') : selected.size ? t('agent.sessionImport.addSelectedBtn', { count: selected.size }) : t('agent.sessionImport.addRangeBtn', { count: filtered.length })}</button>}
     </div>
     {!!Object.keys(results).length && <p role="status" className="mt-3 shrink-0 text-sm text-ink-2">{t('agent.sessionImport.batchResult', { added: totals.added, existing: totals.existing, failed: totals.failed, failedSuffix: totals.failed > 0 ? t('agent.sessionImport.batchResultFailedSuffix') : '' })}</p>}
-    <div className="min-h-0 flex-1 overflow-y-auto">
+    <div ref={list} className="min-h-0 flex-1 overflow-y-auto">
       {!visible.length && !scanning && <p className="py-6 text-center text-sm text-ink-3">{available.length ? t('agent.sessionImport.emptyFiltered') : t('agent.sessionImport.emptyNoSessions')}</p>}
       {visible.map((session) => {
         const meta = parseWorkSessionProviderMeta(session); const result = results[session.id];
@@ -144,12 +155,12 @@ export default function WorkSessionImport({ onSelectWork, onClose, scanning = fa
         const hint = resumeHint(session, meta.provider);
         const historyFirst = !boundCard && !hint && session.controlMode !== 'controllable';
         const workAction = <button type="button" disabled={busy || refreshing} onClick={() => void importSessions([session.id], !historyFirst)}
-          className={historyFirst ? 'text-ink-2 hover:text-primary hover:underline disabled:opacity-50' : 'rounded bg-primary px-3 py-1.5 text-white disabled:opacity-50'}>
+          className={historyFirst ? 'work-first-view-button disabled:opacity-50' : 'work-first-secondary-button disabled:opacity-50'}>
           {openingId === session.id ? t('agent.sessionImport.openingBtn') : historyFirst ? t('agent.sessionImport.addMyWorkBtn') : boundCard || !hint ? t('agent.sessionImport.openWorkBtn') : t('agent.sessionImport.prepareHandoffBtn')}
         </button>;
         const historyAction = <button type="button" onClick={() => setPreview(session)}
-          className={historyFirst ? 'rounded bg-primary px-3 py-1.5 text-white' : 'text-ink-2 hover:text-primary hover:underline'}>{t('agent.sessionImport.viewHistoryBtn')}</button>;
-        return <article key={session.id} data-session-id={session.id} className="flex min-w-0 gap-3 border-b border-line py-3 last:border-b-0">
+          className={historyFirst ? 'work-first-secondary-button' : 'work-first-view-button'}>{t('agent.sessionImport.viewHistoryBtn')}</button>;
+        return <article key={session.id} data-session-id={session.id} className="flex min-w-0 gap-3 border-b border-line-soft px-2 py-3 transition-colors last:border-b-0 focus-within:bg-fill-hover hover:bg-fill-hover">
           {batchMode && <input type="checkbox" aria-label={t('agent.sessionImport.selectSessionAria', { label: session.title || session.nativeSessionId })} checked={selected.has(session.id)} disabled={busy} className="mt-1 shrink-0 self-start" onChange={(event) => setSelected((previous) => {
             const next = new Set(previous); if (event.target.checked) next.add(session.id); else next.delete(session.id); return next;
           })} />}
@@ -160,15 +171,15 @@ export default function WorkSessionImport({ onSelectWork, onClose, scanning = fa
             <p className="mt-1 text-xs text-ink-3">{t('agent.sessionImport.metaLine', { time: formatDateTime(session.updatedAt, undefined, locale), status: session.runtimeStatus === 'running' ? t('agent.sessionImport.statusRunning') : session.runtimeStatus === 'unknown' ? t('agent.sessionImport.statusUnknown') : t('agent.sessionImport.statusHistory'), boundSuffix: boundCard ? t('agent.sessionImport.addedToWorkbench') : '' })}</p>
             {hint && <p className="mt-1 text-sm text-ink-2">{hint}</p>}
             {result?.state === 'failed' && <p role="alert" className="mt-1 break-words text-xs text-danger">{t('agent.sessionImport.addFailed', { message: result.message ?? '' })}</p>}
-            <div className="mt-2 flex flex-wrap items-center gap-3 text-sm">{historyFirst ? <>{historyAction}{workAction}</> : <>{workAction}{historyAction}</>}</div>
+            <div className="mt-2 flex flex-wrap items-center gap-1.5 text-sm">{historyFirst ? <>{historyAction}{workAction}</> : <>{workAction}{historyAction}</>}</div>
           </div>
         </article>;
       })}
     </div>
     {pages > 1 && <div className="mt-3 flex shrink-0 items-center justify-between gap-2 text-xs text-ink-3">
-      <button type="button" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)} className="rounded border border-line px-2 py-1 disabled:opacity-40">{t('agent.sessionImport.prevPage')}</button>
+      <button type="button" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)} className="work-first-secondary-button disabled:opacity-40">{t('agent.sessionImport.prevPage')}</button>
       <span>{t('agent.sessionImport.pageInfo', { page: currentPage + 1, pages, pageSize: PAGE_SIZE })}</span>
-      <button type="button" disabled={currentPage >= pages - 1} onClick={() => setPage(currentPage + 1)} className="rounded border border-line px-2 py-1 disabled:opacity-40">{t('agent.sessionImport.nextPage')}</button>
+      <button type="button" disabled={currentPage >= pages - 1} onClick={() => setPage(currentPage + 1)} className="work-first-secondary-button disabled:opacity-40">{t('agent.sessionImport.nextPage')}</button>
     </div>}
     {preview && <WorkSessionHistoryPreview key={preview.id} session={preview} onClose={() => setPreview(null)} />}
   </section>;

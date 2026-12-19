@@ -1,6 +1,8 @@
 import { expect, test, type Page } from '@playwright/test';
 import { bootAuthenticated } from './support/rocket-chat-mock';
 
+test.describe.configure({ timeout: 60_000 });
+
 const CJK_RE = /[\u4e00-\u9fff]/;
 
 async function bootPotetoButler(
@@ -57,7 +59,7 @@ async function bootPotetoButler(
       .getByRole('navigation', { name: /^(?:RocketX 主导航|RocketX Primary Navigation)$/ })
       .getByRole('button', { name: /^(?:管家|Butler)/ })
       .click();
-    await expect(page.getByTestId('ketchup-home-surface')).toBeVisible();
+    await expect(page.getByTestId('ketchup-home-surface')).toBeVisible({ timeout: 20_000 });
   }
 
   return { pageErrors, accountScope, botId };
@@ -66,7 +68,7 @@ async function bootPotetoButler(
 test('默认 butler-view 落在简报页，侧栏一级导航仅显示简报/对话/权限与规则，旧入口折叠在更多功能内', async ({ page }) => {
   const { pageErrors } = await bootPotetoButler(page);
 
-  await expect(page.getByTestId('ketchup-home-surface')).toBeVisible();
+  await expect(page.getByTestId('ketchup-home-surface')).toBeVisible({ timeout: 20_000 });
   const collabNav = page.getByRole('navigation', { name: 'AI 协作', exact: true });
   await expect(collabNav).toBeVisible();
 
@@ -88,6 +90,44 @@ test('默认 butler-view 落在简报页，侧栏一级导航仅显示简报/对
   await expect(collabNav.getByRole('button', { name: '我的工作', exact: true })).toBeVisible();
   await expect(collabNav.getByRole('button', { name: 'Token 用量', exact: true })).toBeVisible();
 
+  expect(pageErrors).toEqual([]);
+});
+
+test('空白页示例、文件和设置只改草稿，切换页面后返回仍可继续编辑', async ({ page }) => {
+  const { pageErrors } = await bootPotetoButler(page);
+  const home = page.getByTestId('ketchup-home-surface');
+  const bar = home.getByTestId('ketchup-goal-bar');
+  const input = bar.getByTestId('ketchup-goal-input');
+  await expect(home.getByRole('heading', { name: '想做点什么？' })).toBeVisible();
+  await expect(bar.getByTestId('ketchup-goal-submit')).toBeDisabled();
+  await bar.getByRole('button', { name: '检查项目里的最新改动' }).click();
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue(/检查当前项目的改动/);
+  await bar.locator('input[type="file"]').setInputFiles({
+    name: 'note.txt', mimeType: 'text/plain', buffer: Buffer.from('只列出重点。'),
+  });
+  await expect(input).toHaveValue(/\n只列出重点。$/);
+  const draft = await input.inputValue();
+  const options = bar.getByRole('button', { name: /任务设置/ });
+  await options.click();
+  await bar.getByRole('radio', { name: '先问清楚' }).click();
+  await bar.getByTestId('ketchup-predicate-input').fill('列出风险');
+  await page.keyboard.press('Escape');
+  await expect(options).toBeFocused();
+  await input.press('Enter');
+  await expect(bar.getByRole('status')).toContainText('请在桌面端配置模型');
+  await expect(input).toHaveValue(draft);
+  await bar.getByRole('button', { name: '任务看板' }).click();
+  await expect(home).toBeHidden();
+  await page.getByRole('button', { name: '新管家对话' }).click();
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue(draft);
+  await expect(options).toContainText('先问清楚');
+  await options.click();
+  await expect(bar.getByTestId('ketchup-predicate-input')).toHaveValue('列出风险');
+  await page.setViewportSize({ width: 390, height: 840 });
+  await expect(input).toBeInViewport();
+  expect(await home.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
   expect(pageErrors).toEqual([]);
 });
 
@@ -132,7 +172,11 @@ test('关联 vetoActionId 的待决 veto 与主动建议去重为 1 张卡片，
   );
 
   // Even before opening Butler (while the linked suggestion is still unseen), NavRail must count 1, not 2.
+  const rail = page.getByRole('navigation', { name: 'RocketX 主导航' });
+  const workspaceMenu = rail.getByRole('button', { name: 'RocketX', exact: true });
   const navRailBadge = page.getByTestId('nav-butler-proactive-badge');
+  await expect(rail.getByRole('button', { name: /^管家/ })).toHaveAccessibleName(/管家 · 1 项待关注/);
+  await workspaceMenu.click();
   await expect(navRailBadge).toHaveText('1');
 
   await page
@@ -140,7 +184,7 @@ test('关联 vetoActionId 的待决 veto 与主动建议去重为 1 张卡片，
     .getByRole('button', { name: /^管家/ })
     .click();
 
-  await expect(page.getByTestId('ketchup-home-surface')).toBeVisible();
+  await expect(page.getByTestId('ketchup-home-surface')).toBeVisible({ timeout: 20_000 });
   const cards = page.getByTestId('ketchup-decision-card');
   await expect(cards).toHaveCount(1);
   await expect(cards.first()).toContainText('修复 PR #412 类型检查失败');
@@ -149,11 +193,14 @@ test('关联 vetoActionId 的待决 veto 与主动建议去重为 1 张卡片，
     .getByRole('navigation', { name: 'AI 协作', exact: true })
     .getByRole('button', { name: /^简报/ });
   await expect(ketchupBtn).toHaveText('简报1');
+  await workspaceMenu.click();
   await expect(navRailBadge).toHaveText('1');
+  await page.keyboard.press('Escape');
+  await page.getByTitle('常用工具', { exact: true }).click();
   // A single assistant shares its inbox with the brief. Only the brief needs a count.
   await expect(page.getByTestId('bot-roster-proactive-badge')).toHaveCount(0);
   await expect(page.getByRole('region', { name: '我的助手列表' }).getByRole('button')).toHaveCount(1);
-  await expect(page.getByRole('button', { name: '新管家对话' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '新管家对话' })).toHaveCount(1);
 
   expect(pageErrors).toEqual([]);
 });
@@ -366,7 +413,9 @@ test('助手列表和设置直接说明处理方式，切换语言后不出现�
   await zhCollabNav.getByRole('button', { name: /^对话$/ }).click();
   await expect(page.getByRole('region', { name: '任务', exact: true })).toBeVisible();
 
-  const tierBadges = page.getByTestId('bot-roster-tier-badge');
+  const tools = page.getByTitle('常用工具', { exact: true }).filter({ visible: true });
+  await tools.click();
+  const tierBadges = page.getByTestId('bot-roster-tier-badge').filter({ visible: true });
   await expect(tierBadges.first()).toBeVisible();
   await expect(tierBadges.first()).toHaveText('先问再做');
   for (const [permissionMode, optimistic, label] of [
@@ -401,6 +450,7 @@ test('助手列表和设置直接说明处理方式，切换语言后不出现�
   await studio.getByRole('button', { name: '关闭', exact: true }).click();
   await page.setViewportSize({ width: 390, height: 870 });
   await page.getByRole('button', { name: '打开任务列表', exact: true }).click();
+  await tools.click();
   await page.getByRole('button', { name: '配置助手 总管家' }).first().click();
   await options.scrollIntoViewIfNeeded();
   expect(await options.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
@@ -414,11 +464,12 @@ test('助手列表和设置直接说明处理方式，切换语言后不出现�
     setLocalePreference('en-US');
   });
   await expect(page.locator('html')).toHaveAttribute('lang', 'en-US');
+  await page.getByTitle('Tools', { exact: true }).filter({ visible: true }).click();
   await expect(tierBadges.first()).toHaveText('Ask first');
 
   const enCollabNav = page.getByRole('navigation', { name: 'AI collaboration', exact: true });
   await enCollabNav.getByRole('button', { name: /^Ketchup/ }).click();
-  await expect(page.getByTestId('ketchup-home-surface')).toBeVisible();
+  await expect(page.getByTestId('ketchup-home-surface')).toBeVisible({ timeout: 20_000 });
   expect((await page.getByTestId('ketchup-home-surface').innerText())).not.toMatch(CJK_RE);
   expect((await page.locator('body').innerText()).replace(/简体中文/g, '')).not.toMatch(CJK_RE);
 

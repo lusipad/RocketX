@@ -510,12 +510,12 @@ export default function MessageList({
     <div className="relative flex min-h-0 flex-1 flex-col">
       {/* 多选操作栏（issue #16 合并转发） */}
       {selectMode && (
-        <div className="flex shrink-0 items-center justify-between border-b border-line bg-fill-1 px-4 py-2">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-fill-2 px-4 py-2">
           <span className="text-sm text-ink-2">
             {tp(selectedMessages.length, 'chat.messageList.selectedOne', 'chat.messageList.selectedOther')}
             <span className="ml-2 text-xs text-ink-3">{t('chat.messageList.escCancel')}</span>
           </span>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               onClick={() => void copySelected().catch((err) => toast.error(err, t('chat.common.copyFailed')))}
               disabled={selectedMessages.length === 0}
@@ -621,6 +621,9 @@ export default function MessageList({
       <div
         ref={scrollRef}
         data-testid="message-scroll"
+        role="region"
+        aria-label={t('chat.messageList.navigation')}
+        tabIndex={0}
         onScroll={onScroll}
         onWheel={markUserScrollIntent}
         onPointerDown={(event) => {
@@ -635,6 +638,35 @@ export default function MessageList({
           userScrollIntent.current = false;
         }}
         onKeyDown={(event) => {
+          if (event.defaultPrevented || event.nativeEvent.isComposing) return;
+          const viewport = event.currentTarget;
+          const target = event.target;
+          // 只接管滚动区和消息行本身的按键，保留链接、编辑器和弹层的键盘行为。
+          if (!event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+              target instanceof HTMLElement && (target === viewport || target.matches('[data-chat-message]'))) {
+            if (event.key === 'Escape' && target !== viewport) {
+              event.preventDefault();
+              event.stopPropagation();
+              viewport.focus({ preventScroll: true });
+              return;
+            }
+            if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+              const rows = [...viewport.querySelectorAll<HTMLElement>('[data-chat-message]')];
+              if (event.key === 'ArrowUp') rows.reverse();
+              const bounds = viewport.getBoundingClientRect();
+              const next = target === viewport ? rows.find((row) => {
+                const rect = row.getBoundingClientRect();
+                return rect.bottom > bounds.top && rect.top < bounds.bottom;
+              }) : rows[rows.indexOf(target) + 1];
+              if (next) {
+                event.preventDefault();
+                markUserScrollIntent();
+                next.focus({ preventScroll: true });
+                next.scrollIntoView({ block: 'nearest' });
+                return;
+              }
+            }
+          }
           if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) {
             markUserScrollIntent();
           }
@@ -642,9 +674,9 @@ export default function MessageList({
         onKeyUp={() => {
           userScrollIntent.current = false;
         }}
-        className="min-h-0 flex-1 overflow-y-auto px-6 py-4 [overflow-anchor:none]"
+        className="chat-transcript min-h-0 flex-1 overflow-y-auto py-3 [overflow-anchor:none]"
       >
-        <div>
+        <div className="chat-log">
           {hasMore && (
             <div className="py-2 text-center text-xs text-ink-3">
               {loadingOlder ? t('chat.messageList.loadingOlder') : t('chat.messageList.scrollForOlder')}
@@ -675,10 +707,10 @@ export default function MessageList({
             ) : null;
 
             const divider = newDay ? (
-              <div className="my-4 flex items-center gap-3">
-                <div className="h-px flex-1 bg-line" />
-                <span className="text-xs text-ink-3">{fmtDayDivider(ms)}</span>
-                <div className="h-px flex-1 bg-line" />
+              <div className="my-4 flex items-center gap-4">
+                <div className="h-px flex-1 bg-line-soft" />
+                <span className="text-xs font-medium text-ink-3">{fmtDayDivider(ms)}</span>
+                <div className="h-px flex-1 bg-line-soft" />
               </div>
             ) : null;
 
@@ -750,7 +782,7 @@ export default function MessageList({
       {(showJump || context) && (
         <button
           onClick={() => context ? scrollToLatest() : scrollToBottom(true)}
-          className={`absolute bottom-4 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-line bg-surface-4 shadow-[0_2px_10px_rgba(0,0,0,0.15)] transition hover:border-primary ${
+          className={`absolute bottom-4 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-line bg-panel shadow-card transition hover:border-line-hover hover:text-ink ${
             context || newCount > 0 ? 'h-8 px-3 text-primary' : 'h-9 w-9 justify-center text-ink-2'
           }`}
           title={context ? t('chat.messageList.backToLatest') : t('chat.messageList.scrollToBottom')}

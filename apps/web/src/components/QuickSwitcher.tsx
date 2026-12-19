@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode, type UIEvent } from 'react';
 import { tsMs, type RcMessage, type RcRoom, type RcUser } from '@rcx/rc-client';
-import { BriefcaseBusiness, CalendarDays, FileText, Hash, ListTodo, Search, SlidersHorizontal, Sparkles } from 'lucide-react';
+import { BriefcaseBusiness, CalendarDays, FileText, Hash, ListTodo, Search, Settings, SlidersHorizontal, Sparkles, X } from 'lucide-react';
 import { useI18n, type MessageKey } from '../i18n';
 import { buildConversations, useChat } from '../stores/chat';
 import { useAuth } from '../stores/auth';
@@ -128,6 +128,9 @@ export default function QuickSwitcher({
   const [messageSettledKeyword, setMessageSettledKeyword] = useState('');
   const [contactSettledKeyword, setContactSettledKeyword] = useState('');
   const [messageSearchAllKeyword, setMessageSearchAllKeyword] = useState('');
+  const resultsRef = useRef<HTMLDivElement>(null);
+  const senderRef = useRef<HTMLInputElement>(null);
+  const tabsRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const searchProviderRef = useRef<Promise<unknown> | null>(null);
@@ -246,7 +249,11 @@ export default function QuickSwitcher({
 
   useEffect(() => inputRef.current?.focus(), [tab]);
   useEffect(() => { tabRef.current = tab; }, [tab]);
-  useEffect(() => setIndex(0), [keyword, tab]);
+  useEffect(() => {
+    setIndex(0);
+    resultsRef.current?.scrollTo({ top: 0 });
+    tabsRef.current?.querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [keyword, tab, senderFilter, timeFilter, fileTypeFilter]);
   useEffect(() => {
     if (!shouldLoadContactRoster) return;
     let cancelled = false;
@@ -676,6 +683,22 @@ export default function QuickSwitcher({
         action: () => pickConv(conversation.rid),
       }));
 
+  // A new local workspace can have no conversations. Give it useful destinations
+  // without displacing recent chats or the next unread command.
+  if (!keyword.trim() && !overviewItems.length && !commandCenter) {
+    const destinations = [
+      { id: 'todos', title: t('nav.module.todos'), Icon: ListTodo },
+      { id: 'calendar', title: t('nav.module.calendar'), Icon: CalendarDays },
+      { id: 'settings', title: t('nav.rail.settings'), Icon: Settings },
+    ];
+    for (const { id, title, Icon } of destinations) {
+      overviewItems.push({
+        section: 'work', key: id, title, icon: <Icon size={17} />,
+        detail: '', action: () => { setModule(id); onClose(); },
+      });
+    }
+  }
+
   /** 统一的键盘导航：所有 tab 都能用方向键 + Enter */
   const currentItems: (() => void)[] =
     tab === 'all'
@@ -693,6 +716,18 @@ export default function QuickSwitcher({
                 ]
               : workResults.map((result) => () => pickWork(result));
 
+  useEffect(() => {
+    if (index >= currentItems.length && index !== 0) setIndex(0);
+  }, [currentItems.length, index]);
+
+  const moveSelection = (delta: number) => {
+    const n = currentItems.length;
+    if (n === 0) return;
+    const next = (index + delta + n) % n;
+    setIndex(next);
+    resultsRef.current?.querySelector(`[data-result="${next}"]`)?.scrollIntoView({ block: 'nearest' });
+  };
+
   function roomName(rid: string): string {
     return subscriptions[rid]?.fname || subscriptions[rid]?.name || rooms[rid]?.fname || rooms[rid]?.name || t('nav.search.roomFallback');
   }
@@ -709,7 +744,7 @@ export default function QuickSwitcher({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex justify-center bg-black/30 pt-[12vh]"
+      className="rx-dialog-scrim fixed inset-0 z-50 flex justify-center pt-[10dvh]"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -720,30 +755,34 @@ export default function QuickSwitcher({
         aria-modal="true"
         aria-label={commandCenter ? t('nav.search.commandCenterAria') : t('nav.search.globalSearchAria')}
         tabIndex={-1}
-        className="flex h-fit max-h-[70vh] w-[540px] flex-col overflow-hidden rounded-xl bg-surface-4 shadow-2xl"
+        className="rx-search flex h-fit flex-col overflow-hidden rounded-2xl border border-line bg-panel shadow-pop"
       >
-        <div className="flex h-12 shrink-0 items-center gap-2.5 border-b border-line px-4">
-          <Search size={16} className="text-ink-3" />
+        <div className="flex h-14 shrink-0 items-center gap-3 px-4">
+          <Search size={19} className="shrink-0 text-ink-2" />
           <input
             ref={inputRef}
+            data-cycle-tabs
+            aria-label={t('nav.search.globalSearchAria')}
             value={keyword}
             onChange={(e) => {
               setKeyword(e.target.value);
               setMessageSearchAllKeyword('');
             }}
             onKeyDown={(e) => {
-              const n = currentItems.length;
-              if (e.key === 'ArrowDown') {
+              if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+              if (e.altKey && e.key === 'ArrowDown') {
                 e.preventDefault();
-                setIndex((i) => (n ? (i + 1) % n : 0));
+                setFiltersOpen(true);
+                requestAnimationFrame(() => senderRef.current?.focus());
+              } else if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                moveSelection(1);
               } else if (e.key === 'ArrowUp') {
                 e.preventDefault();
-                setIndex((i) => (n ? (i - 1 + n) % n : 0));
+                moveSelection(-1);
               } else if (e.key === 'Enter') {
                 e.preventDefault();
                 currentItems[index]?.();
-              } else if (e.key === 'Escape') {
-                onClose();
               } else if (e.key === 'Tab') {
                 e.preventDefault();
                 const order = QUICK_SEARCH_TABS;
@@ -756,8 +795,15 @@ export default function QuickSwitcher({
                 ? t('nav.search.commandCenterPlaceholder')
                 : t('nav.search.globalSearchPlaceholder')
             }
-            className="w-full bg-transparent text-sm outline-none placeholder:text-ink-3"
+            className="min-w-0 flex-1 text-ellipsis bg-transparent text-base outline-none placeholder:text-ink-3"
           />
+          {keyword.length > 0 && (
+            <button type="button" aria-label={t('nav.search.clearQuery')}
+              onClick={() => { setKeyword(''); setMessageSearchAllKeyword(''); inputRef.current?.focus(); }}
+              className="flex size-6 shrink-0 items-center justify-center rounded-full bg-fill-2 text-ink-2 hover:bg-fill-active">
+              <X size={14} />
+            </button>
+          )}
           {!!keyword.trim() && runtimeFeatures().butler && (
             <button
               title={t('nav.search.createButlerTaskTitle')}
@@ -767,42 +813,51 @@ export default function QuickSwitcher({
               <Sparkles size={14} />{t('nav.search.createButlerTask')}
             </button>
           )}
-          <kbd className="rounded border border-line px-1.5 py-0.5 text-2xs text-ink-3">Esc</kbd>
+          <button type="button" onClick={onClose} aria-label={t('common.close')} className="rounded-md border border-line px-1.5 py-0.5 text-ink-3 hover:bg-fill-hover">
+            <kbd className="font-sans text-2xs">Esc</kbd>
+          </button>
         </div>
 
-        <div className="flex shrink-0 gap-1 border-b border-line px-3 py-1.5">
-          {QUICK_SEARCH_TABS.map((key) => (
-            <button
-              key={key}
-              onClick={() => setTab(key)}
-              className={`rounded-md px-2.5 py-1 text-xs transition ${
-                tab === key ? 'bg-primary-light font-medium text-primary' : 'text-ink-2 hover:bg-fill-hover'
-              }`}
-            >
-              {t(TAB_LABEL_KEYS[key])}
-              {!!keyword.trim() && !messageSearching && !contactSearching && (
-                <span className="ml-1 text-xs opacity-70">{searchCounts[key]}</span>
-              )}
-            </button>
-          ))}
+        <div className="flex shrink-0 gap-1 border-b border-line-soft px-3 pb-2">
+          <div ref={tabsRef} className="rx-search-tabs flex min-w-0 overflow-x-auto">
+            {QUICK_SEARCH_TABS.map((key) => (
+              <button
+                key={key}
+                aria-pressed={tab === key}
+                onClick={() => { setTab(key); inputRef.current?.focus(); }}
+                className={`rounded-md py-1 text-xs transition ${
+                  tab === key ? 'bg-fill-active font-medium text-ink' : 'text-ink-2 hover:bg-fill-hover'
+                }`}
+              >
+                {t(TAB_LABEL_KEYS[key])}
+                {!!keyword.trim() && !messageSearching && !contactSearching && (
+                  <span className="ml-1 text-xs opacity-70">{searchCounts[key]}</span>
+                )}
+              </button>
+            ))}
+          </div>
           <button
+            aria-expanded={filtersOpen}
+            aria-keyshortcuts="Alt+ArrowDown"
+            title={`${t('nav.search.filters')} (Alt+↓)`}
             onClick={() => setFiltersOpen((open) => !open)}
-            className={`ml-auto flex items-center gap-1 rounded-md px-2 py-1 text-xs transition ${
+            className={`rx-search-filter-toggle ml-auto flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs transition ${
               filtersOpen || activeFilterCount > 0
                 ? 'bg-primary-light font-medium text-primary'
                 : 'text-ink-2 hover:bg-fill-hover'
             }`}
           >
             <SlidersHorizontal size={14} />
-            {t('nav.search.filters')}{activeFilterCount > 0 ? ` ${activeFilterCount}` : ''}
+            <span>{t('nav.search.filters')}</span>{activeFilterCount > 0 ? ` ${activeFilterCount}` : ''}
           </button>
         </div>
 
         {filtersOpen && (
-          <div className="grid shrink-0 grid-cols-[1fr_auto_auto_auto] items-end gap-2 border-b border-line bg-fill-1/50 px-4 py-2.5">
+          <div className="rx-search-filters grid shrink-0 grid-cols-[1fr_auto_auto_auto] items-end gap-2 border-b border-line bg-fill-1/50 px-4 py-2.5">
             <label className="text-xs text-ink-3">
               {t('nav.search.filter.sender')}
               <input
+                ref={senderRef}
                 value={senderFilter}
                 onChange={(event) => setSenderFilter(event.target.value)}
                 placeholder={t('nav.search.filter.senderPlaceholder')}
@@ -873,7 +928,7 @@ export default function QuickSwitcher({
           </div>
         )}
 
-        <div className="min-h-40 flex-1 overflow-y-auto py-1" onScroll={handleResultsScroll}>
+        <div ref={resultsRef} className="rx-search-results min-h-36 flex-1 overflow-y-auto p-1.5" onScroll={handleResultsScroll}>
           {tab === 'all' && (
             <>
               {!keyword.trim() && commandCenter && (
@@ -919,9 +974,11 @@ export default function QuickSwitcher({
                         <button
                           key={item.key}
                           onClick={item.action}
-                          onMouseEnter={() => setIndex(idx)}
+                          data-result={idx}
+                          aria-current={idx === index}
+                          onMouseMove={() => { if (index !== idx) setIndex(idx); }}
                           className={`flex w-full items-center gap-3 px-4 py-2 text-left ${
-                            idx === index ? 'bg-primary-light' : 'hover:bg-fill-hover'
+                            idx === index ? 'bg-fill-active' : 'hover:bg-fill-hover'
                           }`}
                         >
                           {item.avatar ? (
@@ -971,9 +1028,11 @@ export default function QuickSwitcher({
               <button
                 key={c.rid}
                 onClick={() => pickConv(c.rid)}
-                onMouseEnter={() => setIndex(i)}
+                data-result={i}
+                aria-current={i === index}
+                onMouseMove={() => { if (index !== i) setIndex(i); }}
                 className={`flex w-full items-center gap-3 px-4 py-2 text-left ${
-                  i === index ? 'bg-primary-light' : ''
+                  i === index ? 'bg-fill-active' : ''
                 }`}
               >
                 <Avatar
@@ -1055,9 +1114,11 @@ export default function QuickSwitcher({
                 <button
                   key={m._id}
                   onClick={() => pickMessage(m)}
-                  onMouseEnter={() => setIndex(i)}
+                  data-result={i}
+                  aria-current={i === index}
+                  onMouseMove={() => { if (index !== i) setIndex(i); }}
                   className={`flex w-full items-start gap-3 px-4 py-2 text-left ${
-                    i === index ? 'bg-primary-light' : 'hover:bg-fill-hover'
+                    i === index ? 'bg-fill-active' : 'hover:bg-fill-hover'
                   }`}
                 >
                   <Avatar name={m.u.name || m.u.username} username={m.u.username} size={28} />
@@ -1119,9 +1180,11 @@ export default function QuickSwitcher({
                 <button
                   key={`${result.rid}:${result.file._id}`}
                   onClick={() => pickFile(result)}
-                  onMouseEnter={() => setIndex(i)}
+                  data-result={i}
+                  aria-current={i === index}
+                  onMouseMove={() => { if (index !== i) setIndex(i); }}
                   className={`flex w-full items-center gap-3 px-4 py-2 text-left ${
-                    i === index ? 'bg-primary-light' : 'hover:bg-fill-hover'
+                    i === index ? 'bg-fill-active' : 'hover:bg-fill-hover'
                   }`}
                 >
                   <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded bg-fill-1 text-ink-3">
@@ -1169,9 +1232,11 @@ export default function QuickSwitcher({
                 <button
                   key={u._id}
                   onClick={() => pickContact(u.username)}
-                  onMouseEnter={() => setIndex(i)}
+                  data-result={i}
+                  aria-current={i === index}
+                  onMouseMove={() => { if (index !== i) setIndex(i); }}
                   className={`flex w-full items-center gap-3 px-4 py-2 text-left ${
-                    i === index ? 'bg-primary-light' : 'hover:bg-fill-hover'
+                    i === index ? 'bg-fill-active' : 'hover:bg-fill-hover'
                   }`}
                 >
                   <Avatar name={shown} username={u.username} size={28} />
@@ -1189,9 +1254,11 @@ export default function QuickSwitcher({
                 <button
                   key={r._id}
                   onClick={() => void openSpotlightRoom(r)}
-                  onMouseEnter={() => setIndex(idx)}
+                  data-result={idx}
+                  aria-current={idx === index}
+                  onMouseMove={() => { if (index !== idx) setIndex(idx); }}
                   className={`flex w-full items-center gap-3 px-4 py-2 text-left ${
-                    idx === index ? 'bg-primary-light' : 'hover:bg-fill-hover'
+                    idx === index ? 'bg-fill-active' : 'hover:bg-fill-hover'
                   }`}
                 >
                   <Avatar name={r.fname || r.name || t('nav.search.channelFallback')} roomId={r._id} size={28} />
@@ -1240,9 +1307,11 @@ export default function QuickSwitcher({
                   <button
                     key={`${result.kind}:${result.item.id}`}
                     onClick={() => pickWork(result)}
-                    onMouseEnter={() => setIndex(i)}
+                    data-result={i}
+                    aria-current={i === index}
+                    onMouseMove={() => { if (index !== i) setIndex(i); }}
                     className={`flex w-full items-center gap-3 px-4 py-2 text-left ${
-                      i === index ? 'bg-primary-light' : 'hover:bg-fill-hover'
+                      i === index ? 'bg-fill-active' : 'hover:bg-fill-hover'
                     }`}
                   >
                     <span className="text-ink-3">{icon}</span>
@@ -1256,6 +1325,15 @@ export default function QuickSwitcher({
             </>
           )}
         </div>
+        <footer className="rx-search-help">
+          <span><kbd>↑ ↓</kbd>{t('nav.search.move')}</span>
+          <span><kbd>Enter</kbd>{t('nav.search.open')}</span>
+          <span><kbd>Tab</kbd>{t('nav.search.cycle')}</span>
+          <span><kbd>Alt ↓</kbd>{t('nav.search.filters')}</span>
+          <span className="ml-auto tabular-nums" aria-live="polite">
+            {currentItems.length > 0 && `${index + 1} / ${currentItems.length}`}
+          </span>
+        </footer>
       </div>
     </div>
   );

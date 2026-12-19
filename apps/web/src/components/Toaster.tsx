@@ -1,5 +1,6 @@
 import { createPortal } from 'react-dom';
 import { AlertCircle, CheckCircle2, Info, Loader2, X } from 'lucide-react';
+import { useT } from '../i18n';
 import { useToast, type ToastKind } from '../stores/toast';
 
 const ICONS: Record<ToastKind, typeof Info> = {
@@ -18,6 +19,7 @@ const COLORS: Record<ToastKind, string> = {
 
 /** 全局提示：右下角堆叠，成功/失败/加载 */
 export default function Toaster() {
+  const tr = useT();
   const toasts = useToast((s) => s.toasts);
   const viewport = useToast((s) => s.viewport);
   const dismiss = useToast((s) => s.dismiss);
@@ -31,7 +33,8 @@ export default function Toaster() {
         return (
           <div
             key={t.id}
-            className={viewport ? 'flex items-start gap-2 border-b border-line bg-surface-4 px-4 py-1.5' : 'pointer-events-auto flex min-w-72 max-w-md items-start gap-2.5 rounded-lg bg-surface-4 px-3.5 py-3 shadow-pop'}
+            role={t.kind === 'error' ? 'alert' : 'status'}
+            className={viewport ? 'flex items-start gap-2 border-b border-line bg-surface-4 px-4 py-1.5' : 'rx-toast pointer-events-auto flex w-fit min-w-64 max-w-[min(28rem,calc(100vw-2.5rem))] items-start gap-2.5 rounded-xl border border-line bg-panel px-3.5 py-3 shadow-pop'}
           >
             <Icon
               size={16}
@@ -55,6 +58,7 @@ export default function Toaster() {
             )}
             {t.kind !== 'loading' && (
               <button
+                aria-label={tr('common.close')}
                 onClick={() => dismiss(t.id)}
                 className="shrink-0 text-ink-3 transition hover:text-ink"
               >

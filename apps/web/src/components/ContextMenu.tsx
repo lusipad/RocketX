@@ -20,7 +20,11 @@ export function listenUserDismiss(
   target: Pick<Document, 'addEventListener' | 'removeEventListener'>,
   onClose: () => void,
 ): () => void {
-  const close = () => onClose();
+  const close = (event: Event) => {
+    // 长菜单本身允许滚动，只在操作菜单外部时关闭。
+    if (typeof Element !== 'undefined' && event.target instanceof Element && event.target.closest('[data-context-menu]')) return;
+    onClose();
+  };
   const onEsc = (e: Event) => {
     if ((e as KeyboardEvent).key === 'Escape') onClose();
   };
@@ -42,26 +46,46 @@ export default function ContextMenu({
   x,
   y,
   items,
+  above = false,
   onClose,
 }: {
   x: number;
   y: number;
   items: MenuItem[];
+  above?: boolean;
   onClose: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: x, top: y });
 
+  const previousFocus = useRef<HTMLElement | null>(null);
+
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const { innerWidth, innerHeight } = window;
-    const rect = el.getBoundingClientRect();
-    setPos({
-      left: Math.min(x, innerWidth - rect.width - 8),
-      top: Math.min(y, innerHeight - rect.height - 8),
-    });
-  }, [x, y]);
+    const fit = () => {
+      const rect = el.getBoundingClientRect();
+      const top = above ? y - rect.height : y;
+      setPos({
+        left: Math.max(8, Math.min(x, window.innerWidth - rect.width - 8)),
+        top: Math.max(8, Math.min(top, window.innerHeight - rect.height - 8)),
+      });
+    };
+    fit();
+    window.addEventListener('resize', fit);
+    return () => window.removeEventListener('resize', fit);
+  }, [x, y, above, items.length]);
+
+  useLayoutEffect(() => {
+    previousFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    ref.current?.querySelector('button')?.focus({ preventScroll: true });
+    return () => {
+      // 打开对话框或切换会话时，尊重新目标已经取得的焦点。
+      if (ref.current?.contains(document.activeElement) && previousFocus.current?.isConnected) {
+        previousFocus.current.focus({ preventScroll: true });
+      }
+    };
+  }, []);
 
   useEffect(() => listenUserDismiss(document, onClose), [onClose]);
 
@@ -69,12 +93,32 @@ export default function ContextMenu({
     <div
       ref={ref}
       style={{ left: pos.left, top: pos.top }}
-      className="fixed z-50 min-w-36 rounded-lg bg-surface-4 shadow-raise py-1 shadow-[0_4px_16px_rgba(31,35,41,0.16)]"
+      data-context-menu
+      role="group"
+      className="rcx-context-menu fixed z-50 min-w-40 overflow-y-auto overscroll-contain rounded-xl border border-line bg-panel p-1 shadow-pop"
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing) return;
+        if (event.key === 'Escape' || event.key === 'Tab') {
+          event.stopPropagation();
+          if (event.key === 'Escape') event.preventDefault();
+          onClose();
+          return;
+        }
+        if (!['Home', 'End', 'ArrowDown', 'ArrowUp'].includes(event.key)) return;
+        event.stopPropagation();
+        event.preventDefault();
+        const buttons = [...event.currentTarget.querySelectorAll('button')];
+        const index = buttons.findIndex((button) => button === document.activeElement);
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 :
+          (index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length;
+        buttons[next]?.focus();
+      }}
       onMouseDown={(e) => e.stopPropagation()}
       onContextMenu={(e) => e.preventDefault()}
     >
       {items.map(({ label, icon: Icon, danger, onClick }) => (
         <button
+          type="button"
           key={label}
           onClick={(e) => {
             // portal 渲染但 React 事件仍沿组件树冒泡：
@@ -83,11 +127,11 @@ export default function ContextMenu({
             onClick();
             onClose();
           }}
-          className={`flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-xs transition hover:bg-fill-hover ${
+          className={`flex min-h-8 w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-fill-hover focus-visible:bg-fill-hover ${
             danger ? 'text-danger' : 'text-ink'
           }`}
         >
-          {Icon && <Icon size={14} className={danger ? 'text-danger' : 'text-ink-2'} />}
+          {Icon && <Icon size={14} className={danger ? 'shrink-0 text-danger' : 'shrink-0 text-ink-2'} />}
           {label}
         </button>
       ))}

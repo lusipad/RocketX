@@ -3,7 +3,9 @@ import {
   Bell,
   Blocks,
   Camera,
+  Check,
   CheckCircle2,
+  ChevronDown,
   FileDown,
   FolderOpen,
   Info,
@@ -15,12 +17,14 @@ import {
   Moon,
   Palette,
   PanelLeft,
+  Search,
   Server,
   ShieldCheck,
   Sparkles,
   Sun,
   Trash2,
   UsersRound,
+  X,
   XCircle,
 } from 'lucide-react';
 import { getServerBase, isTauri, rest } from '../lib/client';
@@ -81,7 +85,7 @@ import { relaunchDesktop } from '../platform/desktopProcess';
 import Avatar from '../components/Avatar';
 import { ConfirmDialog } from '../components/Dialog';
 import LanguageSelector from '../components/LanguageSelector';
-import { RadioGroup, Row, Slider, Toggle } from '../components/SettingControls';
+import { RadioGroup, Row, SettingTarget, Slider, Toggle } from '../components/SettingControls';
 import { WorkspaceConfigSection } from '../components/WorkspaceConfigImport';
 import { useI18n, useT, type MessageKey } from '../i18n';
 import { appManager, useInstalledApps } from '../kernel/installed';
@@ -142,8 +146,159 @@ const SECTIONS: { key: Section; labelKey: MessageKey; icon: typeof Server }[] = 
   { key: 'about', labelKey: 'settings.sections.about', icon: Info },
 ];
 
+// Search by the labels users see in each section, without mounting the AI or
+// workspace panels (and triggering their network requests) to build the index.
+const SECTION_FIELDS: Record<Section, MessageKey[]> = {
+  account: [
+    'settings.account.displayNameLabel', 'settings.account.changePasswordLabel', 'settings.account.nicknameLabel',
+    'settings.account.changeAvatar', 'settings.account.serverUrlLabel', 'settings.account.onboardingLabel',
+    'settings.account.logoutLabel', 'settings.account.bioLabel', 'settings.account.customStatusesLabel',
+    'settings.account.statusMessageLabel', 'settings.account.onlineStatusLabel',
+  ],
+  workspace: ['settings.workspace.importTitle', 'settings.workspace.fromAdoHeading', 'settings.workspace.sourceHeading'],
+  appearance: ['settings.appearance.themeLabel', 'settings.appearance.theme.dark', 'settings.appearance.theme.light', 'locale.label'],
+  sidebar: [
+    'settings.sidebar.densityLabel', 'settings.sidebar.sortByLabel', 'settings.sidebar.nameFormatLabel',
+    'settings.sidebar.showUnreadLabel', 'settings.sidebar.displayAvatarLabel', 'settings.sidebar.showFavoritesLabel',
+    'settings.sidebar.aliasesImportExportLabel', 'settings.sidebar.groupByTypeLabel',
+  ],
+  message: [
+    'settings.message.archive.autoLabel', 'settings.message.sendModeLabel', 'settings.message.useEmojisLabel',
+    'settings.message.collapseLongLabel', 'settings.message.threadsInMainLabel', 'settings.message.displayAvatarsLabel',
+    'settings.message.autoImageLoadLabel', 'settings.message.hoverDelayLabel', 'settings.message.mixedSpaceLabel',
+  ],
+  notification: [
+    'settings.notification.zenModeLabel', 'settings.notification.soundVolumeLabel', 'settings.notification.autoAwayLabel',
+    'settings.notification.taskbarFlashLabel', 'settings.notification.unreadAlertLabel', 'settings.notification.muteFocusedLabel',
+    'settings.notification.systemPermLabel', 'settings.notification.desktopNotifyLabel', 'settings.notification.windowLabel',
+    'settings.notification.urgentLabel',
+  ],
+  desktop: ['settings.desktop.runtimeModeLabel', 'settings.desktop.autostartLabel', 'settings.desktop.lanP2pLabel', 'settings.desktop.exportLogsLabel'],
+  shortcuts: ['settings.shortcuts.commandCenterLabel', 'settings.shortcuts.systemShortcutLabel'],
+  workbench: ['settings.workbench.adoBaseLabel', 'settings.workbench.patLabel', 'settings.workbench.templatesHeading'],
+  ai: ['settings.ai.runtimeHeading', 'settings.ai.modelsLabel', 'settings.ai.apiKeyLabel', 'settings.ai.ocrLabel', 'settings.ai.piSectionHeading'],
+  apps: ['settings.apps.installLocalHeading', 'settings.apps.installUrlHeading', 'settings.apps.installedHeading'],
+  about: ['settings.about.updateLabel', 'settings.about.repoLabel', 'settings.about.serverLabel'],
+};
+
+const SECTION_GROUPS: Partial<Record<Section, MessageKey>> = {
+  account: 'settings.sections.personal',
+  appearance: 'settings.sections.preferences',
+  workbench: 'settings.sections.connections',
+};
+
+function SettingsNavigation({
+  sections, section, onSelect,
+}: {
+  sections: typeof SECTIONS;
+  section: Section;
+  onSelect: (key: Section, match: string) => void;
+}) {
+  const t = useT();
+  const [query, setQuery] = useState('');
+  const search = useRef<HTMLInputElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const local = useAuth((s) => s.localMode);
+  const needle = query.trim().toLowerCase();
+  const results = sections.flatMap((entry) => {
+    const label = t(entry.labelKey);
+    if (!needle || label.toLowerCase().includes(needle)) return [{ ...entry, label, match: '' }];
+    let fields = SECTION_FIELDS[entry.key];
+    if (local && entry.key === 'account') fields = ['settings.account.connectAccount', 'settings.account.onboardingLabel'];
+    if (isTauri && entry.key === 'desktop') fields = [...fields, 'settings.desktop.uiScaleLabel'];
+    const match = fields.map((key) => t(key)).find((value) => value.toLowerCase().includes(needle));
+    return match ? [{ ...entry, label, match }] : [];
+  });
+
+  const clear = () => {
+    setQuery('');
+    search.current?.focus();
+  };
+
+  function choose(key: Section, match: string) {
+    onSelect(key, match);
+    if (query) {
+      setQuery('');
+      requestAnimationFrame(() => list.current?.querySelector<HTMLButtonElement>('[aria-current]')?.focus());
+    }
+  }
+
+  return (
+    <aside
+      aria-label={t('settings.title')}
+      className="rx-preferences-nav flex min-h-0 shrink-0 flex-col bg-surface-2 px-3"
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          clear();
+          return;
+        }
+        if (event.target === search.current && event.key === 'Enter' && needle && results.length) {
+          event.preventDefault();
+          choose(results[0].key, results[0].match);
+          return;
+        }
+        const buttons = Array.from(list.current?.querySelectorAll('button') ?? []);
+        if (buttons.length === 0) return;
+        const i = buttons.findIndex((button) => button === event.target);
+        let next;
+        if (event.key === 'ArrowDown' || (i >= 0 && event.key === 'ArrowRight')) next = (i + 1) % buttons.length;
+        else if (event.key === 'ArrowUp' || (i >= 0 && event.key === 'ArrowLeft')) next = i <= 0 ? buttons.length - 1 : i - 1;
+        else if (i >= 0 && event.key === 'Home') next = 0;
+        else if (i >= 0 && event.key === 'End') next = buttons.length - 1;
+        else return;
+        event.preventDefault();
+        buttons[next].focus();
+      }}
+    >
+      <div className="flex h-14 shrink-0 items-center px-2 text-base font-semibold">{t('settings.title')}</div>
+      <div className="mb-2 flex min-h-9 items-center gap-2 rounded-lg border border-line bg-surface-3 px-2.5 text-ink-3 transition-colors focus-within:border-ink-3 focus-within:text-ink">
+        <Search size={15} aria-hidden="true" />
+        <input
+          ref={search}
+          type="search"
+          aria-label={t('settings.search.placeholder')}
+          placeholder={t('settings.search.placeholder')}
+          className="min-w-0 flex-1 bg-transparent text-xs text-ink outline-none placeholder:text-ink-3 [&::-webkit-search-cancel-button]:hidden"
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+        />
+        {query && (
+          <button type="button" className="rounded p-1 hover:bg-fill-hover" onClick={clear} aria-label={t('settings.search.clear')}>
+            <X size={14} />
+          </button>
+        )}
+      </div>
+      <div ref={list} className="rx-preference-categories min-h-0 flex-1 overflow-y-auto pb-3">
+        {!results.length && <p role="status" className="px-2 py-5 text-xs text-ink-2">{t('settings.search.none')}</p>}
+        {results.map(({ key, label, icon: Icon, match }) => {
+          const group = SECTION_GROUPS[key];
+          return (
+            <div key={key}>
+              {!needle && group && <p className="px-2 pb-1 pt-3 text-xs text-ink-3">{t(group)}</p>}
+              <button
+                type="button"
+                onClick={() => choose(key, match)}
+                aria-current={section === key ? 'page' : undefined}
+                className="my-0.5 flex min-h-9 w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-sm text-ink-2 transition-colors hover:bg-fill-hover hover:text-ink aria-[current=page]:bg-fill-active aria-[current=page]:font-medium aria-[current=page]:text-ink"
+              >
+                <Icon size={16} strokeWidth={1.7} aria-hidden="true" className="shrink-0" />
+                <span className="min-w-0">
+                  {label}
+                  {match && <span className="block truncate text-xs font-normal text-ink-2" title={match}>{match}</span>}
+                </span>
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    </aside>
+  );
+}
+
 const inputCls =
-  'h-9 w-full max-w-md rounded-md border border-line px-3 text-sm outline-none transition focus:border-primary';
+  'h-9 w-full min-w-0 max-w-md rounded-lg border border-line-strong px-3 text-sm outline-none transition-colors hover:border-ink-4 focus:border-ink-2';
 
 const STATUSES = [
   { key: 'online', labelKey: 'settings.account.status.online', color: 'bg-success' },
@@ -195,6 +350,7 @@ function AccountSection() {
   const [curPw, setCurPw] = useState('');
   const [newPw, setNewPw] = useState('');
   const [newPw2, setNewPw2] = useState('');
+  const [passwordOpen, setPasswordOpen] = useState(false);
   const [pwBusy, setPwBusy] = useState(false);
   const [pwError, setPwError] = useState<PasswordErrorState>(null);
 
@@ -347,6 +503,7 @@ function AccountSection() {
       setCurPw('');
       setNewPw('');
       setNewPw2('');
+      setPasswordOpen(false);
       toast.success(t('settings.account.passwordChanged'));
     } catch (err) {
       // 服务器的密码强度策略是可配置的，猜不出来 —— 原样透出它的说法
@@ -373,6 +530,7 @@ function AccountSection() {
         <Row
           label={t('settings.account.localModeLabel')}
           hint={t('settings.account.localModeHint')}
+          inline
         >
           <div className="flex flex-wrap items-center gap-2.5">
             <button
@@ -391,15 +549,16 @@ function AccountSection() {
           <button
             onClick={() => avatarInputRef.current?.click()}
             disabled={avatarBusy}
+            aria-label={t('settings.account.changeAvatar')}
             title={t('settings.account.changeAvatar')}
-            className="group relative shrink-0 overflow-hidden rounded-[10px]"
+            className="group relative shrink-0 overflow-hidden rounded-xl"
           >
             <Avatar
               name={user?.name || user?.username || '?'}
               username={user?.username}
               size={44}
             />
-            <span className="absolute inset-0 flex items-center justify-center bg-black/45 text-white opacity-0 transition group-hover:opacity-100">
+            <span className="absolute inset-0 flex items-center justify-center bg-black/45 text-white opacity-0 transition group-hover:opacity-100 group-focus-visible:opacity-100">
               {avatarBusy ? (
                 <Loader2 size={16} className="animate-spin" />
               ) : (
@@ -431,9 +590,10 @@ function AccountSection() {
       >
         <div className="flex items-center gap-2">
           <input
+            aria-label={t('settings.account.displayNameLabel')}
             value={name}
             onChange={(e) => setName(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && void saveName()}
+            onKeyDown={(e) => e.key === 'Enter' && !e.nativeEvent.isComposing && !nameBusy && void saveName()}
             placeholder={user?.username}
             maxLength={80}
             className={inputCls}
@@ -448,42 +608,69 @@ function AccountSection() {
         </div>
       </Row>
 
-      <Row label={t('settings.account.changePasswordLabel')} hint={t('settings.account.changePasswordHint')}>
-        <div className="flex max-w-md flex-col gap-2">
-          <input
-            type="password"
-            value={curPw}
-            onChange={(e) => setCurPw(e.target.value)}
-            placeholder={t('settings.account.currentPasswordPlaceholder')}
-            autoComplete="current-password"
-            className={inputCls}
-          />
-          <input
-            type="password"
-            value={newPw}
-            onChange={(e) => setNewPw(e.target.value)}
-            placeholder={t('settings.account.newPasswordPlaceholder')}
-            autoComplete="new-password"
-            className={inputCls}
-          />
-          <input
-            type="password"
-            value={newPw2}
-            onChange={(e) => setNewPw2(e.target.value)}
-            placeholder={t('settings.account.confirmPasswordPlaceholder')}
-            autoComplete="new-password"
-            className={inputCls}
-          />
-          {pwErrorText && <div className="text-xs text-danger">{pwErrorText}</div>}
-          <button
-            onClick={() => void changePassword()}
-            disabled={pwBusy || !curPw || !newPw || !newPw2}
-            className="h-9 w-28 rounded-md bg-primary text-sm text-white transition hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            {pwBusy ? t('settings.account.changingPassword') : t('settings.account.changePasswordLabel')}
-          </button>
-        </div>
-      </Row>
+      <div className="border-b border-line py-2">
+        <button
+          type="button"
+          aria-expanded={passwordOpen}
+          disabled={pwBusy}
+          onClick={() => {
+            if (passwordOpen) {
+              setCurPw('');
+              setNewPw('');
+              setNewPw2('');
+              setPwError(null);
+            }
+            setPasswordOpen(!passwordOpen);
+          }}
+          className="flex w-full items-center justify-between rounded-lg py-2 text-sm font-medium transition-colors hover:text-ink-2"
+        >
+          {t('settings.account.changePasswordLabel')}
+          <ChevronDown size={16} className={`text-ink-2 transition-transform ${passwordOpen ? 'rotate-180' : ''}`} />
+        </button>
+        {passwordOpen && (
+          <div className="pb-2">
+            <p className="mb-2 text-xs text-ink-2">{t('settings.account.changePasswordHint')}</p>
+            <div className="flex max-w-md flex-col gap-2">
+              <input
+                type="password"
+                autoFocus
+                value={curPw}
+                onChange={(e) => setCurPw(e.target.value)}
+                aria-label={t('settings.account.currentPasswordPlaceholder')}
+                placeholder={t('settings.account.currentPasswordPlaceholder')}
+                autoComplete="current-password"
+                className={inputCls}
+              />
+              <input
+                type="password"
+                value={newPw}
+                onChange={(e) => setNewPw(e.target.value)}
+                aria-label={t('settings.account.newPasswordPlaceholder')}
+                placeholder={t('settings.account.newPasswordPlaceholder')}
+                autoComplete="new-password"
+                className={inputCls}
+              />
+              <input
+                type="password"
+                value={newPw2}
+                onChange={(e) => setNewPw2(e.target.value)}
+                aria-label={t('settings.account.confirmPasswordPlaceholder')}
+                placeholder={t('settings.account.confirmPasswordPlaceholder')}
+                autoComplete="new-password"
+                className={inputCls}
+              />
+              {pwErrorText && <div className="text-xs text-danger">{pwErrorText}</div>}
+              <button
+                onClick={() => void changePassword()}
+                disabled={pwBusy || !curPw || !newPw || !newPw2}
+                className="h-9 self-start rounded-md px-4 bg-primary text-sm text-white transition hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {pwBusy ? t('settings.account.changingPassword') : t('settings.account.savePassword')}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
 
       <Row label={t('settings.account.onlineStatusLabel')} hint={t('settings.account.onlineStatusHint')}>
         <div className="flex flex-wrap gap-2">
@@ -492,10 +679,11 @@ function AccountSection() {
             return (
               <button
                 key={key}
+                aria-pressed={active}
                 onClick={() => void applyStatus(key)}
                 className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-sm transition ${
                   active
-                    ? 'border-primary bg-primary-light font-medium text-primary'
+                    ? 'border-ink bg-fill-2 font-medium text-ink'
                     : 'border-line text-ink hover:bg-fill-hover'
                 }`}
               >
@@ -510,6 +698,7 @@ function AccountSection() {
       <Row label={t('settings.account.statusMessageLabel')} hint={t('settings.account.statusMessageHint')}>
         <div className="flex items-center gap-2">
           <input
+            aria-label={t('settings.account.statusMessageLabel')}
             value={statusText}
             onChange={(e) => setStatusText(e.target.value)}
             placeholder={t('settings.account.statusMessagePlaceholder')}
@@ -527,6 +716,7 @@ function AccountSection() {
 
       <Row label={t('settings.account.nicknameLabel')} hint={t('settings.account.nicknameHint')}>
         <input
+          aria-label={t('settings.account.nicknameLabel')}
           value={nickname}
           onChange={(e) => setNickname(e.target.value)}
           placeholder={t('settings.account.nicknamePlaceholder')}
@@ -537,6 +727,7 @@ function AccountSection() {
 
       <Row label={t('settings.account.bioLabel')} hint={t('settings.account.bioHint')}>
         <textarea
+          aria-label={t('settings.account.bioLabel')}
           value={bio}
           onChange={(e) => setBio(e.target.value)}
           placeholder={t('settings.account.bioPlaceholder')}
@@ -590,7 +781,7 @@ function AccountSection() {
               value={newStatusName}
               onChange={(e) => setNewStatusName(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') void createStatus();
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing && !statusBusy) void createStatus();
               }}
               placeholder={t('settings.account.newCustomStatusPlaceholder')}
               maxLength={60}
@@ -611,7 +802,7 @@ function AccountSection() {
         <input readOnly value={getServerBase() || location.origin} className={`${inputCls} bg-fill-2 text-ink-2`} />
       </Row>
 
-      <Row label={t('settings.account.logoutLabel')} hint={t('settings.account.logoutHint')}>
+      <Row label={t('settings.account.logoutLabel')} hint={t('settings.account.logoutHint')} inline>
         <button
           onClick={() => setConfirmLogout(true)}
           className="h-9 rounded-md border border-danger px-4 text-sm text-danger transition hover:bg-danger/10"
@@ -621,7 +812,7 @@ function AccountSection() {
       </Row>
 
       </>)}
-      <Row label={t('settings.account.onboardingLabel')} hint={t('settings.account.onboardingHint')}>
+      <Row label={t('settings.account.onboardingLabel')} hint={t('settings.account.onboardingHint')} inline>
         <button
           onClick={() => setConfirmSetup(true)}
           className="h-9 rounded-md border border-line px-4 text-sm text-ink-2 transition hover:bg-fill-hover"
@@ -670,34 +861,33 @@ function AppearanceSection() {
   return (
     <>
       <Row label={t('settings.appearance.themeLabel')} hint={t('settings.appearance.themeHint')}>
-        <div className="flex gap-3">
-          {THEMES.map(({ key, labelKey, icon: Icon, descKey }) => {
-            const active = theme === key;
-            return (
-              <button
-                key={key}
-                onClick={() => {
-                  setTheme(key);
-                  saveTheme(key);
-                }}
-                className={`flex w-32 flex-col items-center gap-2 rounded-2xl border-2 p-4 shadow-raise transition ${
-                  active
-                    ? 'border-primary bg-primary-light/80'
-                    : 'border-line bg-surface-3 hover:border-line-strong hover:bg-fill-hover'
-                }`}
-              >
-                <Icon size={22} className={active ? 'text-primary' : 'text-ink-2'} />
-                <span className={`text-sm font-medium ${active ? 'text-primary' : 'text-ink'}`}>
-                  {t(labelKey)}
-                </span>
-                <span className="text-xs text-ink-3">{t(descKey)}</span>
-              </button>
-            );
-          })}
+        <div className="rx-theme-options">
+          {THEMES.map(({ key, labelKey, icon: Icon, descKey }) => (
+            <button
+              type="button"
+              key={key}
+              aria-pressed={theme === key}
+              title={t(descKey)}
+              onClick={() => {
+                setTheme(key);
+                saveTheme(key);
+              }}
+              className="preference-option flex min-w-0 flex-col gap-2 rounded-xl border p-2 transition-colors"
+            >
+              <span aria-hidden="true" data-mode={key} className="rx-theme-preview">
+                <span /><span /><span />
+              </span>
+              <span className="flex w-full items-center gap-1.5 px-1 pb-1 text-sm">
+                <Icon size={15} aria-hidden="true" />
+                {t(labelKey)}
+                {theme === key && <Check size={15} aria-hidden="true" className="ml-auto" />}
+              </span>
+            </button>
+          ))}
         </div>
       </Row>
       <Row label={t('locale.label')} hint={t('locale.hint')}>
-        <LanguageSelector variant="cards" />
+        <LanguageSelector variant="cards" className="rx-language-options" />
       </Row>
     </>
   );
@@ -2320,6 +2510,7 @@ function AppsSection() {
                       </button>
                     )}
                     <Toggle
+                      label={app.manifest.name}
                       checked={app.enabled}
                       onChange={(enabled) => void appManager().setEnabled(app.manifest.id, enabled)}
                     />
@@ -2628,6 +2819,8 @@ function AboutSection() {
 export default function SettingsPage({ initialSection = 'account' }: { initialSection?: Section }) {
   const t = useT();
   const [section, setSection] = useState<Section>(initialSection);
+  const [searchTarget, setSearchTarget] = useState<{ label: string } | null>(null);
+  const localPreferences = useAuth((s) => s.localMode || s.needsReauth);
   const loaded = usePrefs((s) => s.loaded);
   const prefsError = usePrefs((s) => s.error);
   const loadPrefs = usePrefs((s) => s.load);
@@ -2653,46 +2846,29 @@ export default function SettingsPage({ initialSection = 'account' }: { initialSe
   const activeSectionMeta = visibleSections.find((s) => s.key === section);
 
   return (
-    <div className="flex min-w-0 flex-1">
-      <aside className="flex w-[220px] shrink-0 flex-col border-r border-line bg-surface-2 p-3">
-        <div className="px-2.5 py-2 text-base font-semibold text-ink">{t('settings.title')}</div>
-        <div className="flex flex-1 flex-col gap-0.5 overflow-y-auto">
-          {visibleSections.map(({ key, labelKey, icon: Icon }) => (
-            <button
-              key={key}
-              onClick={() => setSection(key)}
-              aria-current={section === key ? 'page' : undefined}
-              className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-sm transition ${
-                section === key
-                  ? 'bg-surface-4 font-medium text-ink shadow-raise ring-1 ring-line/80'
-                  : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
-              }`}
-            >
-              <Icon size={16} className={section === key ? 'text-primary' : ''} />
-              <span className="truncate">{t(labelKey)}</span>
-            </button>
-          ))}
-        </div>
-      </aside>
-      <main className="flex min-w-0 flex-1 flex-col bg-surface-3">
-        <header className="rcx-glass-header flex h-14 shrink-0 items-center justify-between border-b border-line px-8">
-          <div className="flex items-center gap-2.5">
-            {activeSectionMeta && <activeSectionMeta.icon size={18} className="text-primary" />}
-            <h1 className="text-base font-semibold text-ink">
-              {activeSectionMeta ? t(activeSectionMeta.labelKey) : ''}
-            </h1>
-          </div>
-          {needsPrefs && (
-            <span className="rounded-full border border-line-soft bg-surface-2 px-3 py-1 text-xs text-ink-3">
-              {t('settings.serverSyncedBadge')}
-            </span>
-          )}
-        </header>
-        <div className="min-h-0 flex-1 overflow-y-auto px-8 py-6">
-          <div className="mx-auto max-w-4xl">
+    <div className="rx-preferences min-w-0 flex-1 text-ink">
+      <SettingsNavigation
+        sections={visibleSections}
+        section={section}
+        onSelect={(key, match) => {
+          setSection(key);
+          setSearchTarget(match ? { label: match } : null);
+        }}
+      />
+      <main className="min-h-0 min-w-0 overflow-y-auto bg-surface-3" key={section}>
+        <div className="rx-preferences-content mx-auto w-full max-w-[832px] pb-14">
+          <header className="sticky top-0 z-10 flex min-h-16 flex-wrap items-center justify-between gap-2 border-b border-line bg-surface-3 py-3">
+            <h1 className="text-lg font-semibold">{activeSectionMeta ? t(activeSectionMeta.labelKey) : ''}</h1>
+            {needsPrefs && loaded && !prefsError && (
+              <span className="text-xs text-ink-2">
+                {localPreferences ? t('settings.localBadge') : t('settings.serverSyncedBadge')}
+              </span>
+            )}
+          </header>
+          <SettingTarget.Provider value={searchTarget}>
             {needsPrefs && prefsError ? (
               // 拉失败要说人话并给重试，不能挂着「加载中…」装死
-              <div className="flex flex-col items-center gap-3 rounded-2xl border border-line bg-surface-4 py-12 text-center shadow-card">
+              <div role="alert" className="flex flex-col items-center gap-3 py-12 text-center">
                 <XCircle size={22} className="text-danger" />
                 <div className="max-w-sm text-sm break-words text-ink-2">{prefsError}</div>
                 <button
@@ -2703,23 +2879,23 @@ export default function SettingsPage({ initialSection = 'account' }: { initialSe
                 </button>
               </div>
             ) : needsPrefs && !loaded ? (
-              <div className="flex items-center justify-center gap-2 rounded-2xl border border-line bg-surface-4 py-12 text-sm text-ink-3 shadow-card">
+              <div role="status" className="flex items-center justify-center gap-2 py-12 text-sm text-ink-2">
                 <Loader2 size={14} className="animate-spin" />
                 {t('settings.loadingPrefs')}
               </div>
             ) : section === 'ai' && aiSettingsVisible ? (
               <Suspense
                 fallback={
-                  <div className="flex items-center gap-2 rounded-2xl border border-line bg-surface-4 px-6 py-10 text-sm text-ink-3 shadow-card">
+                  <div role="status" className="flex items-center gap-2 py-10 text-sm text-ink-2">
                     <Loader2 size={14} className="animate-spin" />
                     {t('settings.loadingAi')}
                   </div>
                 }
               >
-                <AiSettings />
+                <div className="pt-6"><AiSettings /></div>
               </Suspense>
             ) : (
-              <div className="rounded-2xl border border-line bg-surface-4 px-6 py-2 shadow-card">
+              <div className="rx-preference-fields">
                 {section === 'account' && <AccountSection />}
                 {section === 'workspace' && (
                   <WorkspaceConfigSection />
@@ -2735,7 +2911,7 @@ export default function SettingsPage({ initialSection = 'account' }: { initialSe
                 {section === 'about' && <AboutSection />}
               </div>
             )}
-          </div>
+          </SettingTarget.Provider>
         </div>
       </main>
     </div>

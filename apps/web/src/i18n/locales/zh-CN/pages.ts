@@ -1,4 +1,10 @@
 export const zhPages = {
+  'pages.filter.clear': '清除搜索',
+  'pages.todos.emptyOverdue': '没有逾期的待办',
+  'pages.todos.emptyToday': '今天没有到期的待办',
+  'pages.todos.waitingFor': '等待 {name}',
+  'pages.todos.committedTo': '承诺给 {name}',
+  'pages.todos.filter': '搜索待办或联系人',
   'pages.todos.defaultTitle': '待办',
   'pages.todos.due.today': '今天到期',
   'pages.todos.due.tomorrow': '明天到期',
@@ -29,8 +35,8 @@ export const zhPages = {
   'pages.todos.clearDone': '清空已完成',
   'pages.todos.newTodo': '新建待办',
   'pages.todos.emptyDone': '还没有完成的待办',
-  'pages.todos.emptyOpen': '这里是空的',
-  'pages.todos.emptyHint': '在任意聊天消息上点右键，选「标记为待办」，就能把它捞到这里，还能补充说明和截止日期。点待办可以跳回原消息。也可以点右上角「新建待办」直接记一条。',
+  'pages.todos.emptyOpen': '暂无待办',
+  'pages.todos.emptyHint': '新建一条待办，或在聊天中右键消息，选择「标记为待办」。',
   'pages.todos.clearDoneConfirmOne': '将删除 {count} 条已完成的待办，原消息不受影响。',
   'pages.todos.clearDoneConfirmOther': '将删除 {count} 条已完成的待办，原消息不受影响。',
   'pages.todos.clearAction': '清空',
@@ -58,6 +64,8 @@ export const zhPages = {
   'pages.todoDialog.dueDateLabel': '截止日期（可选）',
   'pages.todoDialog.clearDue': '清除',
 
+  'pages.calendar.hideAgenda': '收起日程列表',
+  'pages.calendar.showAgenda': '显示日程列表',
   'pages.calendar.repeat.daily': '每天',
   'pages.calendar.repeat.weekly': '每周',
   'pages.calendar.repeat.monthly': '每月',
@@ -174,6 +182,7 @@ export const zhPages = {
   'pages.contacts.localModeHint': '连接 Rocket.Chat 服务器后即可浏览团队成员花名册与群组目录。',
   'pages.contacts.connectRocketChat': '连接 Rocket.Chat',
 
+  'pages.downloads.filter': '搜索文件、路径或会话',
   'pages.downloads.invalidPath': '下载记录中的路径无效',
   'pages.downloads.openFolderFailed': '无法打开所在文件夹',
   'pages.downloads.openFileFailed': '无法打开文件',

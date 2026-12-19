@@ -95,7 +95,7 @@ export default function PanelShell({
       )}
       <aside
         style={resizable ? { width, maxWidth: 'calc(100% - 0.375rem)' } : undefined}
-        className="flex min-w-0 w-[380px] shrink-0 flex-col border-l border-line bg-surface-3"
+        className={`${!resizable ? "rx-inspector" : ""} flex min-w-0 w-[380px] shrink-0 flex-col border-l border-line bg-surface-3`}
       >
         <header className="rcx-glass-header flex h-14 shrink-0 items-center justify-between border-b border-line px-4">
           <span className="min-w-0 flex-1 text-base font-semibold text-ink">{title}</span>

@@ -1,6 +1,12 @@
 import type { zhPages } from '../zh-CN/pages';
 
 export const enPages = {
+  'pages.filter.clear': 'Clear search',
+  'pages.todos.emptyOverdue': 'Nothing overdue',
+  'pages.todos.emptyToday': 'Nothing due today',
+  'pages.todos.waitingFor': 'Waiting for {name}',
+  'pages.todos.committedTo': 'Promised to {name}',
+  'pages.todos.filter': 'Search to-dos or people',
   'pages.todos.defaultTitle': 'To-Do',
   'pages.todos.due.today': 'Due today',
   'pages.todos.due.tomorrow': 'Due tomorrow',
@@ -31,8 +37,8 @@ export const enPages = {
   'pages.todos.clearDone': 'Clear Completed',
   'pages.todos.newTodo': 'New To-Do',
   'pages.todos.emptyDone': 'No completed to-dos yet',
-  'pages.todos.emptyOpen': 'Nothing here yet',
-  'pages.todos.emptyHint': 'Right-click any chat message and select "Mark as To-Do" to save it here with notes and a due date, then click to jump back to the message. You can also click "New To-Do" above.',
+  'pages.todos.emptyOpen': 'All caught up',
+  'pages.todos.emptyHint': 'Create a to-do or right-click a chat message and choose “Mark as To-Do”.',
   'pages.todos.clearDoneConfirmOne': 'Delete {count} completed to-do? Original messages will not be affected.',
   'pages.todos.clearDoneConfirmOther': 'Delete {count} completed to-dos? Original messages will not be affected.',
   'pages.todos.clearAction': 'Clear',
@@ -60,6 +66,8 @@ export const enPages = {
   'pages.todoDialog.dueDateLabel': 'Due date (optional)',
   'pages.todoDialog.clearDue': 'Clear',
 
+  'pages.calendar.hideAgenda': 'Hide agenda',
+  'pages.calendar.showAgenda': 'Show agenda',
   'pages.calendar.repeat.daily': 'Daily',
   'pages.calendar.repeat.weekly': 'Weekly',
   'pages.calendar.repeat.monthly': 'Monthly',
@@ -176,6 +184,7 @@ export const enPages = {
   'pages.contacts.localModeHint': 'Connect to a Rocket.Chat server to browse your team directory and groups.',
   'pages.contacts.connectRocketChat': 'Connect Rocket.Chat',
 
+  'pages.downloads.filter': 'Search files, paths or chats',
   'pages.downloads.invalidPath': 'Invalid file path in download history',
   'pages.downloads.openFolderFailed': 'Could not open containing folder',
   'pages.downloads.openFileFailed': 'Could not open file',

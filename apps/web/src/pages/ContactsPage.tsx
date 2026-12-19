@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { tsMs, type RcRoom, type RcUser } from '@rcx/rc-client';
-import { Hash, Lock, MessageCircle, Search, Tag, Users, UsersRound } from 'lucide-react';
+import { Hash, Lock, MessageCircle, Tag, Users, UsersRound } from 'lucide-react';
 import { rest } from '../lib/client';
 import { personName, useAliases } from '../stores/aliases';
 import { useChat } from '../stores/chat';
@@ -10,6 +10,7 @@ import { toast } from '../stores/toast';
 import { pinyinMatch, pinyinScore, usePinyinReady } from '../lib/pinyin';
 import { collectUserDirectory } from '../lib/userDirectory';
 import { settleScopedResult } from '../lib/scopedResult';
+import ProductivityFilter from '../components/ProductivityFilter';
 import AliasDialog from '../components/AliasDialog';
 import Avatar from '../components/Avatar';
 import UserCard, { type UserCardTarget } from '../components/UserCard';
@@ -149,17 +150,13 @@ function MembersTab({ onOpenCard }: { onOpenCard: (u: UserCardTarget) => void })
 
   return (
     <>
-      <div className="flex items-center justify-between pb-4">
-        <div className="flex h-9 w-80 items-center gap-2 rounded-xl border border-line bg-surface-4 px-3 shadow-raise transition focus-within:border-primary/70 focus-within:ring-2 focus-within:ring-primary/15">
-          <Search size={14} className="shrink-0 text-ink-3" />
-          <input
-            value={keyword}
-            onChange={(e) => setKeyword(e.target.value)}
-            placeholder={t('pages.contacts.searchMembersPlaceholder')}
-            className="w-full bg-transparent text-sm outline-none placeholder:text-ink-3"
-          />
-        </div>
-        <span className="rounded-full border border-line-soft bg-surface-2 px-2.5 py-0.5 text-xs text-ink-3">
+      <div className="organizer-toolbar">
+        <ProductivityFilter
+          value={keyword}
+          onChange={setKeyword}
+          label={t('pages.contacts.searchMembersPlaceholder')}
+        />
+        <span role="status" className="text-xs tabular-nums text-ink-3">
           {keyword ? (
             tp(users.length, 'pages.contacts.foundMembersOne', 'pages.contacts.foundMembersOther')
           ) : (
@@ -174,7 +171,7 @@ function MembersTab({ onOpenCard }: { onOpenCard: (u: UserCardTarget) => void })
           )}
         </span>
       </div>
-      <div className="flex-1 overflow-y-auto rounded-2xl border border-line bg-surface-4 shadow-card">
+      <div className="organizer-list">
         {loading && <SkeletonList rows={6} avatar={36} />}
         {!loading && warning && (
           <div className="border-b border-warning/30 bg-warning/10 px-4 py-2 text-xs text-warning">
@@ -201,43 +198,43 @@ function MembersTab({ onOpenCard }: { onOpenCard: (u: UserCardTarget) => void })
             return (
               <div
                 key={u._id}
-                onClick={() => onOpenCard(u)}
-                className="group flex cursor-pointer items-center gap-3 border-b border-line-soft px-4 py-3 transition [contain-intrinsic-size:auto_57px] [content-visibility:auto] last:border-b-0 hover:bg-fill-2/75"
+                className="organizer-row flex items-center gap-3 [contain-intrinsic-size:auto_57px] [content-visibility:auto]"
               >
-                <Avatar
-                  name={shownName}
-                  username={u.username}
-                  size={36}
-                  status={userStatus[u.username] ?? u.status}
-                />
-                <div className="min-w-0 flex-1">
-                  <div className="truncate text-sm font-medium text-ink">
-                    {shownName}
-                    {u.username === me && <span className="ml-1 text-xs text-ink-3">{t('pages.contacts.meTag')}</span>}
+                <button
+                  data-list-entry
+                  onClick={() => onOpenCard(u)}
+                  className="flex min-w-0 flex-1 items-center gap-3 rounded-lg py-2.5 text-left"
+                >
+                  <Avatar
+                    name={shownName}
+                    username={u.username}
+                    size={36}
+                    status={userStatus[u.username] ?? u.status}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-sm font-medium text-ink">
+                      {shownName}
+                      {u.username === me && <span className="ml-1 text-xs text-ink-3">{t('pages.contacts.meTag')}</span>}
+                    </div>
+                    <div className="truncate text-xs text-ink-3">
+                      @{u.username}
+                    </div>
                   </div>
-                  <div className="truncate text-xs text-ink-3">
-                    @{u.username}
-                  </div>
-                </div>
+                </button>
                 {u.username !== me && (
-                  <div className="flex shrink-0 items-center gap-1.5">
+                  <div className="organizer-row-tools flex shrink-0 items-center gap-1">
                     <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setAliasFor(u);
-                      }}
-                      className="flex items-center gap-1 rounded-md border border-line px-2.5 py-1.5 text-xs text-ink-2 transition hover:border-primary hover:text-primary"
+                      onClick={() => setAliasFor(u)}
+                      className="organizer-link"
                       title={alias ? t('pages.contacts.currentAliasTitle', { alias }) : t('pages.contacts.setAliasTitle')}
                     >
                       <Tag size={14} />
                       {t(alias ? 'pages.contacts.editAlias' : 'pages.contacts.addAlias')}
                     </button>
                     <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void doDM(u.username);
-                      }}
-                      className="flex items-center gap-1 rounded-md border border-line px-3 py-1.5 text-xs text-ink-2 transition hover:border-primary hover:bg-primary hover:text-white"
+                      onClick={() => void doDM(u.username)}
+                      disabled={busy !== null}
+                      className="organizer-link"
                     >
                       <MessageCircle size={14} />
                       {t(busy === u.username ? 'pages.contacts.opening' : 'pages.contacts.sendMessage')}
@@ -248,7 +245,10 @@ function MembersTab({ onOpenCard }: { onOpenCard: (u: UserCardTarget) => void })
             );
           })}
         {!loading && !error && users.length === 0 && (
-          <div className="py-10 text-center text-sm text-ink-3">{t('pages.contacts.noMatchingMembers')}</div>
+          <div className="organizer-empty">
+            <Users size={32} strokeWidth={1.5} />
+            <p>{t(keyword.trim() === remoteResult.query ? 'pages.contacts.noMatchingMembers' : 'common.loading')}</p>
+          </div>
         )}
       </div>
       {aliasFor && (
@@ -297,26 +297,23 @@ function GroupsTab() {
 
   return (
     <>
-      <div className="flex items-center justify-between pb-4">
-        <div className="flex h-9 w-80 items-center gap-2 rounded-xl border border-line bg-surface-4 px-3 shadow-raise transition focus-within:border-primary/70 focus-within:ring-2 focus-within:ring-primary/15">
-          <Search size={14} className="shrink-0 text-ink-3" />
-          <input
-            value={keyword}
-            onChange={(e) => setKeyword(e.target.value)}
-            placeholder={t('pages.contacts.searchGroupsPlaceholder')}
-            className="w-full bg-transparent text-sm outline-none placeholder:text-ink-3"
-          />
-        </div>
-        <span className="rounded-full border border-line-soft bg-surface-2 px-2.5 py-0.5 text-xs text-ink-3">
+      <div className="organizer-toolbar">
+        <ProductivityFilter
+          value={keyword}
+          onChange={setKeyword}
+          label={t('pages.contacts.searchGroupsPlaceholder')}
+        />
+        <span role="status" className="text-xs tabular-nums text-ink-3">
           {tp(groups.length, 'pages.contacts.totalGroupsOne', 'pages.contacts.totalGroupsOther')}
         </span>
       </div>
-      <div className="flex-1 overflow-y-auto rounded-2xl border border-line bg-surface-4 shadow-card">
+      <div className="organizer-list">
         {groups.map(({ sub, room, name }) => (
-          <div
+          <button
             key={sub.rid}
+            data-list-entry
             onClick={() => open(sub.rid)}
-            className="flex cursor-pointer items-center gap-3 border-b border-line-soft px-4 py-3 transition last:border-b-0 hover:bg-fill-2/75"
+            className="organizer-row flex items-center gap-3 py-2.5 text-left"
           >
             <Avatar name={name} size={36} />
             <div className="min-w-0 flex-1">
@@ -334,10 +331,13 @@ function GroupsTab() {
                   : t(sub.t === 'p' ? 'pages.contacts.privateGroup' : 'pages.contacts.publicChannel')}
               </div>
             </div>
-          </div>
+          </button>
         ))}
         {groups.length === 0 && (
-          <div className="py-10 text-center text-sm text-ink-3">{t('pages.contacts.emptyGroups')}</div>
+          <div className="organizer-empty">
+            <UsersRound size={32} strokeWidth={1.5} />
+            <p>{t(keyword ? 'nav.search.noResults' : 'pages.contacts.emptyGroups')}</p>
+          </div>
         )}
       </div>
     </>
@@ -353,47 +353,39 @@ export default function ContactsPage() {
   const [card, setCard] = useState<UserCardTarget | null>(null);
 
   return (
-    <div className="flex min-w-0 flex-1">
-      <aside className="flex w-[216px] shrink-0 flex-col border-r border-line bg-surface-2 p-3">
-        <div className="px-2.5 py-2 text-base font-semibold text-ink">{t('pages.contacts.title')}</div>
-        <div className="flex flex-col gap-0.5">
-          {TABS.map(({ key, labelKey, icon: Icon }) => (
-            <button
-              key={key}
-              onClick={() => setTab(key)}
-              className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-sm transition ${
-                tab === key
-                  ? 'bg-surface-4 font-medium text-ink shadow-raise ring-1 ring-line/80'
-                  : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
-              }`}
-            >
-              <Icon size={16} className={tab === key ? 'text-primary' : ''} />
-              {t(labelKey)}
-            </button>
-          ))}
-        </div>
-      </aside>
-      <main className="flex min-w-0 flex-1 flex-col bg-surface-3 p-6">
-        {localMode ? (
-          <div className="flex flex-1 flex-col items-center justify-center text-center">
-            <div className="flex flex-col items-center gap-3 rounded-2xl border border-line-soft bg-surface-2/60 px-10 py-9 shadow-raise">
-              <span className="flex h-14 w-14 items-center justify-center rounded-2xl border border-line bg-surface-4 text-ink-3 shadow-raise">
-                <Users size={26} />
-              </span>
-              <div className="text-sm font-medium text-ink">{t('pages.contacts.localModeTitle')}</div>
-              <p className="max-w-sm text-xs leading-5 text-ink-3">{t('pages.contacts.localModeHint')}</p>
+    <main className="organizer-page organizer-contacts">
+      <header className="organizer-heading">
+        <h1>{t('pages.contacts.title')}</h1>
+        {!localMode && (
+          <div className="organizer-switch ml-auto" role="group" aria-label={t('pages.contacts.title')}>
+            {TABS.map(({ key, labelKey, icon: Icon }) => (
               <button
-                type="button"
-                onClick={() => void exitLocalMode()}
-                className="mt-1 h-9 rounded-xl bg-primary px-4 text-xs font-medium text-white shadow-raise transition hover:bg-primary-hover"
+                key={key}
+                aria-pressed={tab === key}
+                onClick={() => setTab(key)}
               >
-                {t('pages.contacts.connectRocketChat')}
+                <Icon size={15} aria-hidden="true" />
+                {t(labelKey)}
               </button>
-            </div>
+            ))}
           </div>
-        ) : tab === 'members' ? <MembersTab onOpenCard={setCard} /> : <GroupsTab />}
-      </main>
+        )}
+      </header>
+      {localMode ? (
+        <div className="organizer-empty">
+          <Users size={32} strokeWidth={1.5} />
+          <h2>{t('pages.contacts.localModeTitle')}</h2>
+          <p>{t('pages.contacts.localModeHint')}</p>
+          <button
+            type="button"
+            onClick={() => void exitLocalMode()}
+            className="organizer-action mt-2"
+          >
+            {t('pages.contacts.connectRocketChat')}
+          </button>
+        </div>
+      ) : tab === 'members' ? <MembersTab onOpenCard={setCard} /> : <GroupsTab />}
       {card && <UserCard user={card} onClose={() => setCard(null)} />}
-    </div>
+    </main>
   );
 }

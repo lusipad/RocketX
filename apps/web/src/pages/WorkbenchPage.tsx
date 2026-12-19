@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
   Bookmark,
   Calendar,
@@ -19,6 +19,7 @@ import {
   Trash2,
   Wrench,
   XCircle,
+  X,
 } from 'lucide-react';
 import { useI18n, useT, type MessageKey } from '../i18n';
 import { myPrsOf, reviewPrsOf, useWorkbench, type WorkItem } from '../stores/workbench';
@@ -47,7 +48,9 @@ import {
   shouldFetchCustomQuery,
   type ParsedCustomQuery,
 } from '../stores/customQueries';
-import { fmtConvTime } from '../lib/format';
+import { fmtConvTime, useDayTick } from '../lib/format';
+import { pinyinMatch, usePinyinReady } from '../lib/pinyin';
+import { moveWorkControlFocus } from '../components/workNavigation';
 import { totalUnread } from '../lib/unread';
 import { toast } from '../stores/toast';
 import { SkeletonRows } from '../components/Skeleton';
@@ -92,8 +95,7 @@ function QueueRow({
         style={{ background: item.color }}
       />
       <span
-        className="w-20 shrink-0 truncate text-xs"
-        style={{ color: item.color }}
+        className="w-20 shrink-0 truncate text-xs text-ink-2"
         title={item.label}
       >
         {item.label}
@@ -103,22 +105,22 @@ function QueueRow({
         <span className="max-w-[40%] shrink-0 truncate text-xs text-ink-3">{item.meta}</span>
       )}
       {item.href ? (
-        <ExternalLink size={14} className="shrink-0 text-ink-3 opacity-0 group-hover:opacity-100" />
+        <ExternalLink size={14} className="shrink-0 text-ink-3 transition group-hover:translate-x-0.5 group-hover:text-ink group-focus-visible:text-ink" />
       ) : (
-        <ChevronRight size={14} className="shrink-0 text-ink-3 opacity-0 group-hover:opacity-100" />
+        <ChevronRight size={14} className="shrink-0 text-ink-3 transition group-hover:translate-x-0.5 group-hover:text-ink group-focus-visible:text-ink" />
       )}
     </>
   );
 
   const cls =
-    'group flex w-full items-center gap-2.5 border-b border-line px-4 py-2.5 text-left transition last:border-b-0 hover:bg-fill-2';
+    'group flex w-full items-center gap-2.5 rounded-lg px-2 py-3 text-left transition-colors hover:bg-fill-hover focus-visible:bg-fill-hover';
 
   return item.href ? (
-    <a href={item.href} target="_blank" rel="noreferrer" className={cls}>
+    <a data-queue-item title={item.title} href={item.href} target="_blank" rel="noreferrer" className={cls}>
       {inner}
     </a>
   ) : (
-    <button
+    <button data-queue-item title={item.title}
       onClick={() => {
         if (item.todo) onOpenTodo(item.todo);
         else if (item.event) onOpenCalendar();
@@ -127,6 +129,68 @@ function QueueRow({
     >
       {inner}
     </button>
+  );
+}
+
+// Move focus without opening a tab or a remote URL while browsing.
+function moveFocus(event: KeyboardEvent<HTMLElement>, selector: string) {
+  if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+  const { key, target } = event;
+  if (!(target instanceof HTMLElement) || !target.matches(selector)) return;
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(key)) return;
+  if (target instanceof HTMLInputElement && (key === 'Home' || key === 'End')) return;
+  const entries = [...event.currentTarget.querySelectorAll<HTMLElement>(selector)];
+  const index = entries.indexOf(target);
+  const next = key === 'Home' ? 0 : key === 'End' ? entries.length - 1 : index + (key === 'ArrowDown' ? 1 : -1);
+  if (!entries[next]) return;
+  event.preventDefault();
+  entries[next].focus();
+}
+
+function WorkbenchQueue({ queue, onOpenTodo, onOpenCalendar }: {
+  queue: QueueItem[];
+  onOpenTodo: (todo: Todo) => void;
+  onOpenCalendar: () => void;
+}) {
+  const t = useT();
+  const [query, setQuery] = useState('');
+  const input = useRef<HTMLInputElement>(null);
+  const pinyinReady = usePinyinReady();
+  const results = useMemo(() => queue.filter(item => pinyinMatch(query, item.title, item.meta, item.label)), [queue, query, pinyinReady]);
+  const reset = () => { setQuery(''); input.current?.focus(); };
+  const title = t('workbench.overview.card.pendingQueue');
+  return (
+    <section aria-label={title} className="shrink-0" onKeyDown={event => {
+      if (event.key === 'Escape' && query && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
+        event.preventDefault();
+        event.stopPropagation();
+        reset();
+      } else moveFocus(event, '[data-queue-item], input');
+    }}>
+      <div className="organizer-toolbar">
+        <h2 className="flex items-center gap-2 text-sm font-semibold text-ink">
+          {title}
+          <span role="status" className="text-xs font-normal text-ink-3 tabular-nums">
+            {query.trim() ? t('workbench.list.matchedCount', { count: results.length, total: queue.length }) : queue.length}
+          </span>
+        </h2>
+        <div className="organizer-filter">
+          <Search size={15} aria-hidden="true" />
+          <input ref={input} value={query} onChange={event => setQuery(event.target.value)}
+            aria-label={`${t('common.search')} · ${title}`} placeholder={t('common.search')} />
+          {query && <button type="button" onClick={reset} aria-label={t('pages.filter.clear')}><X size={14} /></button>}
+        </div>
+      </div>
+      <div className="mt-1 divide-y divide-line-soft">
+        {results.map(item => <QueueRow key={item.key} item={item} onOpenTodo={onOpenTodo} onOpenCalendar={onOpenCalendar} />)}
+      </div>
+      {!results.length && (
+        <div className="flex flex-col items-center gap-2 py-12 text-sm text-ink-3">
+          {t('nav.search.noResults')}
+          <button type="button" onClick={reset} className="organizer-link">{t('pages.filter.clear')}</button>
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -145,6 +209,8 @@ function QueryDialog({
   const [url, setUrl] = useState('');
   const parsed = url.trim() ? parseQueryUrl(url.trim(), adoBase) : null;
   const dialogRef = useDialogBehavior(onClose);
+  const fieldId = useId();
+  useEffect(() => { dialogRef.current?.querySelector('input')?.focus(); }, [dialogRef]);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onClick={onClose}>
@@ -154,7 +220,7 @@ function QueryDialog({
         aria-modal="true"
         aria-label={t('workbench.customQueryDialog.title')}
         tabIndex={-1}
-        className="w-[440px] rounded-xl bg-surface-4 shadow-raise shadow-xl"
+        className="max-h-[88vh] w-[440px] max-w-[94vw] overflow-y-auto rounded-2xl border border-line bg-surface-4 shadow-pop"
         onClick={(e) => e.stopPropagation()}
       >
         <header className="flex items-center justify-between border-b border-line px-5 py-3">
@@ -168,26 +234,30 @@ function QueryDialog({
             <XCircle size={16} />
           </button>
         </header>
-        <div className="space-y-4 p-5">
+        <form id={fieldId} className="space-y-4 p-5" onSubmit={event => {
+          event.preventDefault();
+          if (name.trim() && parsed) onSave(name.trim(), parsed);
+        }}>
           <div>
-            <label className="mb-1 block text-xs font-medium text-ink-2">{t('workbench.customQueryDialog.nameLabel')}</label>
+            <label htmlFor={`${fieldId}-name`} className="mb-1 block text-xs font-medium text-ink-2">{t('workbench.customQueryDialog.nameLabel')}</label>
             <input
+              id={`${fieldId}-name`}
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder={t('workbench.customQueryDialog.namePlaceholder')}
-              autoFocus
-              className="h-9 w-full rounded-md border border-line bg-surface-3 px-3 text-sm text-ink outline-none focus:border-primary"
+              className="h-9 w-full rounded-lg border border-line bg-surface-2 px-3 text-sm text-ink transition focus:border-ink-3 focus:bg-surface-3"
             />
           </div>
           <div>
-            <label className="mb-1 block text-xs font-medium text-ink-2">
+            <label htmlFor={`${fieldId}-url`} className="mb-1 block text-xs font-medium text-ink-2">
               {t('workbench.customQueryDialog.urlLabel')}
             </label>
             <input
+              id={`${fieldId}-url`}
               value={url}
               onChange={(e) => setUrl(e.target.value)}
               placeholder={t('workbench.customQueryDialog.urlPlaceholder')}
-              className="h-9 w-full rounded-md border border-line bg-surface-3 px-3 text-sm text-ink outline-none focus:border-primary"
+              className="h-9 w-full rounded-lg border border-line bg-surface-2 px-3 text-sm text-ink transition focus:border-ink-3 focus:bg-surface-3"
             />
             <p className="mt-1.5 text-xs text-ink-3">
               {t('workbench.customQueryDialog.urlHint')}
@@ -204,20 +274,18 @@ function QueryDialog({
               </p>
             )}
           </div>
-        </div>
+        </form>
         <footer className="flex justify-end gap-2 border-t border-line px-5 py-3">
           <button
             onClick={onClose}
-            className="h-8 rounded-md border border-line px-4 text-sm text-ink-2 hover:bg-fill-hover"
+            className="organizer-link"
           >
             {t('common.cancel')}
           </button>
           <button
-            onClick={() => {
-              if (name.trim() && parsed) onSave(name.trim(), parsed);
-            }}
+            type="submit" form={fieldId}
             disabled={!name.trim() || !parsed}
-            className="h-8 rounded-md bg-primary px-4 text-sm text-white hover:bg-primary-hover disabled:opacity-50"
+            className="organizer-action disabled:opacity-50"
           >
             {t('common.add')}
           </button>
@@ -245,6 +313,8 @@ function FavoriteDialog({
   const [size, setSize] = useState<FavSize>(existing?.size ?? 'small');
   const dialogTitle = existing ? t('workbench.favoriteDialog.editTitle') : t('workbench.favoriteDialog.addTitle');
   const dialogRef = useDialogBehavior(onClose);
+  const fieldId = useId();
+  useEffect(() => { dialogRef.current?.querySelector('input')?.focus(); }, [dialogRef]);
   const normalizedUrl = normalizeFavoriteUrl(url);
   const urlInvalid = !!url.trim() && !normalizedUrl;
 
@@ -274,37 +344,42 @@ function FavoriteDialog({
         aria-modal="true"
         aria-label={dialogTitle}
         tabIndex={-1}
-        className="w-[400px] rounded-xl bg-surface-4 shadow-raise shadow-xl"
+        className="max-h-[88vh] w-[400px] max-w-[94vw] overflow-y-auto rounded-2xl border border-line bg-surface-4 shadow-pop"
         onClick={(e) => e.stopPropagation()}
       >
         <header className="flex items-center justify-between border-b border-line px-5 py-3">
           <span className="text-base font-semibold text-ink">{dialogTitle}</span>
           <button onClick={onClose} className="text-ink-3 hover:text-ink" title={t('common.close')} aria-label={t('workbench.favoriteDialog.closeAria')}><XCircle size={16} /></button>
         </header>
-        <div className="space-y-4 p-5">
+        <form id={fieldId} className="space-y-4 p-5" onSubmit={event => {
+          event.preventDefault();
+          handleSave();
+        }}>
           <div>
-            <label className="mb-1 block text-xs font-medium text-ink-2">{t('workbench.favoriteDialog.titleLabel')}</label>
+            <label htmlFor={`${fieldId}-title`} className="mb-1 block text-xs font-medium text-ink-2">{t('workbench.favoriteDialog.titleLabel')}</label>
             <input
+              id={`${fieldId}-title`}
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               placeholder={t('workbench.favoriteDialog.titlePlaceholder')}
-              autoFocus
-              className="h-9 w-full rounded-md border border-line bg-surface-3 px-3 text-sm text-ink outline-none focus:border-primary"
+              className="h-9 w-full rounded-lg border border-line bg-surface-2 px-3 text-sm text-ink transition focus:border-ink-3 focus:bg-surface-3"
             />
           </div>
           <div>
-            <label className="mb-1 block text-xs font-medium text-ink-2">{t('workbench.favoriteDialog.urlLabel')}</label>
+            <label htmlFor={`${fieldId}-url`} className="mb-1 block text-xs font-medium text-ink-2">{t('workbench.favoriteDialog.urlLabel')}</label>
             <input
+              id={`${fieldId}-url`}
               value={url}
               onChange={(e) => setUrl(e.target.value)}
               placeholder="https://..."
-              className="h-9 w-full rounded-md border border-line bg-surface-3 px-3 text-sm text-ink outline-none focus:border-primary"
+              className="h-9 w-full rounded-lg border border-line bg-surface-2 px-3 text-sm text-ink transition focus:border-ink-3 focus:bg-surface-3"
             />
             {urlInvalid && <p className="mt-1 text-xs text-danger">{t('workbench.favoriteDialog.invalidUrl')}</p>}
           </div>
           <div>
-            <label className="mb-1 block text-xs font-medium text-ink-2">{t('workbench.favoriteDialog.iconLabel')}</label>
+            <label htmlFor={`${fieldId}-icon`} className="mb-1 block text-xs font-medium text-ink-2">{t('workbench.favoriteDialog.iconLabel')}</label>
             <input
+              id={`${fieldId}-icon`}
               value={icon}
               onChange={(e) => setIcon(e.target.value)}
               placeholder="📌"
@@ -314,12 +389,15 @@ function FavoriteDialog({
           </div>
           <div>
             <label className="mb-1.5 block text-xs font-medium text-ink-2">{t('workbench.favoriteDialog.colorLabel')}</label>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2.5" role="group" aria-label={t('workbench.favoriteDialog.colorLabel')} onKeyDown={moveWorkControlFocus}>
               {COLORS.map((c) => (
                 <button
-                  key={c}
+                  key={c} type="button"
+                  aria-pressed={color === c}
+                  aria-label={c}
+                  title={c}
                   onClick={() => setColor(c)}
-                  className={`h-5 w-5 rounded-full transition ${color === c ? 'ring-2 ring-offset-2 ring-primary' : 'hover:scale-110'}`}
+                  className={`h-6 w-6 rounded-full transition ${color === c ? 'ring-2 ring-offset-2 ring-offset-surface-4 ring-ink' : 'hover:scale-110'}`}
                   style={{ background: c }}
                 />
               ))}
@@ -327,27 +405,26 @@ function FavoriteDialog({
           </div>
           <div>
             <label className="mb-1.5 block text-xs font-medium text-ink-2">{t('workbench.favoriteDialog.sizeLabel')}</label>
-            <div className="flex gap-2">
+            <div className="organizer-switch" role="group" aria-label={t('workbench.favoriteDialog.sizeLabel')} onKeyDown={moveWorkControlFocus}>
               {(['small', 'medium', 'large'] as FavSize[]).map((s) => (
                 <button
-                  key={s}
+                  key={s} type="button"
                   onClick={() => setSize(s)}
-                  className={`h-8 flex-1 rounded-md border text-xs transition ${
-                    size === s ? 'border-primary bg-primary/5 text-primary' : 'border-line text-ink-2 hover:bg-fill-hover'
-                  }`}
+                  aria-pressed={size === s}
+                  className="flex-1"
                 >
                   {t(SIZE_LABEL_KEYS[s])}
                 </button>
               ))}
             </div>
           </div>
-        </div>
+        </form>
         <footer className="flex justify-end gap-2 border-t border-line px-5 py-3">
-          <button onClick={onClose} className="h-8 rounded-md border border-line px-4 text-sm text-ink-2 hover:bg-fill-hover">{t('common.cancel')}</button>
+          <button onClick={onClose} className="organizer-link">{t('common.cancel')}</button>
           <button
-            onClick={handleSave}
+            type="submit" form={fieldId}
             disabled={!title.trim() || !normalizedUrl}
-            className="h-8 rounded-md bg-primary px-4 text-sm text-white hover:bg-primary-hover disabled:opacity-50"
+            className="organizer-action disabled:opacity-50"
           >
             {existing ? t('common.save') : t('common.add')}
           </button>
@@ -557,8 +634,10 @@ export default function WorkbenchPage() {
     }
   }, [activeQuery, fetchQuery, visibleQueryState]);
 
+  const [pendingDelete, setPendingDelete] = useState<{ kind: 'query' | 'favorite'; id: string; label: string } | null>(null);
   const [favDialog, setFavDialog] = useState<{ existing?: Favorite } | null>(null);
 
+  useDayTick();
   const today = todayKey();
   const now = new Date();
   const hour = now.getHours();
@@ -648,16 +727,16 @@ export default function WorkbenchPage() {
     ];
 
   const refreshBar = connected && (
-    <div className="flex items-center gap-2">
+    <div className="flex shrink-0 items-center gap-2" aria-busy={loading}>
       {lastRefresh && !loading && (
-        <span className="text-xs text-ink-3">{t('workbench.updatedAt', { time: fmtConvTime(lastRefresh) })}</span>
+        <span className="hidden text-xs text-ink-3 xl:inline">{t('workbench.updatedAt', { time: fmtConvTime(lastRefresh) })}</span>
       )}
       <button
         onClick={() => void refresh()}
         disabled={loading}
-        className="flex h-8 items-center gap-1.5 rounded-md border border-line px-3 text-xs text-ink-2 transition hover:bg-fill-hover disabled:opacity-50"
+        className="organizer-link disabled:opacity-50"
       >
-        <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
+        <RefreshCw size={14} className={loading ? 'animate-spin motion-reduce:animate-none' : ''} />
         {t('common.refresh')}
       </button>
     </div>
@@ -668,21 +747,23 @@ export default function WorkbenchPage() {
 
   return (
     <div className="flex min-w-0 flex-1">
-      <aside className="flex w-[196px] shrink-0 flex-col border-r border-line bg-surface-2 p-3">
-        <div className="px-2.5 py-2 text-base font-semibold text-ink">{t('workbench.title')}</div>
+      {connected && <nav aria-label={t('workbench.title')} onKeyDown={event => moveFocus(event, '[data-workbench-tab]')}
+        className="flex w-[196px] shrink-0 flex-col overflow-y-auto border-r border-line bg-surface-2 px-2.5 pb-3 xl:w-[218px]">
+        <h1 className="flex h-[52px] shrink-0 items-center px-2.5 text-sm font-semibold text-ink">{t('workbench.title')}</h1>
         <div className="flex flex-col gap-0.5">
           {tabs.map(({ key, labelKey, icon: Icon, badge, danger }) => (
             <button
               key={key}
+              data-workbench-tab
               onClick={() => setTab(key)}
               aria-current={tab === key ? 'page' : undefined}
-              className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-sm transition ${
+              className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-sm transition-colors ${
                 tab === key
-                  ? 'bg-surface-4 font-medium text-ink shadow-raise ring-1 ring-line/80'
+                  ? 'bg-fill-active font-medium text-ink'
                   : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
               }`}
             >
-              <Icon size={16} className={tab === key ? 'text-primary' : ''} />
+              <Icon size={16} className="shrink-0" aria-hidden="true" />
               <span className="min-w-0 truncate">{t(labelKey)}</span>
               {badge ? (
                 <span
@@ -702,12 +783,14 @@ export default function WorkbenchPage() {
             <div className="mt-4 mb-1.5 px-2.5 text-xs font-medium text-ink-3">{t('workbench.sidebar.customQueries')}</div>
             <div className="flex flex-col gap-0.5">
             {customQueries.map((q) => (
-              <div key={q.id} className="group relative">
+              <div key={q.id} className="group relative flex min-w-0 items-center">
                 <button
+                  data-workbench-tab title={q.name}
+                  aria-current={tab === `query:${q.id}` ? 'page' : undefined}
                   onClick={() => setTab(`query:${q.id}`)}
-                  className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-sm transition ${
+                  className={`flex w-full items-center gap-2.5 rounded-lg py-1.5 pr-8 pl-2.5 text-sm transition-colors ${
                     tab === `query:${q.id}`
-                      ? 'bg-surface-4 font-medium text-ink shadow-raise ring-1 ring-line/80'
+                      ? 'bg-fill-active font-medium text-ink'
                       : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
                   }`}
                 >
@@ -720,15 +803,10 @@ export default function WorkbenchPage() {
                   )}
                 </button>
                 <button
-                  onClick={() => {
-                    removeQuery(q.id);
-                    updateQueryState((current) => removeCustomQueryLoad(current, q.id));
-                    if (tab === `query:${q.id}`) setTab('overview');
-                    toast.success(t('workbench.toast.deleted'));
-                  }}
+                  onClick={() => setPendingDelete({ kind: 'query', id: q.id, label: q.name })}
                   title={t('common.delete')}
-                  aria-label={t('common.delete')}
-                  className="absolute top-1 right-1 hidden h-5 w-5 items-center justify-center rounded text-ink-3 hover:text-danger group-hover:flex"
+                  aria-label={`${t('common.delete')} · ${q.name}`}
+                  className="absolute right-1 grid size-7 place-items-center rounded-md text-ink-3 hover:bg-fill-hover hover:text-danger pointer-fine:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
                 >
                   <Trash2 size={12} />
                 </button>
@@ -741,7 +819,7 @@ export default function WorkbenchPage() {
         {canUseCustomQueries && (
           <button
             onClick={() => setQueryDialog(true)}
-            className="mt-2 flex items-center gap-2 rounded-md px-2 py-1.5 text-xs text-ink-3 transition hover:bg-fill-hover hover:text-primary"
+            className="mb-3 mt-1 flex shrink-0 items-center gap-2 rounded-lg px-2.5 py-2 text-xs text-ink-2 transition hover:bg-fill-hover hover:text-ink"
           >
             <Plus size={14} />
             {t('workbench.sidebar.addQuery')}
@@ -750,12 +828,12 @@ export default function WorkbenchPage() {
 
         <button
           onClick={() => setModule('settings')}
-          className="mt-auto flex items-center gap-2 rounded-md px-2 py-1.5 text-xs text-ink-3 transition hover:bg-fill-hover hover:text-ink"
+          className="mt-auto flex shrink-0 items-center gap-2 rounded-lg px-2.5 py-2 text-xs text-ink-2 transition hover:bg-fill-hover hover:text-ink"
         >
           <Settings size={14} />
-          {connected ? t('workbench.sidebar.settings') : t('workbench.sidebar.connectAdo')}
+          {t('workbench.sidebar.settings')}
         </button>
-      </aside>
+      </nav>}
 
       {connected && tab === 'contributions' ? (
         <Suspense
@@ -769,16 +847,16 @@ export default function WorkbenchPage() {
         </Suspense>
       ) : connected && tab !== 'overview' ? (
         <main className="flex min-w-0 flex-1 flex-col bg-surface-3">
-          <div className="rcx-glass-header flex h-14 shrink-0 items-center justify-between border-b border-line px-6">
-            <span className="text-base font-semibold text-ink">
-              {activeQuery ? activeQuery.name : (activeTabItem ? t(activeTabItem.labelKey) : undefined)}
-              <span className="ml-2 text-xs font-normal text-ink-3">
-                {adoTitle}
-              </span>
-            </span>
+          <header className="rcx-glass-header flex min-h-[52px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line px-5 py-2">
+            <div className="flex min-w-0 flex-[1_1_140px] items-baseline gap-3">
+              <h2 title={activeQuery?.name} className="truncate text-sm font-semibold text-ink">
+                {activeQuery ? activeQuery.name : (activeTabItem ? t(activeTabItem.labelKey) : undefined)}
+              </h2>
+              <span title={adoTitle} className="hidden min-w-0 truncate text-xs text-ink-3 lg:block">{adoTitle}</span>
+            </div>
             {activeQuery ? (
-              <div className="flex items-center gap-2">
-                <div className="flex h-8 items-center rounded-xl border border-line bg-surface-2 p-0.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <div role="group" aria-label={activeQuery.name} className="work-view-switcher" onKeyDown={moveWorkControlFocus}>
                   {QUERY_VIEW_OPTIONS.map(({ key, labelKey, icon: Icon }) => {
                     const label = t(labelKey);
                     const active = (queryViews[activeQuery.id] ?? 'list') === key;
@@ -786,15 +864,12 @@ export default function WorkbenchPage() {
                       <button
                         key={key}
                         onClick={() => setQueryView(activeQuery.id, key)}
-                        className={`flex h-7 items-center gap-1 rounded-lg px-2.5 text-xs transition ${
-                          active
-                            ? 'bg-surface-4 font-medium text-ink shadow-raise'
-                            : 'text-ink-3 hover:text-ink'
-                        }`}
+                        aria-pressed={active}
+                        aria-label={label}
                         title={t('workbench.queryView.tooltip', { label })}
                       >
                         <Icon size={14} />
-                        {label}
+                        <span>{label}</span>
                       </button>
                     );
                   })}
@@ -802,13 +877,13 @@ export default function WorkbenchPage() {
                 <button
                   onClick={() => void fetchQuery(activeQuery, true)}
                   disabled={visibleQueryState.loading[activeQuery.id] !== undefined}
-                  className="flex h-8 items-center gap-1.5 rounded-md border border-line px-3 text-xs text-ink-2 transition hover:bg-fill-hover disabled:opacity-50"
+                  className="organizer-link disabled:opacity-50"
                 >
                   <RefreshCw
                     size={14}
                     className={
                       visibleQueryState.loading[activeQuery.id] !== undefined
-                        ? 'animate-spin'
+                        ? 'animate-spin motion-reduce:animate-none'
                         : ''
                     }
                   />
@@ -818,7 +893,7 @@ export default function WorkbenchPage() {
                   href={activeQuery.url}
                   target="_blank"
                   rel="noreferrer"
-                  className="flex h-8 items-center gap-1.5 rounded-md border border-line px-3 text-xs text-ink-2 transition hover:bg-fill-hover"
+                  className="organizer-link hover:bg-fill-hover"
                 >
                   <ExternalLink size={14} />
                   {t('workbench.customQuery.openInAdo')}
@@ -827,8 +902,13 @@ export default function WorkbenchPage() {
             ) : (
               refreshBar
             )}
-          </div>
-          <div className="flex min-h-0 flex-1 flex-col p-6">
+          </header>
+          <div className="flex min-h-0 flex-1 flex-col px-5 py-4">
+          {activeQuery && visibleQueryState.errors[activeQuery.id] && visibleQueryState.cache[activeQuery.id] && (
+            <div role="alert" className="mb-3 rounded-lg bg-danger/5 px-3 py-2 text-xs text-danger">
+              {visibleQueryState.errors[activeQuery.id]}
+            </div>
+          )}
           {activeQuery ? (
             visibleQueryState.loading[activeQuery.id] !== undefined &&
             !visibleQueryState.cache[activeQuery.id] ? (
@@ -842,7 +922,7 @@ export default function WorkbenchPage() {
                 </div>
                 <button
                   onClick={() => void fetchQuery(activeQuery, true)}
-                  className="mt-1 h-8 rounded-md bg-primary px-4 text-sm text-white hover:bg-primary-hover"
+                  className="organizer-action mt-1"
                 >
                   {t('common.retry')}
                 </button>
@@ -868,7 +948,7 @@ export default function WorkbenchPage() {
               <div className="text-sm text-danger">{adoError}</div>
               <button
                 onClick={() => void refresh()}
-                className="mt-1 h-8 rounded-md bg-primary px-4 text-sm text-white hover:bg-primary-hover"
+                className="organizer-action mt-1"
               >
                 {t('common.retry')}
               </button>
@@ -885,12 +965,12 @@ export default function WorkbenchPage() {
           </div>
         </main>
       ) : (
-        <main className="flex min-w-0 flex-1 overflow-hidden bg-surface-3">
-          {/* -------- 主区：待处理队列 -------- */}
-          <div className="flex min-w-0 flex-1 flex-col overflow-y-auto px-7 py-6">
-            <header className="flex shrink-0 items-start justify-between pb-5">
-              <div>
-                <h1 className="text-xl font-bold text-ink">
+        <main className="@container mx-auto flex min-w-0 max-w-[1440px] flex-1 flex-wrap content-start overflow-y-auto bg-surface-3">
+          <div className="flex w-full min-w-0 flex-col px-6 py-8 @min-[740px]:h-full @min-[740px]:flex-1 @min-[740px]:overflow-y-auto xl:px-10 xl:py-10">
+            <header className="flex shrink-0 items-start justify-between gap-3 pb-7">
+              <div className="min-w-0">
+                {!connected && <p className="mb-2 text-xs font-medium text-ink-3">{t('workbench.title')}</p>}
+                <h1 className="truncate text-xl font-semibold tracking-tight text-ink">
                   {displayName
                     ? t('workbench.overview.greetingNamed', { greeting, name: displayName })
                     : greeting}
@@ -922,45 +1002,12 @@ export default function WorkbenchPage() {
               </div>
             )}
 
-            {connected && (
-              <div className="mb-5 grid shrink-0 grid-cols-2 gap-3 lg:grid-cols-4">
-                <div className="rounded-2xl border border-line bg-surface-4 px-4 py-3 shadow-raise">
-                  <div className="text-xs text-ink-3">{t('workbench.overview.card.pendingQueue')}</div>
-                  <div className="mt-1 text-lg font-semibold text-ink">{queue.length}</div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setTab('workitems')}
-                  className="rounded-2xl border border-line bg-surface-4 px-4 py-3 text-left shadow-raise transition hover:border-primary/40 hover:shadow-card"
-                >
-                  <div className="text-xs text-ink-3">{t('workbench.overview.card.workItems')}</div>
-                  <div className="mt-1 text-lg font-semibold text-ink">{workItems.length}</div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTab('prs')}
-                  className="rounded-2xl border border-line bg-surface-4 px-4 py-3 text-left shadow-raise transition hover:border-primary/40 hover:shadow-card"
-                >
-                  <div className="text-xs text-ink-3">{t('workbench.overview.card.pullRequests')}</div>
-                  <div className="mt-1 text-lg font-semibold text-ink">{reviewPrs.length + myPrs.length}</div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTab('builds')}
-                  className="rounded-2xl border border-line bg-surface-4 px-4 py-3 text-left shadow-raise transition hover:border-primary/40 hover:shadow-card"
-                >
-                  <div className="text-xs text-ink-3">{t('workbench.overview.card.builds')}</div>
-                  <div className="mt-1 text-lg font-semibold text-ink">{builds.length}</div>
-                </button>
-              </div>
-            )}
-
             {connected && loading && !lastRefresh ? (
               <SkeletonRows rows={6} />
             ) : queue.length === 0 ? (
-              <div className="flex flex-1 flex-col items-center justify-center text-center">
-                <div className="flex flex-col items-center gap-2.5 rounded-2xl border border-line-soft bg-surface-2/60 px-10 py-8 shadow-raise">
-                  <CheckCircle2 size={32} className="text-success" />
+              <div className="flex min-h-56 flex-1 flex-col items-center justify-center text-center">
+                <div className="flex flex-col items-center gap-2.5">
+                  <CheckCircle2 size={30} strokeWidth={1.5} className="mb-1 text-ink-3" />
                   <div className="text-sm font-medium text-ink-2">{t('workbench.overview.emptyQueueTitle')}</div>
                   <div className="max-w-sm text-xs leading-relaxed text-ink-3">
                     {t('workbench.overview.emptyQueueDesc')}
@@ -968,21 +1015,16 @@ export default function WorkbenchPage() {
                 </div>
               </div>
             ) : (
-              <div className="overflow-hidden rounded-2xl border border-line bg-surface-4 shadow-card">
-                {queue.map((item) => (
-                  <QueueRow
-                    key={item.key}
-                    item={item}
-                    onOpenTodo={openTodoSource}
-                    onOpenCalendar={() => setModule('calendar')}
-                  />
-                ))}
-              </div>
+              <WorkbenchQueue queue={queue} onOpenTodo={openTodoSource} onOpenCalendar={() => {
+                setSelectedDate(today);
+                setCursor(today);
+                setModule('calendar');
+              }} />
             )}
 
             {/* 已配置 ADO 时给出完整列表的入口；没配就引导去连 */}
             {connected ? (
-              <div className="flex shrink-0 items-center gap-4 pt-4 text-xs text-ink-3">
+              <div className="mt-5 flex shrink-0 flex-wrap items-center gap-4 border-t border-line pt-4 text-xs text-ink-3">
                 <span>{adoTitle}</span>
                 <button onClick={() => setTab('workitems')} className="hover:text-primary">
                   {t('workbench.overview.footerWorkItems', { count: workItems.length })}
@@ -997,7 +1039,7 @@ export default function WorkbenchPage() {
             ) : (
               <button
                 onClick={() => setModule('settings')}
-                className="mt-4 flex shrink-0 items-center justify-center gap-2 rounded-lg border border-dashed border-line py-3 text-xs text-ink-3 transition hover:border-primary hover:text-primary"
+                className="mt-4 flex shrink-0 items-center justify-center gap-2 rounded-xl bg-surface-2 px-3 py-3 text-xs text-ink-2 transition hover:bg-fill-active hover:text-ink"
               >
                 <Wrench size={14} />
                 {t('workbench.overview.connectAdoBanner')}
@@ -1006,11 +1048,11 @@ export default function WorkbenchPage() {
           </div>
 
           {/* -------- 右栏：日程 + 收藏 -------- */}
-          <aside className="flex w-[288px] shrink-0 flex-col gap-5 overflow-y-auto border-l border-line bg-surface-2/50 px-4 py-6">
+          <aside className="flex w-full shrink-0 flex-col gap-6 border-line px-5 py-8 @max-[740px]:border-t @min-[740px]:h-full @min-[740px]:w-[260px] @min-[740px]:overflow-y-auto @min-[740px]:border-l @min-[940px]:w-[304px] xl:py-10">
             <section>
               <div className="flex items-center justify-between pb-2">
                 <div className="flex items-center gap-2">
-                  <Calendar size={14} className="text-primary" />
+                  <Calendar size={16} className="text-ink-2" />
                   <span className="text-sm font-semibold text-ink">{t('workbench.overview.todaySchedule')}</span>
                 </div>
                 <button
@@ -1056,12 +1098,12 @@ export default function WorkbenchPage() {
             <section className="border-t border-line pt-4">
               <div className="flex items-center justify-between pb-2">
                 <div className="flex items-center gap-2">
-                  <Bookmark size={14} className="text-primary" />
+                  <Bookmark size={16} className="text-ink-2" />
                   <span className="text-sm font-semibold text-ink">{t('workbench.overview.favorites')}</span>
                 </div>
                 <button
                   onClick={() => setFavDialog({})}
-                  className="flex h-6 w-6 items-center justify-center rounded text-ink-3 transition hover:bg-fill-hover hover:text-primary"
+                  className="flex size-7 items-center justify-center rounded-lg text-ink-3 transition hover:bg-fill-hover hover:text-ink"
                   title={t('workbench.favoriteDialog.addTitle')}
                 >
                   <Plus size={14} />
@@ -1071,58 +1113,33 @@ export default function WorkbenchPage() {
               {favorites.length === 0 ? (
                 <button
                   onClick={() => setFavDialog({})}
-                  className="w-full rounded-lg border border-dashed border-line py-3 text-xs text-ink-3 transition hover:border-primary hover:text-primary"
+                  className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-surface-2 py-2 text-xs text-ink-2 transition hover:bg-fill-active hover:text-ink"
                 >
-                  {t('workbench.overview.addFavoritePrompt')}
+                  <Plus size={14} />{t('workbench.overview.addFavoritePrompt')}
                 </button>
               ) : (
                 <div className="grid grid-cols-3 gap-2">
                   {favorites.map((fav) => (
-                    <a
-                      key={fav.id}
-                      href={fav.url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className={`group relative flex flex-col items-center justify-center gap-1.5 rounded-lg border border-line p-2.5 transition hover:border-primary/30 hover:shadow-sm ${SIZE_SPAN[fav.size]}`}
-                    >
-                      <div
-                        className="flex h-8 w-8 items-center justify-center rounded-lg text-base"
-                        style={{ background: `${fav.color}18` }}
-                      >
-                        {fav.icon || <ExternalLink size={14} style={{ color: fav.color }} />}
-                      </div>
-                      <span className="w-full truncate text-center text-xs text-ink">
-                        {fav.title}
-                      </span>
-
-                      <div className="absolute top-1 right-1 flex gap-0.5 opacity-0 transition group-hover:opacity-100">
-                        <button
-                          onClick={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            setFavDialog({ existing: fav });
-                          }}
-                          title={t('common.edit')}
-                          aria-label={t('common.edit')}
-                          className="flex h-5 w-5 items-center justify-center rounded bg-surface-4/80 text-ink-3 hover:text-primary"
-                        >
-                          <Pencil size={12} />
+                    <div key={fav.id} className={`group relative min-w-0 rounded-xl bg-surface-2 transition hover:bg-fill-active focus-within:bg-fill-active ${SIZE_SPAN[fav.size]}`}>
+                      <a href={fav.url} title={fav.title} target="_blank" rel="noreferrer"
+                        className="flex flex-col items-center justify-center gap-2 rounded-xl px-2 pt-3 pb-2 pointer-coarse:pb-9">
+                        <span className="grid size-8 place-items-center rounded-lg text-base" style={{ background: `${fav.color}18` }}>
+                          {fav.icon || <ExternalLink size={15} style={{ color: fav.color }} />}
+                        </span>
+                        <span className="w-full truncate text-center text-xs text-ink">{fav.title}</span>
+                      </a>
+                      <div className="absolute top-1 right-1 flex rounded-lg bg-surface-4 shadow-raise transition-opacity pointer-fine:pointer-events-none pointer-fine:opacity-0 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 pointer-coarse:inset-x-1 pointer-coarse:top-auto pointer-coarse:bottom-1 pointer-coarse:justify-center">
+                        <button type="button" onClick={() => setFavDialog({ existing: fav })} title={t('common.edit')}
+                          aria-label={`${t('common.edit')} · ${fav.title}`} className="grid size-7 place-items-center rounded-lg text-ink-2 hover:bg-fill-hover">
+                          <Pencil size={13} />
                         </button>
-                        <button
-                          onClick={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            removeFav(fav.id);
-                            toast.success(t('workbench.toast.deleted'));
-                          }}
-                          title={t('common.delete')}
-                          aria-label={t('common.delete')}
-                          className="flex h-5 w-5 items-center justify-center rounded bg-surface-4/80 text-ink-3 hover:text-danger"
-                        >
-                          <Trash2 size={12} />
+                        <button type="button" onClick={() => setPendingDelete({ kind: 'favorite', id: fav.id, label: fav.title })}
+                          title={t('common.delete')} aria-label={`${t('common.delete')} · ${fav.title}`}
+                          className="grid size-7 place-items-center rounded-lg text-ink-2 hover:bg-danger/10 hover:text-danger">
+                          <Trash2 size={13} />
                         </button>
                       </div>
-                    </a>
+                    </div>
                   ))}
                 </div>
               )}
@@ -1133,6 +1150,21 @@ export default function WorkbenchPage() {
 
       {favDialog && (
         <FavoriteDialog existing={favDialog.existing} onClose={() => setFavDialog(null)} />
+      )}
+      {pendingDelete && (
+        <ConfirmDialog
+          title={t('common.delete')} message={pendingDelete.label} confirmLabel={t('common.delete')}
+          onClose={() => setPendingDelete(null)}
+          onConfirm={() => {
+            const { kind, id } = pendingDelete;
+            if (kind === 'query') {
+              removeQuery(id);
+              updateQueryState(current => removeCustomQueryLoad(current, id));
+              if (tab === `query:${id}`) setTab('overview');
+            } else removeFav(id);
+            toast.success(t('workbench.toast.deleted'));
+          }}
+        />
       )}
       {pendingMove && (
         <ConfirmDialog

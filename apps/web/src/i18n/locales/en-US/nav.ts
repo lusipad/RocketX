@@ -1,6 +1,18 @@
 import type { zhNav } from '../zh-CN/nav';
 
 export const enNav = {
+  'nav.workspace.previous': 'Back',
+  'nav.workspace.next': 'Forward',
+  'nav.workspace.new': 'New chat',
+  'nav.workspace.workspace': 'Workspace',
+  'nav.workspace.tools': 'Tools',
+  'nav.workspace.configure': 'Set up AI',
+  'nav.workspace.pin': 'Pin to sidebar',
+  'nav.workspace.unpin': 'Unpin',
+  'nav.workspace.pinned': 'Pinned',
+  'nav.workspace.projects': 'Projects',
+  'nav.workspace.search': 'Search',
+  'nav.workspace.open': 'Open workspace menu',
   'nav.module.messages': 'Messages',
   'nav.module.workbench': 'Workbench',
   'nav.module.butlerView': 'Butler',
@@ -137,6 +149,10 @@ export const enNav = {
 
   'nav.alias.withReal': '{alias} ({real})',
 
+  'nav.search.clearQuery': 'Clear search',
+  'nav.search.move': 'Navigate',
+  'nav.search.open': 'Open',
+  'nav.search.cycle': 'Switch scope',
   'nav.search.tab.all': 'All',
   'nav.search.tab.convs': 'Chats',
   'nav.search.tab.messages': 'Messages',
@@ -166,7 +182,7 @@ export const enNav = {
   'nav.search.commandCenterAria': 'Command Center',
   'nav.search.globalSearchAria': 'Global Search',
   'nav.search.commandCenterPlaceholder': 'Press Enter for next unread, or type to search',
-  'nav.search.globalSearchPlaceholder': 'Search chats, messages, files, people, and work (Tab to switch)',
+  'nav.search.globalSearchPlaceholder': 'Search chats, messages, files…',
   'nav.search.createButlerTaskTitle': 'Create an AI Butler task using the active runtime to find real info',
   'nav.search.createButlerTask': 'Create Task',
   'nav.search.filters': 'Filters',

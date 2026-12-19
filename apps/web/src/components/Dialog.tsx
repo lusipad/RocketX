@@ -16,18 +16,26 @@ const FOCUSABLE = [
 export function useDialogBehavior(onClose: () => void, active = true) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
+  const returnFocus = useRef<HTMLElement | null>(null);
   onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!active) return;
-    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    // StrictMode can run this effect again after the dialog has already taken focus.
+    if (!dialogRef.current?.contains(document.activeElement)) {
+      returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
+    const previousFocus = returnFocus.current;
     const frame = requestAnimationFrame(() => {
       const dialog = dialogRef.current;
       if (!dialog || dialog.contains(document.activeElement)) return;
-      dialog.querySelector<HTMLElement>(FOCUSABLE)?.focus() ?? dialog.focus();
+      const first = [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)].find(item => item.getClientRects().length);
+      (first ?? dialog).focus();
     });
 
     const onKey = (event: KeyboardEvent) => {
+      if (event.isComposing || event.defaultPrevented ||
+          (event.target instanceof Element && event.target.closest('[data-context-menu]'))) return;
       const dialog = dialogRef.current;
       if (!dialog) return;
       const openDialogs = [...document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]')]
@@ -40,7 +48,7 @@ export function useDialogBehavior(onClose: () => void, active = true) {
         onCloseRef.current();
         return;
       }
-      if (event.key !== 'Tab') return;
+      if (event.key !== 'Tab' || (event.target instanceof Element && event.target.hasAttribute('data-cycle-tabs'))) return;
 
       const focusable = [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)]
         .filter((item) => item.getClientRects().length > 0);
@@ -100,7 +108,7 @@ export default function Dialog({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-xs"
+      className="rx-dialog-scrim fixed inset-0 z-50 flex items-center justify-center"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -112,7 +120,7 @@ export default function Dialog({
         aria-label={title}
         tabIndex={-1}
         style={{ width, maxWidth: 'calc(100vw - 2rem)' }}
-        className="flex max-h-[76vh] flex-col overflow-hidden rounded-2xl border border-line bg-surface-4 shadow-pop"
+        className="flex max-h-[min(86dvh,880px)] flex-col overflow-hidden rounded-2xl border border-line bg-panel shadow-pop"
       >
         <header className="flex items-start justify-between border-b border-line-soft px-5 pt-4 pb-3">
           <div className="min-w-0">
@@ -128,7 +136,7 @@ export default function Dialog({
           </button>
         </header>
         <div className="min-h-0 flex-1 overflow-y-auto">{children}</div>
-        {footer && <footer className="flex items-center justify-end gap-2 border-t border-line-soft bg-surface-2/50 px-5 py-3.5">{footer}</footer>}
+        {footer && <footer className="flex items-center justify-end gap-2 border-t border-line-soft px-5 py-3.5">{footer}</footer>}
       </div>
     </div>
   );
@@ -164,7 +172,7 @@ export function ConfirmDialog({
         <>
           <button
             onClick={onClose}
-            className="h-8 rounded-md border border-line px-4 text-sm text-ink-2 transition hover:bg-fill-hover"
+            className="h-9 rounded-lg border border-line px-4 text-sm text-ink-2 transition hover:bg-fill-hover"
           >
             {t('common.cancel')}
           </button>
@@ -173,8 +181,8 @@ export function ConfirmDialog({
               onConfirm();
               onClose();
             }}
-            className={`h-8 rounded-md px-4 text-sm text-white transition hover:opacity-90 ${
-              danger ? 'bg-danger' : 'bg-primary'
+            className={`h-9 rounded-lg px-4 text-sm font-medium transition hover:opacity-90 ${
+              danger ? 'bg-red-600 text-white' : 'bg-(--action-bg) text-(color:--action-fg)'
             }`}
           >
             {resolvedConfirmLabel}

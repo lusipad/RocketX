@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
   ChevronLeft,
   CircleDot,
@@ -7,16 +7,19 @@ import {
   ListTodo,
   Plus,
   Repeat,
-
+  PanelRight,
+  CalendarDays,
   CornerUpRight,
 } from 'lucide-react';
 import { useI18n, useT, type MessageKey } from '../i18n';
+import { useDayTick } from '../lib/format';
 import { formatDate } from '../i18n/format';
 import { openButlerSource } from '../lib/butlerSourceNavigation';
 import {
   useCalendar,
   monthGrid,
   weekDays,
+  startOfWeek,
   dateKey,
   parseDate,
   eventsInRange,
@@ -124,7 +127,7 @@ function unifyForDate(
     items.push({
       type: 'todo',
       id: todo.id,
-      title: todo.note || todo.excerpt || emptyContent,
+      title: todo.note || todo.excerpt || todo.title || emptyContent,
       color: isOverdue(todo, today) ? '#f54a45' : todo.done ? '#8f959e' : '#3370ff',
       done: todo.done,
       overdue: isOverdue(todo, today),
@@ -151,6 +154,7 @@ function unifyForDate(
  */
 function MonthCell({
   date,
+  dateLabel,
   isCurrentMonth,
   isToday,
   isSelected,
@@ -158,11 +162,14 @@ function MonthCell({
   todos,
   workItems,
   onSelect,
+  onDateKey,
+  onShowAgenda,
   onPick,
   onCreate,
   onToggleDone,
 }: {
   date: Date;
+  dateLabel: string;
   isCurrentMonth: boolean;
   isToday: boolean;
   isSelected: boolean;
@@ -170,6 +177,8 @@ function MonthCell({
   todos: Todo[];
   workItems: WorkItem[];
   onSelect: () => void;
+  onDateKey: (event: KeyboardEvent<HTMLButtonElement>, date: Date) => void;
+  onShowAgenda: () => void;
   onPick: (e: CalendarEvent) => void;
   onCreate: () => void;
   onToggleDone: (id: string, date: string) => void;
@@ -200,13 +209,13 @@ function MonthCell({
     ...todos.map((todo) => ({
       key: `t${todo.id}`,
       color: isOverdue(todo) ? '#f54a45' : '#3370ff',
-      label: `☑ ${todo.note || todo.excerpt || todo.title || t('pages.todos.emptyContent')}`,
+      label: todo.note || todo.excerpt || todo.title || t('pages.todos.emptyContent'),
       done: todo.done,
-      onClick: onSelect,
+      onClick: onShowAgenda,
     })),
     ...workItems.map((w) => ({
       key: `w${w.id}`,
-      color: dayKey < todayKey() ? '#f54a45' : '#7f3bf5',
+      color: dayKey < todayKey() && !isWorkItemDone(w.state) ? '#f54a45' : '#7f3bf5',
       label: `#${w.id} ${w.title}`,
       done: false,
       onClick: () => w.webUrl && void openExternal(w.webUrl),
@@ -214,84 +223,95 @@ function MonthCell({
   ];
 
   const MAX = 3;
-
   return (
     <div
       onClick={onSelect}
       onDoubleClick={onCreate}
-      className={`group flex min-h-0 cursor-pointer flex-col border-r border-b border-line p-1 transition last:border-r-0 ${
-        isSelected ? 'bg-primary-light/40' : 'hover:bg-fill-hover'
-      } ${isCurrentMonth ? '' : 'bg-fill-1/50'}`}
+      className="planner-day"
+      data-selected={isSelected}
+      data-outside={!isCurrentMonth}
       title={t('pages.calendar.doubleClickCreate')}
     >
-      <div className="flex shrink-0 items-center justify-between px-0.5">
-        <span
-          className={`flex h-5 w-5 items-center justify-center rounded-full text-xs ${
-            isToday
-              ? 'bg-primary font-medium text-white'
-              : isCurrentMonth
-                ? 'text-ink'
-                : 'text-ink-3'
-          }`}
+      <div className="flex shrink-0 items-center justify-between">
+        <button
+          type="button"
+          className="planner-date"
+          data-calendar-date={dayKey}
+          aria-pressed={isSelected}
+          aria-current={isToday ? 'date' : undefined}
+          aria-label={dateLabel}
+          tabIndex={isSelected ? 0 : -1}
+          onKeyDown={(event) => onDateKey(event, date)}
         >
           {date.getDate()}
-        </span>
+        </button>
         <button
-          onClick={(e) => {
-            e.stopPropagation();
+          type="button"
+          tabIndex={isSelected ? 0 : -1}
+          onClick={(event) => {
+            event.stopPropagation();
             onCreate();
           }}
-          className="text-ink-3 opacity-0 transition group-hover:opacity-100 hover:text-primary"
+          onDoubleClick={(event) => event.stopPropagation()}
+          className="planner-add"
           title={t('pages.calendar.newEvent')}
         >
-          <Plus size={12} />
+          <Plus size={14} />
         </button>
       </div>
 
-      <div className="mt-0.5 min-h-0 flex-1 space-y-0.5 overflow-hidden">
+      <div className="mt-1 min-h-0 flex-1 space-y-0.5 overflow-hidden" onDoubleClick={(event) => {
+        if (event.target !== event.currentTarget) event.stopPropagation();
+      }}>
         {items.slice(0, MAX).map((it) => (
-          <button
+          <div
             key={it.key}
-            onClick={(e) => {
-              e.stopPropagation();
-              it.onClick();
-            }}
-            className={`flex w-full items-center gap-1 rounded px-1 py-px text-left text-xs leading-tight transition hover:bg-fill-active ${
-              it.done ? 'opacity-50' : ''
-            }`}
+            className={`flex items-center gap-1 rounded px-1 text-xs leading-tight transition hover:bg-fill-active ${it.done ? 'opacity-60' : ''}`}
           >
             {it.onToggle ? (
-              <span
+              <button
+                type="button"
                 role="checkbox"
                 aria-checked={it.done}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  it.onToggle!();
+                onClick={(event) => {
+                  event.stopPropagation();
+                  it.onToggle?.();
                 }}
-                className="flex h-2.5 w-2.5 shrink-0 cursor-pointer items-center justify-center rounded-full"
-                style={{
-                  background: it.done ? it.color : 'transparent',
-                  border: `1.5px solid ${it.color}`,
-                }}
+                className="grid h-5 shrink-0 place-items-center"
                 title={t(it.done ? 'pages.calendar.markUndone' : 'pages.calendar.markDone')}
-              />
+              >
+                <span
+                  className="h-3 w-3 rounded-full"
+                  style={{ background: it.done ? it.color : 'transparent', border: `1.5px solid ${it.color}` }}
+                />
+              </button>
             ) : (
-              <span
-                className="h-1.5 w-1.5 shrink-0 rounded-full"
-                style={{ background: it.color }}
-              />
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: it.color }} />
             )}
-            <span
-              className={`min-w-0 flex-1 truncate text-ink-2 ${it.done ? 'line-through' : ''}`}
+            <button
+              type="button"
+              title={it.label}
+              onClick={(event) => {
+                event.stopPropagation();
+                it.onClick();
+              }}
+              className={`min-w-0 flex-1 truncate py-px text-left text-ink-2 ${it.done ? 'line-through' : ''}`}
             >
               {it.label}
-            </span>
-          </button>
+            </button>
+          </div>
         ))}
         {items.length > MAX && (
-          <div className="px-1 text-xs text-ink-3">
+          <button
+            type="button"
+            className="block w-full truncate rounded px-1 text-left text-xs text-ink-3 hover:bg-fill-hover hover:text-ink"
+            onClick={(event) => {
+              event.stopPropagation();
+              onShowAgenda();
+            }}
+          >
             {tp(items.length - MAX, 'pages.calendar.moreItemsOne', 'pages.calendar.moreItemsOther')}
-          </div>
+          </button>
         )}
       </div>
     </div>
@@ -310,35 +330,33 @@ function EventItem({
   const t = useT();
   const origin = item.type === 'event' ? (item.raw as CalendarEvent).origin : undefined;
   return (
-    <button
-      onClick={onClick}
-      className={`group flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left transition hover:bg-fill-hover ${
-        item.done ? 'opacity-60' : ''
-      }`}
-    >
-      <span
-        role={onToggle ? 'checkbox' : undefined}
-        aria-checked={onToggle ? item.done : undefined}
-        onClick={
-          onToggle
-            ? (e) => {
-                e.stopPropagation();
-                onToggle();
-              }
-            : undefined
-        }
-        className={`mt-0.5 h-3.5 w-3.5 shrink-0 rounded-full ${onToggle ? 'cursor-pointer' : ''}`}
-        style={{
-          background: item.done ? item.color : 'transparent',
-          border: `2px solid ${item.color}`,
-        }}
-        title={onToggle ? t(item.done ? 'pages.calendar.markUndone' : 'pages.calendar.markDone') : undefined}
-      />
+    <div className={`flex items-start gap-2 rounded-lg px-3 py-2 transition focus-within:bg-fill-hover hover:bg-fill-hover ${item.done ? 'opacity-60' : ''}`}>
+      {onToggle ? (
+        <button
+          type="button"
+          role="checkbox"
+          aria-checked={!!item.done}
+          onClick={onToggle}
+          className="grid h-6 w-5 shrink-0 place-items-center rounded-md"
+          title={t(item.done ? 'pages.calendar.markUndone' : 'pages.calendar.markDone')}
+        >
+          <span
+            className="h-3.5 w-3.5 rounded-full"
+            style={{ background: item.done ? item.color : 'transparent', border: `2px solid ${item.color}` }}
+          />
+        </button>
+      ) : (
+        <span className="mx-1.5 mt-2 h-2 w-2 shrink-0 rounded-full" style={{ background: item.color }} />
+      )}
       <div className="min-w-0 flex-1">
-        <div className={`text-sm ${item.done ? 'text-ink-3 line-through' : 'text-ink'}`}>
+        <button
+          type="button"
+          onClick={onClick}
+          className={`block w-full text-left text-sm break-words ${item.done ? 'text-ink-3 line-through' : 'text-ink'}`}
+        >
           {item.title}
-        </div>
-        <div className="flex items-center gap-2 text-xs text-ink-3">
+        </button>
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-ink-3">
           {item.time && (
             <span className="flex items-center gap-0.5">
               <Clock size={12} /> {item.time}
@@ -356,24 +374,15 @@ function EventItem({
           )}
           {/* 有出处就让它能回去——一条日程脱离上下文就成了「这是啥来着」 */}
           {origin && (
-            <span
-              role="button"
-              tabIndex={0}
+            <button
+              type="button"
               title={t('pages.calendar.backToSource', { label: origin.label })}
-              onClick={(event) => {
-                event.stopPropagation();
-                void openButlerSource(origin);
-              }}
-              onKeyDown={(event) => {
-                if (event.key !== 'Enter' && event.key !== ' ') return;
-                event.preventDefault();
-                event.stopPropagation();
-                void openButlerSource(origin);
-              }}
-              className="flex max-w-40 items-center gap-0.5 truncate text-primary hover:underline"
+              onClick={() => void openButlerSource(origin)}
+              className="flex max-w-40 items-center gap-0.5 text-primary hover:underline"
             >
-              <CornerUpRight size={12} className="shrink-0" /> {origin.label}
-            </span>
+              <CornerUpRight size={12} className="shrink-0" />
+              <span className="truncate">{origin.label}</span>
+            </button>
           )}
           {item.type === 'workitem' && (
             <span className="flex items-center gap-0.5">
@@ -385,11 +394,19 @@ function EventItem({
           )}
         </div>
       </div>
-    </button>
+    </div>
   );
 }
 
+// 切换月份时夹在目标月的最后一天，避免 1 月 31 日跳过整个 2 月。
+function shiftMonth(date: Date, offset: number) {
+  const last = new Date(date.getFullYear(), date.getMonth() + offset + 1, 0);
+  last.setDate(Math.min(date.getDate(), last.getDate()));
+  return last;
+}
+
 export default function CalendarPage() {
+  useDayTick();
   const { t, locale } = useI18n();
   const events = useCalendar((s) => s.events);
   const view = useCalendar((s) => s.view);
@@ -421,8 +438,8 @@ export default function CalendarPage() {
     }
   }, [wbConfig, wbLastRefresh, wbRefresh]);
   const setSelectedDate = useCalendar((s) => s.setSelectedDate);
-  const prev = useCalendar((s) => s.prev);
-  const next = useCalendar((s) => s.next);
+  const [agendaOpen, setAgendaOpen] = useState(true);
+  const grid = useRef<HTMLDivElement>(null);
   const goToday = useCalendar((s) => s.today);
 
   const todos = useTodos((s) => s.todos);
@@ -438,10 +455,8 @@ export default function CalendarPage() {
 
   const today = todayKey();
 
-  const cursorDate = useMemo(() => {
-    const [y, m, d] = cursor.split('-').map(Number);
-    return new Date(y, m - 1, d);
-  }, [cursor]);
+  const cursorDate = useMemo(() => parseDate(cursor), [cursor]);
+  const fullDate = useMemo(() => new Intl.DateTimeFormat(locale, { dateStyle: 'full' }), [locale]);
 
   const headerLabel = useMemo(() => {
     if (locale === 'zh-CN') {
@@ -474,18 +489,43 @@ export default function CalendarPage() {
     return formatDate(cursorDate, { year: 'numeric', month: 'long', day: 'numeric' }, locale);
   }, [view, cursorDate, locale]);
 
+  const gridAnchor = view === 'month' ? `${cursor.slice(0, 7)}-01` : cursor;
   const gridDates = useMemo(() => {
-    if (view === 'month') return monthGrid(cursorDate.getFullYear(), cursorDate.getMonth());
-    if (view === 'week') return weekDays(cursorDate);
-    return [cursorDate];
-  }, [view, cursorDate]);
+    const date = parseDate(gridAnchor);
+    if (view === 'month') return monthGrid(date.getFullYear(), date.getMonth());
+    if (view === 'week') return weekDays(date);
+    return [date];
+  }, [view, gridAnchor]);
 
-  const eventMap = useMemo(() => eventsInRange(events, gridDates), [events, gridDates]);
+  // 一次按日期分组，避免每个格子扫描全部工作项。同月切换选中日期时复用索引。
+  const month = useMemo(() => {
+    if (view !== 'month') return null;
+    const eventMap = eventsInRange(events, gridDates);
+    const days = gridDates.map((date) => {
+      const key = dateKey(date);
+      return { date, key, events: eventMap.get(key) ?? [], todos: [] as Todo[], workItems: [] as WorkItem[] };
+    });
+    const byDate = new Map(days.map((day) => [day.key, day]));
+    for (const todo of todos) {
+      if (todo.due && !todo.done) byDate.get(todo.due)?.todos.push(todo);
+    }
+    for (const item of workItems) {
+      const due = adoDateToLocal(item.dueDate);
+      if (due) byDate.get(due)?.workItems.push(item);
+    }
+    // 以每周日程最多的一天计算最小行高，最多三项和一行折叠入口。
+    const rows = Array.from({ length: days.length / 7 }, (_, index) => {
+      const week = days.slice(index * 7, index * 7 + 7);
+      const items = Math.max(...week.map((day) => day.events.length + day.todos.length + day.workItems.length));
+      return `minmax(${Math.max(5, 3 + Math.min(items, 4) * 1.5)}rem, 1fr)`;
+    }).join(' ');
+    return { days, rows };
+  }, [view, gridDates, events, todos, workItems]);
   const emptyTodoContent = t('pages.todos.emptyContent');
 
   const selectedItems = useMemo(
     () => (selectedDate ? unifyForDate(events, todos, workItems, selectedDate, emptyTodoContent) : []),
-    [events, todos, workItems, selectedDate, emptyTodoContent],
+    [events, todos, workItems, selectedDate, today, emptyTodoContent],
   );
 
   const todayItems = useMemo(
@@ -505,67 +545,95 @@ export default function CalendarPage() {
     }
   };
 
-  return (
-    <div className="flex min-w-0 flex-1">
-      {/* 左侧日历面板 */}
-      <main className="flex min-w-0 flex-1 flex-col bg-surface-3">
-        {/* 顶栏 */}
-        <header className="rcx-glass-header flex h-14 shrink-0 items-center justify-between border-b border-line px-5">
-          <div className="flex items-center gap-3">
-            <span className="text-base font-semibold text-ink">{headerLabel}</span>
-            <div className="flex items-center gap-0.5 rounded-xl border border-line-soft bg-surface-2 p-0.5">
-              <button
-                onClick={prev}
-                title={t(PREV_LABEL_KEYS[view])}
-                aria-label={t(PREV_LABEL_KEYS[view])}
-                className="flex h-7 w-7 items-center justify-center rounded-lg text-ink-2 transition hover:bg-surface-4 hover:text-ink"
-              >
-                <ChevronLeft size={16} />
-              </button>
-              <button
-                onClick={goToday}
-                className="h-7 rounded-lg px-2.5 text-xs font-medium text-ink-2 transition hover:bg-surface-4 hover:text-ink"
-              >
-                {t('pages.calendar.today')}
-              </button>
-              <button
-                onClick={next}
-                title={t(NEXT_LABEL_KEYS[view])}
-                aria-label={t(NEXT_LABEL_KEYS[view])}
-                className="flex h-7 w-7 items-center justify-center rounded-lg text-ink-2 transition hover:bg-surface-4 hover:text-ink"
-              >
-                <ChevronRight size={16} />
-              </button>
-            </div>
-          </div>
-          <div className="flex items-center gap-2.5">
-            <div className="flex rounded-xl border border-line bg-surface-2 p-0.5">
-              {(['month', 'week', 'day'] as CalendarView[]).map((v) => (
-                <button
-                  key={v}
-                  onClick={() => setView(v)}
-                  className={`h-7 rounded-lg px-3 text-xs transition ${
-                    view === v
-                      ? 'bg-surface-4 font-medium text-ink shadow-raise'
-                      : 'text-ink-2 hover:text-ink'
-                  }`}
-                >
-                  {t(VIEW_LABEL_KEYS[v])}
-                </button>
-              ))}
-            </div>
-            <button
-              onClick={() => setDialog({ mode: 'create', defaultDate: selectedDate ?? today })}
-              className="flex h-8 items-center gap-1.5 rounded-xl bg-primary px-3.5 text-xs font-medium text-white shadow-raise transition hover:bg-primary-hover"
-            >
-              <Plus size={14} />
-              {t('pages.calendar.newEvent')}
-            </button>
-          </div>
-        </header>
+  const selectDate = (key: string) => {
+    setCursor(key);
+    setSelectedDate(key);
+  };
+  const changePeriod = (direction: 1 | -1) => {
+    const date = new Date(cursorDate);
+    if (view === 'month') {
+      selectDate(dateKey(shiftMonth(date, direction)));
+    } else {
+      date.setDate(date.getDate() + direction * (view === 'week' ? 7 : 1));
+      selectDate(dateKey(date));
+    }
+  };
+  const moveDate = (event: KeyboardEvent<HTMLButtonElement>, date: Date) => {
+    if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey || event.nativeEvent.isComposing) return;
+    let target = new Date(date);
+    switch (event.key) {
+      case 'ArrowLeft': target.setDate(date.getDate() - 1); break;
+      case 'ArrowRight': target.setDate(date.getDate() + 1); break;
+      case 'ArrowUp': target.setDate(date.getDate() - 7); break;
+      case 'ArrowDown': target.setDate(date.getDate() + 7); break;
+      case 'Home': target = startOfWeek(date); break;
+      case 'End': target = weekDays(date)[6]; break;
+      case 'PageUp': target = shiftMonth(date, -1); break;
+      case 'PageDown': target = shiftMonth(date, 1); break;
+      default: return;
+    }
+    event.preventDefault();
+    const key = dateKey(target);
+    selectDate(key);
+    requestAnimationFrame(() => grid.current?.querySelector<HTMLButtonElement>(`[data-calendar-date="${key}"]`)?.focus());
+  };
+  const toggleLabel = t(agendaOpen ? 'pages.calendar.hideAgenda' : 'pages.calendar.showAgenda');
 
+  return (
+    <div className="planner min-w-0 flex-1">
+      <header className="planner-toolbar">
+        <h1 className="text-lg font-semibold tracking-tight text-ink" aria-live="polite">{headerLabel}</h1>
+        <div className="flex items-center gap-0.5">
+          <button
+            onClick={() => changePeriod(-1)}
+            title={t(PREV_LABEL_KEYS[view])}
+            aria-label={t(PREV_LABEL_KEYS[view])}
+            className="organizer-link"
+          >
+            <ChevronLeft size={16} />
+          </button>
+          <button onClick={goToday} className="organizer-link">{t('pages.calendar.today')}</button>
+          <button
+            onClick={() => changePeriod(1)}
+            title={t(NEXT_LABEL_KEYS[view])}
+            aria-label={t(NEXT_LABEL_KEYS[view])}
+            className="organizer-link"
+          >
+            <ChevronRight size={16} />
+          </button>
+        </div>
+        <div className="ml-auto flex flex-wrap items-center gap-3">
+          <div className="organizer-switch">
+            {(['month', 'week', 'day'] as CalendarView[]).map((v) => (
+              <button key={v} aria-pressed={view === v} onClick={() => setView(v)}>
+                {t(VIEW_LABEL_KEYS[v])}
+              </button>
+            ))}
+          </div>
+          <button
+            onClick={() => setDialog({ mode: 'create', defaultDate: selectedDate ?? today })}
+            className="organizer-action"
+          >
+            <Plus size={15} />
+            {t('pages.calendar.newEvent')}
+          </button>
+          <button
+            type="button"
+            className="organizer-link"
+            onClick={() => setAgendaOpen((open) => !open)}
+            aria-expanded={agendaOpen}
+            aria-controls="calendar-agenda"
+            aria-label={toggleLabel}
+            title={toggleLabel}
+          >
+            <PanelRight size={17} />
+          </button>
+        </div>
+      </header>
+
+      <main className="flex min-h-0 min-w-0 flex-col bg-surface-3">
         {/* 日历网格 */}
-        {view === 'month' ? (
+        {month ? (
           <div className="flex flex-1 flex-col overflow-hidden">
             {/* 星期头（按周起始日排，国内习惯周一） */}
             <div className="grid grid-cols-7 border-b border-line bg-surface-4">
@@ -580,34 +648,35 @@ export default function CalendarPage() {
                 之前一个 100px 高的格子里只画三个 1.5px 的圆点 —— 月视图的价值就是
                 「扫一眼这个月有什么」，只给点等于没给。 */}
             <div
+              ref={grid}
               className="grid flex-1 grid-cols-7 overflow-y-auto"
-              style={{ gridTemplateRows: `repeat(${gridDates.length / 7}, minmax(0, 1fr))` }}
+              style={{ gridTemplateRows: month.rows }}
             >
-              {gridDates.map((d) => {
-                const key = dateKey(d);
-                const dayEvents = eventMap.get(key) ?? [];
-                const dayTodos = todos.filter((t) => t.due === key && !t.done);
-                const dayWorkItems = workItems.filter((w) => adoDateToLocal(w.dueDate) === key);
-                return (
-                  <MonthCell
-                    key={key}
-                    date={d}
-                    isCurrentMonth={d.getMonth() === cursorDate.getMonth()}
-                    isToday={key === today}
-                    isSelected={key === selectedDate}
-                    events={dayEvents}
-                    todos={dayTodos}
-                    workItems={dayWorkItems}
-                    onSelect={() => {
-                      setSelectedDate(key);
-                      if (d.getMonth() !== cursorDate.getMonth()) setCursor(key);
-                    }}
-                    onPick={(e) => setDialog({ mode: 'edit', event: e })}
-                    onCreate={() => setDialog({ mode: 'create', defaultDate: key })}
-                    onToggleDone={toggleEventDone}
-                  />
-                );
-              })}
+              {month.days.map((day) => (
+                <MonthCell
+                  key={day.key}
+                  date={day.date}
+                  dateLabel={fullDate.format(day.date)}
+                  isCurrentMonth={day.date.getMonth() === cursorDate.getMonth()}
+                  isToday={day.key === today}
+                  isSelected={day.key === (selectedDate ?? cursor)}
+                  events={day.events}
+                  todos={day.todos}
+                  workItems={day.workItems}
+                  onDateKey={moveDate}
+                  onSelect={() => selectDate(day.key)}
+                  onShowAgenda={() => {
+                    selectDate(day.key);
+                    setAgendaOpen(true);
+                  }}
+                  onPick={(e) => setDialog({ mode: 'edit', event: e })}
+                  onCreate={() => {
+                    selectDate(day.key);
+                    setDialog({ mode: 'create', defaultDate: day.key });
+                  }}
+                  onToggleDone={toggleEventDone}
+                />
+              ))}
             </div>
           </div>
         ) : (
@@ -629,9 +698,9 @@ export default function CalendarPage() {
       </main>
 
       {/* 右侧详情面板 */}
-      <aside className="flex w-[300px] shrink-0 flex-col border-l border-line bg-surface-2/60">
+      <aside id="calendar-agenda" hidden={!agendaOpen} className="planner-agenda">
         {/* 选中日期的日程 */}
-        <div className="border-b border-line bg-surface-3/60 px-4 py-3.5">
+        <div className="px-4 py-3.5">
           <div className="flex items-center justify-between">
             <span className="text-sm font-semibold text-ink">
               {selectedDate
@@ -668,7 +737,7 @@ export default function CalendarPage() {
             <div className="py-1">
               {selectedItems.map((item) => (
                 <EventItem
-                  key={item.id}
+                  key={`${item.type}-${item.id}`}
                   item={item}
                   onClick={() => handleItemClick(item)}
                   onToggle={
@@ -683,13 +752,14 @@ export default function CalendarPage() {
             </div>
           ) : (
             selectedDate && (
-              <div className="flex flex-col items-center gap-2 py-12 text-center">
+              <div className="flex flex-col items-center gap-2 py-10 text-center">
+                <CalendarDays size={24} className="text-ink-3" strokeWidth={1.5} />
                 <div className="text-xs text-ink-3">{t('pages.calendar.noEvents')}</div>
                 <button
                   onClick={() => setDialog({ mode: 'create', defaultDate: selectedDate })}
-                  className="text-xs text-primary transition hover:underline"
+                  className="organizer-link"
                 >
-                  {t('pages.calendar.addEvent')}
+                  <Plus size={14} />{t('pages.calendar.addEvent')}
                 </button>
               </div>
             )
@@ -703,7 +773,7 @@ export default function CalendarPage() {
               </div>
               {todayItems.map((item) => (
                 <EventItem
-                  key={`today-${item.id}`}
+                  key={`today-${item.type}-${item.id}`}
                   item={item}
                   onClick={() => handleItemClick(item)}
                   onToggle={
@@ -734,16 +804,13 @@ export default function CalendarPage() {
                   <button
                     key={todo.id}
                     onClick={() => {
-                      if (todo.due) {
-                        setSelectedDate(todo.due);
-                        setCursor(todo.due);
-                      }
+                      if (todo.due) selectDate(todo.due);
                     }}
                     className="flex w-full items-center gap-2.5 px-4 py-1.5 text-left transition hover:bg-fill-hover"
                   >
                     <span className="h-2 w-2 shrink-0 rounded-full bg-primary" />
                     <span className="min-w-0 flex-1 truncate text-xs text-ink">
-                      {todo.note || todo.excerpt}
+                      {todo.note || todo.excerpt || todo.title || emptyTodoContent}
                     </span>
                     <span className="shrink-0 text-xs text-ink-3">{todo.due}</span>
                   </button>

@@ -1,7 +1,8 @@
-import { useState } from 'react';
-import { Download, FileText, FolderOpen, Trash2 } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { Download, FileText, FolderOpen, Loader2, Search, Trash2 } from 'lucide-react';
 import { useDownloadHistory } from '../stores/downloadHistory';
 import { toast } from '../stores/toast';
+import ProductivityFilter from '../components/ProductivityFilter';
 import { ConfirmDialog } from '../components/Dialog';
 import { isAbsoluteLocalPath } from '../lib/downloadHistory';
 import { openDownloadedPath } from '../platform/desktopCommands';
@@ -29,6 +30,12 @@ export default function DownloadsPage() {
   const [busy, setBusy] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
 
+  const [query, setQuery] = useState('');
+  const term = query.trim().toLocaleLowerCase();
+  const matching = useMemo(() => !term ? records : records.filter((record) =>
+    [record.fileName, record.path, record.source?.roomName].some((field) => field?.toLocaleLowerCase().includes(term)),
+  ), [records, term]);
+
   const openRecord = async (id: string, path: string, reveal: boolean) => {
     if (!isAbsoluteLocalPath(path)) {
       toast.error(t('pages.downloads.invalidPath'));
@@ -45,16 +52,14 @@ export default function DownloadsPage() {
   };
 
   return (
-    <main className="flex min-w-0 flex-1 flex-col bg-surface-3">
-      <header className="rcx-glass-header flex shrink-0 items-center justify-between border-b border-line px-6 py-4">
-        <div>
-          <h1 className="text-lg font-semibold text-ink">{t('pages.downloads.title')}</h1>
-          <p className="mt-0.5 text-xs text-ink-3">{t('pages.downloads.subtitle')}</p>
-        </div>
-        {records.length > 0 && (
+    <main className="organizer-page">
+      <header className="organizer-heading">
+        <h1>{t('pages.downloads.title')}</h1>
+        {records.length > 0 && !term && (
           <button
             onClick={() => setConfirmClear(true)}
-            className="flex items-center gap-1.5 rounded-xl border border-line bg-surface-4 px-3 py-1.5 text-xs text-ink-2 shadow-raise transition hover:border-danger/40 hover:bg-danger/5 hover:text-danger"
+            disabled={busy !== null}
+            className="organizer-link is-destructive ml-auto"
           >
             <Trash2 size={14} />
             {t('pages.downloads.clearHistory')}
@@ -62,68 +67,75 @@ export default function DownloadsPage() {
         )}
       </header>
 
-      {records.length === 0 ? (
-        <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
-          <div className="flex flex-col items-center rounded-2xl border border-line-soft bg-surface-2/60 px-10 py-9 shadow-raise">
-            <span className="flex h-14 w-14 items-center justify-center rounded-2xl border border-line bg-surface-4 text-ink-3 shadow-raise">
-              <Download size={26} strokeWidth={1.6} />
-            </span>
-            <div className="mt-4 text-sm font-medium text-ink-2">{t('pages.downloads.emptyTitle')}</div>
-            <div className="mt-1 text-xs text-ink-3">{t('pages.downloads.emptyHint')}</div>
-          </div>
-        </div>
-      ) : (
-        <div className="min-h-0 flex-1 overflow-y-auto p-6">
-          <div className="overflow-hidden rounded-2xl border border-line bg-surface-4 shadow-card">
-            {records.map((record) => (
-              <div
-                key={record.id}
-                className="group flex items-center gap-3.5 border-b border-line-soft px-4 py-3.5 transition last:border-b-0 hover:bg-fill-2/70"
-              >
-                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-primary-light text-primary">
-                  <FileText size={17} />
-                </span>
-                <div className="min-w-0 flex-1">
-                  <div className="truncate text-sm font-medium text-ink" title={record.fileName}>
-                    {record.fileName}
-                  </div>
-                  <div className="mt-0.5 truncate text-xs text-ink-3" title={record.path}>
-                    {record.path}
-                  </div>
-                  <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-ink-3">
-                    {record.source && (
-                      <span
-                        className="truncate rounded-md bg-fill-1 px-1.5 py-0.5"
-                        title={`${record.source.roomName} · ${record.source.messageId}`}
-                      >
-                        {t('pages.downloads.source', { roomName: record.source.roomName })}
-                      </span>
-                    )}
-                    <span>{completedAtLabel(record.completedAt, locale)}</span>
-                  </div>
-                </div>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <button
-                    onClick={() => void openRecord(record.id, record.path, false)}
-                    disabled={busy !== null}
-                    className="rounded-xl border border-line bg-surface-4 px-3 py-1.5 text-xs text-ink-2 shadow-raise transition hover:border-primary/40 hover:bg-fill-hover hover:text-primary disabled:opacity-50"
-                  >
-                    {t('pages.downloads.openFile')}
-                  </button>
-                  <button
-                    onClick={() => void openRecord(record.id, record.path, true)}
-                    disabled={busy !== null}
-                    className="flex items-center gap-1.5 rounded-xl border border-line bg-surface-4 px-3 py-1.5 text-xs text-ink-2 shadow-raise transition hover:border-primary/40 hover:bg-fill-hover hover:text-primary disabled:opacity-50"
-                  >
-                    <FolderOpen size={14} />
-                    {t('pages.downloads.openFolder')}
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
+      {records.length > 0 && (
+        <div className="organizer-toolbar">
+          <p className="min-w-48 flex-1 text-xs text-ink-3">{t('pages.downloads.subtitle')}</p>
+          <ProductivityFilter value={query} onChange={setQuery} label={t('pages.downloads.filter')} />
         </div>
       )}
+
+      <div className="organizer-list">
+        {matching.length === 0 && (
+          <div className="organizer-empty" role="status">
+            {term ? <Search size={32} strokeWidth={1.5} /> : <Download size={32} strokeWidth={1.5} />}
+            <h2>{t(term ? 'nav.search.noResults' : 'pages.downloads.emptyTitle')}</h2>
+            {term ? (
+              <button type="button" className="organizer-link" onClick={() => setQuery('')}>
+                {t('pages.filter.clear')}
+              </button>
+            ) : <p>{t('pages.downloads.emptyHint')}</p>}
+          </div>
+        )}
+        {matching.map((record) => (
+          <div key={record.id} className="organizer-row flex items-center gap-3.5 py-3.5">
+            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-fill-2 text-ink-2">
+              <FileText size={19} strokeWidth={1.6} />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-sm font-medium text-ink" title={record.fileName}>
+                {record.fileName}
+              </div>
+              <div className="mt-0.5 truncate text-xs text-ink-3" title={record.path}>
+                {record.path}
+              </div>
+              <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-ink-3">
+                {record.source && (
+                  <span
+                    className="truncate rounded-md bg-fill-1 px-1.5 py-0.5"
+                    title={`${record.source.roomName} · ${record.source.messageId}`}
+                  >
+                    {t('pages.downloads.source', { roomName: record.source.roomName })}
+                  </span>
+                )}
+                <span>{completedAtLabel(record.completedAt, locale)}</span>
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                data-list-entry
+                onClick={() => void openRecord(record.id, record.path, false)}
+                disabled={busy !== null}
+                aria-busy={busy === `${record.id}:open`}
+                className="organizer-link"
+              >
+                {busy === `${record.id}:open` && <Loader2 size={14} className="animate-spin motion-reduce:animate-none" />}
+                {t('pages.downloads.openFile')}
+              </button>
+              <button
+                onClick={() => void openRecord(record.id, record.path, true)}
+                disabled={busy !== null}
+                aria-busy={busy === `${record.id}:reveal`}
+                className="organizer-link"
+              >
+                {busy === `${record.id}:reveal`
+                  ? <Loader2 size={14} className="animate-spin motion-reduce:animate-none" />
+                  : <FolderOpen size={14} />}
+                {t('pages.downloads.openFolder')}
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
 
       {confirmClear && (
         <ConfirmDialog

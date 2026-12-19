@@ -1,12 +1,15 @@
-import { useEffect, useRef, useState, type DragEvent } from 'react';
+import { useEffect, useRef, useState, type DragEvent, type MouseEvent } from 'react';
 import {
+  ArrowLeft,
   AtSign,
   Bot,
   ChevronDown,
   Files,
   FolderOpen,
   Info,
-  MessageCircle,
+  ArrowUpRight,
+  MessageSquare,
+  SquarePen,
   MoreHorizontal,
   ListRestart,
   Pin,
@@ -36,6 +39,7 @@ import { displayName, useAliases } from '../stores/aliases';
 import Avatar from './Avatar';
 import MessageList from './MessageList';
 import Composer from './Composer';
+import { StartDMDialog } from './NewChatDialogs';
 import ContextMenu from './ContextMenu';
 import { useKernelContributions } from '../kernel/registry';
 import {
@@ -68,26 +72,27 @@ function HeaderButton({
   icon: Icon,
   label,
   active,
+  expanded,
   onClick,
 }: {
   icon: typeof Pin;
   label: string;
   active?: boolean;
-  onClick?: () => void;
+  expanded?: boolean;
+  onClick: (event: MouseEvent<HTMLButtonElement>) => void;
 }) {
   return (
     <button
+      type="button"
       title={label}
+      aria-label={label}
+      aria-pressed={expanded === undefined ? active : undefined}
+      aria-expanded={expanded}
+      onMouseDown={(event) => { if (expanded) event.stopPropagation(); }}
       onClick={onClick}
-      className={`flex h-7 w-7 items-center justify-center rounded-lg transition ${
-        active
-          ? 'bg-primary-light text-primary'
-          : onClick
-            ? 'text-ink-2 hover:bg-fill-hover'
-            : 'cursor-not-allowed text-ink-2 opacity-60'
-      }`}
+      className={`chat-icon-btn ${active || expanded ? 'is-active' : ''}`}
     >
-      <Icon size={16} />
+      <Icon size={17} aria-hidden="true" />
     </button>
   );
 }
@@ -95,7 +100,9 @@ function HeaderButton({
 export default function ChatArea({
   hasUnread,
   onNextUnread,
+  singlePane = false,
 }: {
+  singlePane?: boolean;
   hasUnread: boolean;
   onNextUnread: () => void;
 }) {
@@ -152,6 +159,7 @@ export default function ChatArea({
         .filter(([, expire]) => expire > Date.now())
         .map(([name]) => name)
     : [];
+  const [newChat, setNewChat] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [draggingShare, setDraggingShare] = useState(false);
   const [draggingAi, setDraggingAi] = useState(false);
@@ -215,12 +223,19 @@ export default function ChatArea({
     wasButlerPanelOpen.current = butlerPanelOpen;
   }, [butlerPanelOpen]);
 
+  useEffect(() => {
+    setMoreMenu(null);
+    setAgentProjectMenu(null);
+    setRoomAiMenu(null);
+    setNewChat(false);
+  }, [activeRid]);
+
   if (!activeRid) {
     if (localMode) {
       return (
         <main className="flex flex-1 flex-col items-center justify-center bg-surface-3 px-6 text-center">
-          <div className="flex max-w-lg flex-col items-center gap-4 rounded-2xl border border-line bg-surface-4 px-10 py-9 shadow-card">
-            <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-primary-light text-primary shadow-raise">
+          <div className="flex max-w-lg flex-col items-center gap-4 px-10 py-9">
+            <div className="text-ink">
               <Bot size={32} />
             </div>
             <div>
@@ -234,7 +249,7 @@ export default function ChatArea({
                 <button
                   type="button"
                   onClick={() => setModule('butler-view')}
-                  className="h-9 rounded-xl bg-primary px-4 text-xs font-medium text-white shadow-raise transition hover:bg-primary-hover"
+                  className="chat-action-primary"
                 >
                   {t('chat.area.openButler')}
                 </button>
@@ -259,20 +274,37 @@ export default function ChatArea({
       );
     }
     return (
-      <main className="flex flex-1 flex-col items-center justify-center bg-surface-3 p-6">
-        <div className="flex flex-col items-center gap-4 rounded-2xl border border-line-soft bg-surface-2/60 px-10 py-9 shadow-raise">
-          <div className="flex h-16 w-16 items-center justify-center rounded-2xl border border-line bg-surface-4 shadow-raise">
-            <MessageCircle size={30} className="text-primary" />
-          </div>
-          <div className="text-sm font-medium text-ink-2">{t('chat.area.emptySelect')}</div>
-          <div className="flex items-center gap-1.5 text-xs text-ink-3">
-            <span>{t('chat.area.emptyTipPrefix')}</span>
-            <kbd className="rounded-md border border-line bg-surface-4 px-1.5 py-0.5 font-sans text-2xs font-medium text-ink-2 shadow-raise">Ctrl</kbd>
-            <span>+</span>
-            <kbd className="rounded-md border border-line bg-surface-4 px-1.5 py-0.5 font-sans text-2xs font-medium text-ink-2 shadow-raise">K</kbd>
-            <span>{t('chat.area.emptyTipSuffix')}</span>
+      <main className="chat-home flex min-w-0 flex-1 flex-col items-center justify-center overflow-y-auto bg-surface-3 p-5">
+        <div className="my-auto w-full max-w-xl">
+          <h1 className="mb-6 text-center text-2xl font-medium tracking-tight text-ink">{t('chat.area.emptySelect')}</h1>
+          <button type="button" className="chat-home-search" onClick={() => useUI.getState().setSwitcherOpen(true)}>
+            <Search size={17} />
+            <span className="mr-auto truncate">{t('chat.area.findConversation')}</span>
+            <kbd className="font-sans text-xs">Ctrl K</kbd>
+          </button>
+          <div className="mt-5 space-y-0.5">
+            <button type="button" onClick={() => setNewChat(true)}>
+              <SquarePen size={16} />
+              <span>{t('chat.area.startConversation')}</span>
+              <ArrowUpRight size={15} />
+            </button>
+            {hasUnread && (
+              <button type="button" onClick={onNextUnread}>
+                <ListRestart size={16} />
+                <span>{t('chat.area.nextUnread')}</span>
+                <ArrowUpRight size={15} />
+              </button>
+            )}
+            {features.butler && (
+              <button type="button" onClick={() => setModule('butler-view')}>
+                <MessageSquare size={16} />
+                <span>{t('chat.area.openButler')}</span>
+                <ArrowUpRight size={15} />
+              </button>
+            )}
           </div>
         </div>
+        {newChat && <StartDMDialog onClose={() => setNewChat(false)} />}
       </main>
     );
   }
@@ -364,7 +396,7 @@ export default function ChatArea({
   return (
     <>
       <main
-        className="relative flex min-w-0 flex-1 flex-col bg-surface-3"
+        className="chat-room relative flex min-w-0 flex-1 flex-col bg-surface-3"
         onDragOver={(e) => {
           if (!canCompose) return;
           if (hasAiParticipantDrag(e.dataTransfer)) {
@@ -394,26 +426,39 @@ export default function ChatArea({
         }}
         onDrop={onDrop}
       >
-        <header className="rcx-glass-header flex h-14 shrink-0 items-center justify-between border-b border-line px-4">
+        <header className="chat-header flex min-h-[46px] shrink-0 items-center gap-2 px-4 py-1.5">
+          {singlePane && (
+            <button type="button" className="chat-icon-btn" aria-label={t('chat.area.backToList')}
+              onClick={() => {
+                useChat.getState().closeRoom();
+                requestAnimationFrame(() => {
+                  const list = document.querySelector('.chat-directory');
+                  const previous = activeRid && list?.querySelector<HTMLElement>(`[data-chat-entry="${CSS.escape(activeRid)}"]`);
+                  (previous || list?.querySelector<HTMLElement>('[data-chat-entry]'))?.focus();
+                });
+              }}>
+              <ArrowLeft size={18} />
+            </button>
+          )}
           {/* 头像点开群信息（飞书就是这个交互） */}
           <button
             onClick={() => togglePanel({ kind: 'info' })}
-            className="mr-2.5 shrink-0 rounded-lg transition hover:opacity-80"
+            className="chat-room-avatar shrink-0 rounded-lg transition hover:opacity-80"
             title={t('chat.area.viewRoomInfo')}
           >
             <Avatar
               name={name}
               username={avatarUsername}
               roomId={avatarUsername ? undefined : activeRid}
-              size={36}
+              size={24}
               status={peerStatus}
             />
           </button>
           <div className="min-w-0 flex-1">
-            <div className="flex min-w-0 items-center gap-2">
+            <div className="chat-room-heading flex min-w-0 items-center gap-1.5">
               <button
                 onClick={() => togglePanel({ kind: 'info' })}
-                className="min-w-0 truncate text-base font-semibold text-ink transition hover:text-primary"
+                className="chat-room-name min-w-0 truncate rounded-md text-sm font-medium text-ink transition hover:text-ink-2"
                 title={t('chat.area.viewRoomInfo')}
               >
                 {name}
@@ -421,7 +466,7 @@ export default function ChatArea({
               {memberCount ? (
                 <button
                   onClick={() => togglePanel({ kind: 'members' })}
-                  className={`flex items-center gap-0.5 rounded px-1 text-xs transition hover:bg-fill-hover ${
+                  className={`chat-member-count flex items-center gap-1 rounded-md px-1 text-xs transition hover:bg-fill-hover ${
                     rightPanel?.kind === 'members' ? 'text-primary' : 'text-ink-3'
                   }`}
                   title={t('chat.area.viewMembers')}
@@ -431,25 +476,27 @@ export default function ChatArea({
                 </button>
               ) : null}
               {features.sharedAgent && !agentPresence ? (
-                <div className="flex h-7 shrink-0 overflow-hidden rounded-full border border-line bg-surface-4 text-xs font-medium text-ink-2 shadow-raise transition hover:border-primary/40">
+                <div className="chat-host-controls flex h-7 shrink-0 items-stretch rounded-lg border border-line text-xs font-medium text-ink-2">
                   <button
                     aria-label={t('chat.area.configureAiHosting')}
                     title={t('chat.area.configureAiHostingTooltip')}
                     onClick={() => setPanel({ kind: 'agent', tmid: agentSessionKey })}
-                    className="flex items-center gap-1.5 px-2.5 transition hover:bg-primary-light hover:text-primary"
+                    className="flex items-center gap-1.5 rounded-l-lg px-2 transition hover:bg-fill-hover hover:text-ink"
                   >
                     <Bot size={14} />
-                    {t('chat.area.aiHosting')}
+                    <span className="chat-host-label">{t('chat.area.aiHosting')}</span>
                   </button>
                   <button
                     type="button"
                     aria-label={t('chat.area.selectAiProjectAria')}
                     title={t('chat.area.selectAiProjectTooltip')}
+                    aria-expanded={!!agentProjectMenu}
+                    onMouseDown={(event) => { if (agentProjectMenu) event.stopPropagation(); }}
                     onClick={(event) => {
                       const rect = event.currentTarget.getBoundingClientRect();
-                      setAgentProjectMenu({ x: rect.right - 180, y: rect.bottom + 4 });
+                      setAgentProjectMenu(agentProjectMenu ? null : { x: rect.right - 180, y: rect.bottom + 4 });
                     }}
-                    className="flex w-7 items-center justify-center border-l border-line transition hover:bg-primary-light hover:text-primary"
+                    className="flex w-6 items-center justify-center rounded-r-lg border-l border-line transition hover:bg-fill-hover hover:text-ink"
                   >
                     <ChevronDown size={13} />
                   </button>
@@ -464,18 +511,18 @@ export default function ChatArea({
                     username: agentPresence.username,
                   })}
                   onClick={() => setPanel({ kind: 'agent', tmid: agentSessionKey })}
-                  className="flex h-7 max-w-[300px] shrink-0 items-center gap-1.5 rounded-full border border-primary/30 bg-gradient-to-r from-primary-light to-surface-4 px-2.5 text-xs text-primary shadow-raise transition hover:border-primary/50 hover:from-primary-light/90 hover:to-primary-light/50"
+                  className="chat-active-host flex h-7 max-w-[260px] shrink-0 items-center gap-1.5 rounded-lg border border-line px-2 text-xs text-ink-2 transition hover:bg-fill-hover hover:text-ink"
                 >
                   <span className="relative flex h-2 w-2 shrink-0">
                     {agentBusy ? <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-primary opacity-50" /> : null}
                     <span className={`relative inline-flex h-2 w-2 rounded-full ${agentPresence.status === 'interrupted' ? 'bg-ink-3' : agentPresence.status === 'waiting-approval' ? 'bg-warning' : 'bg-primary'}`} />
                   </span>
                   <Bot size={14} className="shrink-0" />
-                  <span className="shrink-0 font-semibold">{t('chat.area.aiHosting')}</span>
-                  <span className="h-3 w-px shrink-0 bg-primary/25" />
-                  <span className="shrink-0 text-xs font-medium">{agentStatus}</span>
+                  <span className="chat-host-label shrink-0 font-medium">{t('chat.area.aiHosting')}</span>
+                  <span className="chat-host-label h-3 w-px shrink-0 bg-line-strong" />
+                  <span className="chat-host-status shrink-0 text-xs font-medium">{agentStatus}</span>
                   {agentPresence.environmentName ? (
-                    <span className="hidden min-w-0 truncate border-l border-primary/20 pl-1.5 text-xs text-ink-3 2xl:inline">
+                    <span className="chat-host-environment min-w-0 truncate border-l border-line-strong pl-1.5 text-xs text-ink-3">
                       {agentPresence.environmentName}
                     </span>
                   ) : null}
@@ -512,7 +559,7 @@ export default function ChatArea({
                         ? t('chat.aiParticipant.policyEveryMessage')
                         : t('chat.aiParticipant.policyMentionOnly'),
                   })}
-                  className="flex h-7 max-w-[280px] shrink-0 cursor-grab items-center gap-1.5 rounded-full border border-primary/30 bg-primary-light/80 px-2.5 text-xs font-medium text-primary shadow-raise transition hover:border-primary/50 hover:bg-primary-light active:cursor-grabbing"
+                  className="chat-ai-participant flex h-7 max-w-[240px] shrink-0 cursor-grab items-center gap-1.5 rounded-lg bg-fill-2 px-2 text-xs font-medium text-ink-2 transition hover:bg-fill-hover hover:text-ink active:cursor-grabbing"
                 >
                   <Bot size={13} className="shrink-0" />
                   <span className="truncate">
@@ -550,7 +597,7 @@ export default function ChatArea({
               room?.topic && <div className="truncate text-xs text-ink-3">{room.topic}</div>
             )}
           </div>
-          <div className="flex items-center gap-0.5 rounded-xl border border-line-soft bg-surface-2/80 p-0.5">
+          <div className="chat-header-actions flex items-center gap-0.5">
             {hasUnread ? (
               <HeaderButton
                 icon={ListRestart}
@@ -579,12 +626,11 @@ export default function ChatArea({
             <HeaderButton
               icon={MoreHorizontal}
               label={t('chat.area.more')}
-              active={rightPanel?.kind === 'starred'}
-              onClick={() => {
-                setMoreMenu(null);
-                const btn = document.activeElement as HTMLElement;
-                const rect = btn?.getBoundingClientRect();
-                setMoreMenu(rect ? { x: rect.right - 140, y: rect.bottom + 4 } : { x: 0, y: 0 });
+              active={!!rightPanel && ['starred', 'info', 'files', 'members', 'mentions'].includes(rightPanel.kind)}
+              expanded={!!moreMenu}
+              onClick={(event) => {
+                const rect = event.currentTarget.getBoundingClientRect();
+                setMoreMenu(moreMenu ? null : { x: rect.right - 160, y: rect.bottom + 4 });
               }}
             />
           </div>
@@ -739,12 +785,12 @@ export default function ChatArea({
                 setPanel({ kind: 'butler' });
                 useUI.getState().seedRoomButler(activeRid, formatChatMessagesForButlerPrompt(payload));
               }}
-              className={`group absolute right-4 bottom-4 z-40 flex h-12 w-12 items-center justify-center rounded-full bg-primary text-white shadow-[var(--shadow-pop)] transition duration-150 hover:scale-105 hover:bg-primary-hover active:scale-95 motion-reduce:transition-none ${
+              className={`group absolute right-4 bottom-4 z-40 flex h-9 w-9 items-center justify-center rounded-full border border-line bg-panel text-ink-2 shadow-card transition duration-150 hover:scale-105 hover:border-line-hover hover:text-ink active:scale-95 motion-reduce:transition-none ${
                 draggingLauncher ? 'scale-110 ring-4 ring-primary/40' : ''
               }`}
             >
               <Bot
-                size={21}
+                size={18}
                 className="transition-transform duration-150 group-hover:-rotate-6 motion-reduce:transition-none"
               />
             </button>

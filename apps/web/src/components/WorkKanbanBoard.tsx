@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent } from 'react';
-import { History, Inbox, LayoutList, PanelLeft, Plus, Search, SquareKanban } from 'lucide-react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import { ChevronRight, History, Inbox, ListChecks, PanelLeft, Plus } from 'lucide-react';
 import { openOrResumeWorkSession, parseWorkSessionProviderMeta } from '../agent/superAgentBridge';
 import { manualTransitionWorkCard, reconcileAutoTrackedCardStages, runWorkPanelSyncCycle } from '../agent/workPanelTracker';
 import { runWorkIntelligencePipeline } from '../agent/workIntelligenceRuntime';
@@ -32,10 +32,11 @@ import { useWorkPanelView } from '../stores/workPanelView';
 import { canAnswerWorkDecision } from './NativeWorkCardControls';
 import WorkCardDelegateBar from './WorkCardDelegateBar';
 import WorkCardPortal from './WorkCardPortal';
-import WorkContextSearch from './WorkContextSearch';
+import WorkBoardToolbar, { type WorkFilter } from './WorkBoardToolbar';
 import WorkInspectionStrip from './WorkInspectionStrip';
 import { AUTONOMY_MODE_LABELS, decisionHeadline, ISSUE_DESCRIPTION_KEYS, PENDING_DESCRIPTION_KEYS, SESSION_CONTROL_BADGES, shortWorkspaceName, WAIT_STATE_LABELS, WORK_GROUPS, WORK_KANBAN_STAGES, type WorkGroup } from './workKanbanConstants';
 import WorkNewForm from './WorkNewForm';
+import { moveWorkControlFocus, moveWorkItemFocus } from './workNavigation';
 import WorkPanelRow from './WorkPanelRow';
 import WorkSessionHistoryPreview from './WorkSessionHistoryPreview';
 import WorkSessionImport from './WorkSessionImport';
@@ -61,6 +62,9 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
   const butlerSidebarCollapsed = useUI((state) => state.butlerSidebarCollapsed);
   const toggleButlerSidebarCollapsed = useUI((state) => state.toggleButlerSidebarCollapsed);
 
+  const tabId = useId();
+  const collapsedGroups = useWorkPanelView((state) => state.collapsedGroups);
+  const toggleGroup = useWorkPanelView((state) => state.toggleGroupCollapsed);
   const activeSurface = useWorkPanelView((state) => state.activeSurface);
   const setActiveSurface = useWorkPanelView((state) => state.setActiveSurface);
   const explicitViewMode = useWorkPanelView((state) => state.viewMode);
@@ -87,7 +91,7 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
   const butlerMemories = useButlerMemory((state) => state.memories);
   const memoryPaused = useButlerMemory((state) => state.memoryPaused);
 
-  const [waitFilter, setWaitFilter] = useState<'all' | 'attention' | 'results' | 'waiting_external' | 'paused'>('all');
+  const [waitFilter, setWaitFilter] = useState<WorkFilter>('all');
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
   const [multiSelectedIds, setMultiSelectedIds] = useState<string[]>([]);
   const [resultEntry, setResultEntry] = useState<WorkEntry | null>(null);
@@ -122,6 +126,8 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
   const [scanningSessions, setScanningSessions] = useState(true);
   const scanGeneration = useRef(0);
   const returnFocus = useRef<HTMLElement | null>(null);
+  const newWorkTrigger = useRef<HTMLButtonElement>(null);
+  const importTrigger = useRef<HTMLButtonElement>(null);
   const boardRoot = useRef<HTMLDivElement | null>(null);
   const setToastViewport = useToast((state) => state.setViewport);
   const boardContent = useRef<HTMLDivElement | null>(null);
@@ -184,7 +190,14 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
     return [...choices.values()];
   }, [sessions, links, cards, selectedAccountScope]);
 
-  const showNewWork = (open: boolean) => { newWorkTarget.current += 1; directoryRequest.current += 1; setChoosingDirectory(false); setNewWorkOpen(open); };
+  const showNewWork = (open: boolean, restoreFocus = true) => {
+    newWorkTarget.current += 1;
+    directoryRequest.current += 1;
+    setChoosingDirectory(false);
+    if (open) { setActiveSurface('my-work'); setSearchOpen(false); }
+    setNewWorkOpen(open);
+    if (!open && restoreFocus) requestAnimationFrame(() => newWorkTrigger.current?.focus({ preventScroll: true }));
+  };
 
   const chooseWorkDirectory = async () => {
     const request = ++directoryRequest.current;
@@ -562,7 +575,7 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
     if (featured.decision && !featured.uncertain) {
       const row = boardContent.current?.querySelector(`[data-card-id="${CSS.escape(featured.card.id)}"]`);
       const section = row?.querySelector<HTMLElement>(`[data-native-decision-id="${CSS.escape(featured.decision.id)}"]`);
-      if (section) {
+      if (section?.getClientRects().length) {
         section.scrollIntoView({ block: 'nearest' });
         const input = section.querySelector<HTMLElement>('select:not(:disabled), input:not(:disabled)');
         section.tabIndex = -1;
@@ -684,16 +697,34 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
     />
   );
 
+  const empty = !rows.length && waitFilter === 'all' && hydrated && !loading && !lastError && !sessionSyncError;
+  const startHere = empty && activeSurface === 'my-work' && !newWorkOpen && !searchOpen;
+  const entryActions = !poolOpen && !selectedCard && (
+    <div className="work-board-entry-actions">
+      <button type="button" ref={importTrigger} className="work-first-secondary-button" title={t('agent.kanban.addExistingSession')}
+        aria-label={t('agent.kanban.addExistingSession')} onClick={() => setPoolOpen(true)}>
+        <History size={15} aria-hidden="true" /><span>{t('agent.kanban.addExistingSession')}</span>
+      </button>
+      <button type="button" ref={newWorkTrigger} aria-expanded={activeSurface === 'my-work' && newWorkOpen}
+        className="work-first-primary-button" aria-label={t('agent.kanban.newWorkBtn')}
+        title={t(activeSurface === 'my-work' && newWorkOpen ? 'agent.kanban.closeNewFormAria' : 'agent.kanban.newWorkBtn')}
+        onClick={() => showNewWork(activeSurface !== 'my-work' || !newWorkOpen)}>
+        <Plus size={15} aria-hidden="true" /><span>{t('agent.kanban.newWorkBtn')}</span>
+      </button>
+    </div>
+  );
+
   return (
     <div ref={boardRoot} className="work-first-board relative flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-surface-3">
-      <header className="rcx-glass-header flex h-[52px] min-h-[52px] shrink-0 items-center justify-between gap-3 border-b border-line px-5 lg:px-6">
+      <header className="rcx-glass-header flex h-[52px] min-h-[52px] shrink-0 items-center justify-between border-b border-line">
         <div className="flex h-full min-w-0 items-center gap-2.5">
           {!standalone && butlerSidebarCollapsed ? <button type="button" onClick={toggleButlerSidebarCollapsed} title={t('agent.kanban.expandSidebarTitle')} aria-label={t('agent.kanban.expandSidebarAria')} className="rounded-lg p-1.5 text-ink-3 transition hover:bg-fill-hover hover:text-ink active:scale-[0.96]"><PanelLeft size={16} /></button> : null}
           <h1 className="sr-only">{t('agent.kanban.headerTitle')}</h1>
-          <div role="tablist" aria-label={t('agent.workPanel.surfaceTabsAria')} className="work-surface-tabs">
+          <div role="tablist" aria-label={t('agent.workPanel.surfaceTabsAria')} className="work-surface-tabs" onKeyDown={moveWorkControlFocus}>
             <button
               type="button"
-              role="tab"
+              role="tab" id={`${tabId}-my-work`} aria-controls={tabId}
+              tabIndex={activeSurface === 'my-work' ? 0 : -1}
               aria-selected={activeSurface === 'my-work'}
               onClick={() => { setActiveSurface('my-work'); setPoolOpen(false); }}
             >
@@ -701,7 +732,8 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
             </button>
             <button
               type="button"
-              role="tab"
+              role="tab" id={`${tabId}-triage`} aria-controls={tabId}
+              tabIndex={activeSurface === 'triage' ? 0 : -1}
               aria-selected={activeSurface === 'triage'}
               onClick={() => {
                 setActiveSurface('triage');
@@ -711,19 +743,14 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
             >
               <span>{t('agent.workPanel.triage.tabLabel')}</span>
               {actionableTriageCount > 0 ? (
-                <span className="rounded-full bg-primary/15 px-1.5 py-0.5 text-2xs font-semibold tabular-nums text-primary">
+                <span className="rounded-full bg-fill-2 px-1.5 text-2xs font-medium tabular-nums text-ink-2">
                   {actionableTriageCount}
                 </span>
               ) : null}
             </button>
           </div>
         </div>
-        {!poolOpen && !selectedCard && (
-          <div className="work-board-entry-actions">
-            <button type="button" className="work-first-secondary-button" title={t('agent.kanban.addExistingSession')} aria-label={t('agent.kanban.addExistingSession')} onClick={() => setPoolOpen(true)}><History size={15} /><span>{t('agent.kanban.addExistingSession')}</span></button>
-            <button type="button" aria-expanded={newWorkOpen} className="work-first-primary-button" aria-label={t('agent.kanban.newWorkBtn')} onClick={() => { if (activeSurface !== 'my-work') setActiveSurface('my-work'); showNewWork(!newWorkOpen); }}><Plus size={15} /><span>{t('agent.kanban.newWorkBtn')}</span></button>
-          </div>
-        )}
+        {!startHere && entryActions}
       </header>
       <div ref={setToastViewport} className="max-h-[12%] shrink-0 overflow-y-auto" />
       {loading && !hydrated && <p role="status" className="shrink-0 px-5 py-2 text-sm text-ink-2 lg:px-6">{t('agent.kanban.readingRecords')}</p>}
@@ -737,10 +764,10 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
       ) : null}
 
       <div className="relative flex min-h-0 flex-1 flex-col">
-        <div ref={boardContent} data-detail-open={Boolean(selectedCard) || undefined} data-view-mode={effectiveLayout} className="work-first-board-content flex min-h-0 flex-1 flex-col">
+        <div ref={boardContent} role="tabpanel" id={tabId} aria-labelledby={`${tabId}-${activeSurface}`} data-detail-open={Boolean(selectedCard) || undefined} data-view-mode={effectiveLayout} className="work-first-board-content flex min-h-0 flex-1 flex-col">
           {poolOpen ? (
-            <div className="min-h-0 flex-1 overflow-auto p-5">
-              <WorkSessionImport scanning={scanningSessions} scanError={sessionSyncError} onRefresh={() => refreshSessions(false)} onSelectWork={(id) => { selectWork(id); setPoolOpen(false); setActiveSurface('my-work'); }} onClose={() => setPoolOpen(false)} />
+            <div className="flex min-h-0 flex-1 flex-col overflow-auto px-3 py-4 sm:px-6">
+              <WorkSessionImport scanning={scanningSessions} scanError={sessionSyncError} onRefresh={() => refreshSessions(false)} onSelectWork={(id) => { selectWork(id); setPoolOpen(false); setActiveSurface('my-work'); }} onClose={() => { setPoolOpen(false); requestAnimationFrame(() => importTrigger.current?.focus()); }} />
             </div>
           ) : activeSurface === 'triage' ? (
             <WorkTriageView
@@ -772,40 +799,35 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
                   onCreate={(start) => void createWork(start)} onClose={() => showNewWork(false)}
                 />
               )}
-              <div className="work-first-toolbar">
-                <nav aria-label={t('agent.kanban.filterAria')} className="work-first-filter-track">
-                  {[
-                    { key: 'all' as const, labelKey: 'agent.kanban.filter.all' as const, count: counts.all },
-                    { key: 'attention' as const, labelKey: 'agent.kanban.filter.attention' as const, count: counts.attention },
-                    { key: 'results' as const, labelKey: 'agent.kanban.filter.results' as const, count: counts.results },
-                    { key: 'waiting_external' as const, labelKey: 'agent.kanban.filter.waitingExternal' as const, count: counts.waiting_external },
-                    { key: 'paused' as const, labelKey: 'agent.kanban.filter.paused' as const, count: counts.paused },
-                  ].map((item) => <button key={item.key} type="button" aria-pressed={waitFilter === item.key} onClick={() => setWaitFilter(item.key)} className="work-first-filter">{t(item.labelKey)}{item.count > 0 ? <span className="work-first-filter-count">{item.count}</span> : null}</button>)}
-                </nav>
-                <div className="flex items-center gap-1.5">
-                  {!compactLayout && (
-                    <div role="group" aria-label={t('agent.workPanel.viewModeAria')} className="work-view-switcher inline-flex items-center rounded-lg border border-line bg-surface-2 p-0.5">
-                      <button type="button" aria-pressed={viewMode === 'list'} onClick={() => { setViewMode('list'); if (groupsScroller.current) groupsScroller.current.scrollTop = 0; }} className={`inline-flex h-6.5 items-center gap-1 rounded-md px-2 text-xs transition ${viewMode === 'list' ? 'bg-surface-4 font-medium text-ink shadow-raise' : 'text-ink-3 hover:text-ink'}`}><LayoutList size={13} aria-hidden="true" /><span>{t('agent.workPanel.viewList')}</span></button>
-                      <button type="button" aria-pressed={viewMode === 'kanban'} onClick={() => { setViewMode('kanban'); if (groupsScroller.current) groupsScroller.current.scrollTop = 0; }} className={`inline-flex h-6.5 items-center gap-1 rounded-md px-2 text-xs transition ${viewMode === 'kanban' ? 'bg-surface-4 font-medium text-ink shadow-raise' : 'text-ink-3 hover:text-ink'}`}><SquareKanban size={13} aria-hidden="true" /><span>{t('agent.workPanel.viewKanban')}</span></button>
-                    </div>
-                  )}
-                  <button type="button" onClick={() => setSearchOpen((value) => !value)} aria-expanded={searchOpen} aria-controls="work-first-search" className="work-first-view-button" aria-label={t('agent.kanban.searchBtn')} title={t('agent.kanban.searchBtn')}><Search size={15} /><span>{t('agent.kanban.searchBtn')}</span></button>
-                </div>
-              </div>
-              <div ref={searchContainer} id="work-first-search" hidden={!searchOpen} className="px-5 pb-3 lg:px-6"><WorkContextSearch compact onSelectWork={selectWork} /></div>
+              <WorkBoardToolbar
+                counts={counts} filter={waitFilter} compact={compactLayout} layout={viewMode}
+                onFilter={(filter) => { setWaitFilter(filter); if (groupsScroller.current) groupsScroller.current.scrollTop = 0; }}
+                onLayout={(layout) => { setViewMode(layout); if (groupsScroller.current) groupsScroller.current.scrollTop = 0; }}
+                searchOpen={searchOpen} searchContainer={searchContainer} onSelectWork={selectWork}
+                setSearchOpen={open => { if (open && newWorkOpen) showNewWork(false, false); setSearchOpen(open); }}
+              />
               {orphanActions.length > 0 && <div role="status" className="px-5 pb-3 text-xs text-warning lg:px-6">{t('agent.kanban.orphanActionsNotice', { count: orphanActions.length })}<button type="button" className="ml-2 text-primary" onClick={() => void hydrate()}>{t('agent.kanban.rereadBtn')}</button></div>}
-              <div ref={groupsScroller} className="work-first-groups min-h-0 flex-1 overflow-y-auto">
+              <div ref={groupsScroller} onKeyDown={moveWorkItemFocus} className="work-first-groups min-h-0 flex-1 overflow-y-auto" data-empty={empty || undefined}>
                 <div role="region" aria-label={t('agent.kanban.boardAria')} className="work-control-columns" data-layout={effectiveLayout} data-filtered={waitFilter !== 'all' || undefined}>
                   {visibleGroups.map((group) => {
                     const groupRows = group.rows;
                     const canDrop = Boolean(group.dropTarget && effectiveLayout === 'kanban');
+                    const collapsible = effectiveLayout === 'list' && waitFilter === 'all';
+                    const collapsed = collapsible && !!collapsedGroups[group.key];
                     return (
-                      <section key={group.key} aria-label={group.label} className="work-first-group" data-empty={!groupRows.length} data-stage={group.key}
+                      <section key={group.key} aria-label={group.label} className="work-first-group" data-empty={!groupRows.length} data-stage={group.key} data-collapsed={collapsed || undefined}
                         data-drop-active={dropGroupKey === group.key || undefined}
                         onDragOver={canDrop ? (e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; if (dropGroupKey !== group.key) setDropGroupKey(group.key); } : undefined}
-                        onDragLeave={canDrop ? () => { if (dropGroupKey === group.key) setDropGroupKey(null); } : undefined}
+                        onDragLeave={canDrop ? (e) => { if (dropGroupKey === group.key && !(e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget))) setDropGroupKey(null); } : undefined}
                         onDrop={canDrop ? (e) => handleGroupDrop(e, group.dropTarget) : undefined}>
-                        <div className="work-first-group-heading"><h2>{group.label}</h2><span>{groupRows.length}</span></div>
+                        <div className="work-first-group-heading">
+                          <h2>{collapsible ? (
+                            <button type="button" aria-expanded={!collapsed} onClick={() => toggleGroup(group.key)}>
+                              <ChevronRight size={14} aria-hidden="true" />{group.label}
+                            </button>
+                          ) : group.label}</h2>
+                          <span>{groupRows.length}</span>
+                        </div>
                         {groupRows.map(renderRow)}
                         {!groupRows.length && <p className="work-control-column-empty">{group.key === 'attention' ? t('agent.kanban.emptyAttention') : t('agent.kanban.emptyColumn')}</p>}
                       </section>
@@ -817,16 +839,16 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
                     onDragOver={effectiveLayout === 'kanban' ? (e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; if (dropGroupKey !== 'history') setDropGroupKey('history'); } : undefined}
                     onDragLeave={effectiveLayout === 'kanban' ? () => { if (dropGroupKey === 'history') setDropGroupKey(null); } : undefined}
                     onDrop={effectiveLayout === 'kanban' ? (e) => handleGroupDrop(e, 'done') : undefined}>
-                    <summary>{t('agent.kanban.historySummary', { count: filteredRows.filter((row) => row.group === 'history').length })}</summary>
+                    <summary><ChevronRight size={14} aria-hidden="true" />{t('agent.kanban.historySummary', { count: filteredRows.filter((row) => row.group === 'history').length })}</summary>
                     <section aria-label={t('agent.kanban.historyAria')}>{filteredRows.filter((row) => row.group === 'history').map(renderRow)}</section>
                   </details>
                 )}
-                {filteredRows.length === 0 && hydrated && !loading && !lastError && !sessionSyncError && (
+                {filteredRows.length === 0 && !newWorkOpen && !searchOpen && hydrated && !loading && !lastError && !sessionSyncError && (
                   <div className="work-first-empty">
-                    <Inbox size={28} className="text-ink-3" />
-                    <h2 className="text-base font-medium text-ink">{cards.length ? t('agent.kanban.emptyFilteredTitle') : t('agent.kanban.emptyAllTitle')}</h2>
-                    <p className="text-sm text-ink-3">{cards.length ? t('agent.kanban.emptyFilteredDesc') : t('agent.kanban.emptyAllDesc')}</p>
-                    {cards.length > 0 && <button type="button" onClick={() => setWaitFilter('all')} className="text-sm text-primary">{t('agent.kanban.viewAllWork')}</button>}
+                    {empty ? <span className="work-empty-sheet"><ListChecks size={26} aria-hidden="true" /></span> : <Inbox size={28} className="text-ink-3" aria-hidden="true" />}
+                    <h2 className="text-base font-medium text-ink">{empty ? t('agent.kanban.emptyAllTitle') : t('agent.kanban.emptyFilteredTitle')}</h2>
+                    <p className="text-sm text-ink-3">{empty ? t('agent.kanban.emptyAllDesc') : t('agent.kanban.emptyFilteredDesc')}</p>
+                    {empty ? entryActions : <button type="button" onClick={() => setWaitFilter('all')} className="work-first-secondary-button">{t('agent.kanban.viewAllWork')}</button>}
                   </div>
                 )}
               </div>

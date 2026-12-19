@@ -29,14 +29,14 @@ test('管家保留新事项和项目历史，更多功能内保留拉取请求�
   assert.match(history, /aria-label=\{t\('butler\.history\.hosted\.listAria'\)\}/);
   assert.match(zhCN['butler.history.hosted.listAria'], /AI 托管会话/);
   assert.ok(enUS['butler.history.hosted.listAria'].trim());
-  assert.match(history, />\{t\('butler\.history\.recentConversationsAndProjects'\)\}</);
+  assert.match(history, /title=\{t\('butler\.history\.recentConversationsAndProjects'\)\}>\{t\('nav\.workspace\.projects'\)\}</);
   assert.match(zhCN['butler.history.recentConversationsAndProjects'], /最近对话与项目/);
   assert.ok(enUS['butler.history.recentConversationsAndProjects'].trim());
   assert.match(history, /className="work-first-more-features"/);
   assert.match(history, />\{t\('butler\.history\.personalProjects'\)\}</);
   assert.match(zhCN['butler.history.personalProjects'], /个人项目/);
   assert.ok(enUS['butler.history.personalProjects'].trim());
-  assert.match(history, /aria-label=\{t\('butler\.history\.codexHistoryAria'\)\}/);
+  assert.match(history, /aria-label=\{t\(pinList \? 'nav\.workspace\.pinned' : 'butler\.history\.codexHistoryAria'\)\}/);
   assert.match(zhCN['butler.history.codexHistoryAria'], /Codex 对话历史/);
   assert.ok(enUS['butler.history.codexHistoryAria'].trim());
   assert.match(history, /setWorkbenchTab\('prs'\)/);

@@ -1,7 +1,14 @@
 import type { zhSettings } from '../zh-CN/settings';
 
 export const enSettings = {
+  'settings.search.placeholder': 'Find a setting',
+  'settings.search.clear': 'Clear search',
+  'settings.search.none': 'No matching settings',
+  'settings.sections.personal': 'Personal & team',
+  'settings.sections.preferences': 'Preferences',
+  'settings.sections.connections': 'Integrations',
   'settings.title': 'Settings',
+  'settings.localBadge': 'Saved on this device',
   'settings.serverSyncedBadge': 'Synced on Rocket.Chat server across devices',
   'settings.loadingPrefs': 'Loading settings…',
   'settings.loadingAi': 'Loading AI settings…',
@@ -52,6 +59,7 @@ export const enSettings = {
   'settings.account.displayNameLabel': 'Display Name',
   'settings.account.displayNameHint': 'Name shown to other members; username @{username} will not change',
   'settings.account.saving': 'Saving…',
+  'settings.account.savePassword': 'Save new password',
   'settings.account.changePasswordLabel': 'Change Password',
   'settings.account.changePasswordHint': 'This device stays signed in; other devices will need to sign in again',
   'settings.account.currentPasswordPlaceholder': 'Current password',

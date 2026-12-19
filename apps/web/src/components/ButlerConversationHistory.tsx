@@ -15,11 +15,13 @@ import {
   GitPullRequest,
   Inbox,
   Loader2,
-  MessageSquarePlus,
+  SquarePen,
+  Pin,
+  PinOff,
+  SlidersHorizontal,
+  FolderPlus,
   MoreHorizontal,
-  PanelLeft,
   Pencil,
-  Plus,
   Search,
   Settings,
   ShieldCheck,
@@ -27,13 +29,14 @@ import {
   SquareKanban,
   MessagesSquare,
 } from 'lucide-react';
-import { Fragment, useEffect, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import type { AgentSessionStatus } from '../agent/session';
 import { openCodexNewThread, openCodexSurface } from '../agent/codexTransfer';
 import { useI18n, type MessageKey, type TranslateFn } from '../i18n';
 import { isAttentionUnread } from '../lib/agentAttention';
 import { getServerBase, isTauriRuntime } from '../lib/client';
 import { clusterRecurrentVetoReasons } from '../lib/ketchupFeed';
+import { moveListFocus } from '../lib/listFocus';
 import { pinyinMatch, usePinyinReady } from '../lib/pinyin';
 import { openDesktopDialog } from '../platform/desktopDialog';
 import {
@@ -134,12 +137,36 @@ function workspaceKey(path: string): string {
   return normalizeEnvironmentPath(path);
 }
 
+// The drawer and sidebar can unmount when switching views. Both drive the same workspace.
+let navigationId = 0;
+export function beginButlerNavigation() {
+  const id = ++navigationId;
+  const account = resolveButlerAccountScope();
+  const { scope } = useCodexWorkspace.getState();
+  const origin = useUI.getState();
+  return (path?: string) => {
+    const ui = useUI.getState();
+    const workspace = useCodexWorkspace.getState();
+    return id === navigationId && resolveButlerAccountScope() === account && workspace.scope === scope
+      && ui.aiRuntimeProvider === origin.aiRuntimeProvider && ui.module === origin.module
+      && ui.butlerView === origin.butlerView && ui.selectedHostedSessionKey === origin.selectedHostedSessionKey
+      && (path === undefined || workspaceKey(workspace.workspaceRoot) === workspaceKey(path));
+  };
+}
+
 function ageLabel(timestamp: number, t: TranslateFn): string {
   const elapsed = Math.max(0, Date.now() - timestamp * 1_000);
   if (elapsed < 60_000) return t('butler.history.justNow');
   if (elapsed < 3_600_000) return t('butler.history.ageMinutes', { count: Math.floor(elapsed / 60_000) });
   if (elapsed < 86_400_000) return t('butler.history.ageHours', { count: Math.floor(elapsed / 3_600_000) });
   return t('butler.history.ageDays', { count: Math.floor(elapsed / 86_400_000) });
+}
+
+function savedPins(key: string): string[] {
+  try {
+    const ids: unknown = JSON.parse(localStorage.getItem(key) ?? '[]');
+    return Array.isArray(ids) ? ids.filter(id => typeof id === 'string') : [];
+  } catch { return []; }
 }
 
 export default function ButlerConversationHistory({ onNavigate }: { onNavigate?: () => void }) {
@@ -222,6 +249,34 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
   const removeEnvironment = useAgentEnvironments((state) => state.removeEnvironment);
   const [query, setQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
+  const projects = useRef<HTMLDivElement>(null);
+  const toggleSearch = useRef<HTMLButtonElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const pinKey = `rcx.thread-pins.v1.${botAccountScope}.${aiRuntimeProvider}`;
+  const [saved, setSaved] = useState(() => ({ key: pinKey, ids: savedPins(pinKey) }));
+  const pins = saved.key === pinKey ? saved.ids : savedPins(pinKey);
+  function togglePin(id: string) {
+    const ids = pins.includes(id) ? pins.filter(entry => entry !== id) : [id, ...pins];
+    try { localStorage.setItem(pinKey, JSON.stringify(ids)); } catch { /* Keep pins available for the current session. */ }
+    setSaved({ key: pinKey, ids });
+    setMenuThreadId(null);
+  }
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const controls = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    if (!toolsOpen) return;
+    const dismiss = (event: PointerEvent) => {
+      if (!controls.current?.contains(event.target as Node)) setToolsOpen(false);
+    };
+    window.addEventListener('pointerdown', dismiss);
+    return () => window.removeEventListener('pointerdown', dismiss);
+  }, [toolsOpen]);
+  const [creating, setCreating] = useState(false);
+  const closeSearch = () => {
+    setSearchOpen(false);
+    setQuery('');
+    toggleSearch.current?.focus();
+  };
   const [openingCodex, setOpeningCodex] = useState(false);
   const liveAttentionSignals = useAgentAttention((state) => state.liveSignals);
   const attentionReadWatermarks = useAgentAttention((state) => state.readWatermarks);
@@ -304,8 +359,18 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
 
   useEffect(() => {
     if (!menuThreadId && !renamingThreadId) return;
+    const menu = projects.current?.querySelector<HTMLElement>('[role="menu"]');
+    const trigger = menu?.previousElementSibling;
+    if (menu) {
+      menu.querySelector('button')?.focus();
+      menu.scrollIntoView({ block: 'nearest' });
+    }
     const close = (event: KeyboardEvent | MouseEvent) => {
-      if (event instanceof KeyboardEvent && event.key !== 'Escape') return;
+      if (event instanceof KeyboardEvent) {
+        if (event.key !== 'Escape' || event.isComposing) return;
+        event.preventDefault();
+        if (trigger instanceof HTMLElement) trigger.focus();
+      }
       if (event instanceof MouseEvent && (event.target as HTMLElement).closest('.codex-native-thread-actions')) return;
       setMenuThreadId(null);
       if (event instanceof KeyboardEvent) setRenamingThreadId(null);
@@ -504,8 +569,8 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
   const visibleThreads = useMemo(() => {
     const normalized = query.trim();
     if (!normalized) return currentWorkspaceThreads;
-    return currentWorkspaceThreads.filter((thread) => pinyinMatch(normalized, thread.name ?? '', thread.preview));
-  }, [currentWorkspaceThreads, query, pinyinReady]);
+    return personalThreads.filter((thread) => pinyinMatch(normalized, thread.name ?? '', thread.preview));
+  }, [currentWorkspaceThreads, personalThreads, query, pinyinReady]);
   const displayedThreads = useMemo(() => {
     if (query.trim() || historyExpanded || visibleThreads.length <= THREAD_PREVIEW_LIMIT) return visibleThreads;
     const recent = visibleThreads.slice(0, THREAD_PREVIEW_LIMIT);
@@ -591,13 +656,37 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
       || right.lastUpdated - left.lastUpdated
     ));
   }, [hostedSessions, locale, t]);
-  const renderThreadHistory = () => (
+  const openThread = async (thread: (typeof threads)[number]) => {
+    if (searchOpen) closeSearch();
+    setCollapsedWorkspace(null);
+    setButlerView('conversation');
+    onNavigate?.();
+    const current = beginButlerNavigation();
+    const { activeThreadId, workspaceRoot, status } = useCodexWorkspace.getState();
+    const sameProject = workspaceKey(workspaceRoot) === workspaceKey(thread.cwd);
+    if (sameProject && activeThreadId === thread.id) return;
+    try {
+      if (!sameProject) {
+        const project = projectEntries.find(entry => workspaceKey(entry.path) === workspaceKey(thread.cwd));
+        await setWorkspaceRoot(project?.path ?? thread.cwd);
+        if (!current(thread.cwd)) return;
+      }
+      if (!sameProject || ['idle', 'connecting', 'unavailable'].includes(status)) await connect();
+      if (!current(thread.cwd)) return;
+      await resumeThread(thread.id);
+    } catch (reason) {
+      if (current()) toast.error(reason, t('butler.history.openThreadFailed'));
+    }
+  };
+  const pinned = pins.flatMap(id => personalThreads.filter(thread => thread.id === id));
+  const renderThreadHistory = (pinList = false) => (
     <nav
-      aria-label={t('butler.history.codexHistoryAria')}
-      className="codex-history-nav !min-h-0 !flex-none !overflow-visible !pt-0 !pr-0 !pb-1 !pl-5"
+      aria-label={t(pinList ? 'nav.workspace.pinned' : 'butler.history.codexHistoryAria')}
+      data-pins={pinList || undefined}
+      className="codex-history-nav !min-h-0 !flex-none !overflow-visible !pt-0 !pb-1"
     >
       <ul>
-        {displayedThreads.map((thread) => {
+        {(pinList ? pinned : displayedThreads).map((thread) => {
           const selected = thread.id === activeThreadId;
           const runtimeState = threadStates[thread.id];
           const running = runtimeState
@@ -616,7 +705,7 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
           const title = threadTitle(thread.name, thread.preview, t);
           return (
             <li key={thread.id} className="codex-native-thread-row">
-              {renamingThreadId === thread.id ? (
+              {renamingThreadId === (pinList ? 'p:' : 'r:') + thread.id ? (
                 <form
                   className="codex-native-thread-rename"
                   onSubmit={(event) => {
@@ -634,11 +723,8 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
                   <button
                     type="button"
                     className="codex-native-thread-main"
-                    onClick={() => {
-                      setButlerView('conversation');
-                      onNavigate?.();
-                      if (!selected) void resumeThread(thread.id).catch((reason) => toast.error(reason, t('butler.history.openThreadFailed')));
-                    }}
+                    title={title}
+                    onClick={() => void openThread(thread)}
                     aria-current={selected ? 'page' : undefined}
                   >
                     <span
@@ -646,6 +732,7 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
                       data-attention-bucket={signalBucket}
                       title={signalTitle}
                     />
+                    {pinList && <Pin size={15} strokeWidth={1.6} aria-hidden="true" />}
                     <span className="butler-conversation-history-title">{title}</span>
                     <span className="inline-flex shrink-0 items-center gap-1.5">
                       {signalBucket === 'needs_you' ? (
@@ -663,19 +750,28 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
                     <button
                       type="button"
                       aria-label={t('butler.history.moreThreadActionsAria', { title })}
-                      aria-expanded={menuThreadId === thread.id}
-                      onClick={() => setMenuThreadId((current) => current === thread.id ? null : thread.id)}
+                      aria-expanded={menuThreadId === (pinList ? 'p:' : 'r:') + thread.id}
+                      onClick={() => setMenuThreadId((current) => current === (pinList ? 'p:' : 'r:') + thread.id ? null : (pinList ? 'p:' : 'r:') + thread.id)}
                     >
                       <MoreHorizontal size={14} aria-hidden="true" />
                     </button>
-                    {menuThreadId === thread.id ? (
-                      <div role="menu" aria-label={t('butler.history.threadActionsAria')}>
+                    {menuThreadId === (pinList ? 'p:' : 'r:') + thread.id ? (
+                      <div role="menu"
+                        onKeyDown={event => moveListFocus(event, 'button')}
+                        onBlur={event => {
+                          if (!event.currentTarget.parentElement?.contains(event.relatedTarget)) setMenuThreadId(null);
+                        }}
+                        aria-label={t('butler.history.threadActionsAria')}>
+                        <button type="button" role="menuitem" onClick={() => togglePin(thread.id)}>
+                          {pins.includes(thread.id) ? <PinOff size={13} /> : <Pin size={13} />}
+                          {t(pins.includes(thread.id) ? 'nav.workspace.unpin' : 'nav.workspace.pin')}
+                        </button>
                         <button
                           type="button"
                           role="menuitem"
                           onClick={() => {
                             setRenameValue(title);
-                            setRenamingThreadId(thread.id);
+                            setRenamingThreadId((pinList ? 'p:' : 'r:') + thread.id);
                             setMenuThreadId(null);
                           }}
                         >
@@ -699,7 +795,7 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
           );
         })}
       </ul>
-      {!query.trim() && visibleThreads.length > THREAD_PREVIEW_LIMIT ? (
+      {!pinList && !query.trim() && visibleThreads.length > THREAD_PREVIEW_LIMIT ? (
         <button
           type="button"
           className="codex-native-thread-expand"
@@ -711,10 +807,10 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
             : tp(hiddenThreadCount, 'butler.history.expandOlderOne', 'butler.history.expandOlderOther')}
         </button>
       ) : null}
-      {desktopRuntime && status === 'unavailable' ? <p className="butler-codex-task-empty">{error}</p> : null}
-      {(!desktopRuntime || status !== 'unavailable') && visibleThreads.length === 0 ? (
+      {!pinList && desktopRuntime && status === 'unavailable' ? <p className="butler-codex-task-empty">{error}</p> : null}
+      {!pinList && (!desktopRuntime || status !== 'unavailable') && visibleThreads.length === 0 ? (
         <p className="butler-codex-task-empty">
-          {!desktopRuntime ? t('butler.history.emptyDesktopRequired') : t('butler.history.emptyThreads')}
+          {query.trim() ? t('nav.search.noResults') : !desktopRuntime ? t('butler.history.emptyDesktopRequired') : t('butler.history.emptyThreads')}
         </p>
       ) : null}
     </nav>
@@ -722,12 +818,11 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
 
   const chooseWorkspace = async (): Promise<boolean> => {
     if (!isTauriRuntime()) throw new Error(t('butler.history.desktopOnlyWorkspace'));
+    const current = beginButlerNavigation();
     const path = await openDesktopDialog({ directory: true, multiple: false, title: t('butler.chooseWorkspaceTitle') });
-    if (typeof path !== 'string') return false;
+    if (typeof path !== 'string' || !current(workspaceRoot)) return false;
     ensureEnvironment({ path });
-    await setWorkspaceRoot(path);
-    await connect();
-    setCollapsedWorkspace(null);
+    await switchProject(path);
     return true;
   };
 
@@ -736,9 +831,19 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
       setCollapsedWorkspace((current) => current === path ? null : path);
       return;
     }
+    await switchProject(path);
+  };
+
+  const switchProject = async (path: string) => {
+    setSelectedHostedSessionKey(null);
+    const current = beginButlerNavigation();
     setCollapsedWorkspace(null);
-    await setWorkspaceRoot(path);
-    await connect();
+    try {
+      await setWorkspaceRoot(path);
+      if (current(path)) await connect();
+    } catch (reason) {
+      if (current()) throw reason;
+    }
   };
 
   const saveProjectConfig = (path: string, patch: ButlerProjectConfigPatch): void => {
@@ -776,29 +881,31 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
   };
 
   const createConversation = async (): Promise<void> => {
-    const accountScope = resolveButlerAccountScope();
-    const runtimeScope = useCodexWorkspace.getState().scope;
-    const isCurrentAccount = () => resolveButlerAccountScope() === accountScope
-      && useCodexWorkspace.getState().scope === runtimeScope;
+    if (creating) return;
+    setCreating(true);
+    setSelectedHostedSessionKey(null);
+    const current = beginButlerNavigation();
     try {
       await ensureDefaultWorkspace();
-      if (!isCurrentAccount()) return;
+      if (!current()) return;
       const butlerRoot = useCodexWorkspace.getState().butlerWorkspaceRoot;
       if (!butlerRoot) throw new Error(t('butler.workspaceNotReady'));
       if (useCodexWorkspace.getState().workspaceRoot !== butlerRoot) {
         await setWorkspaceRoot(butlerRoot);
-        if (!isCurrentAccount()) return;
+        if (!current(butlerRoot)) return;
         await connect();
-      } else if (useCodexWorkspace.getState().status === 'idle') {
+      } else if (['idle', 'connecting'].includes(useCodexWorkspace.getState().status)) {
         await connect();
       }
-      if (!isCurrentAccount()) return;
+      if (!current(butlerRoot)) return;
       await startThread();
-      if (!isCurrentAccount()) return;
+      if (!current(butlerRoot)) return;
       setButlerView('conversation');
       onNavigate?.();
     } catch (reason) {
-      if (isCurrentAccount()) toast.error(reason, t('butler.history.createThreadFailed'));
+      if (current()) toast.error(reason, t('butler.history.createThreadFailed'));
+    } finally {
+      setCreating(false);
     }
   };
 
@@ -937,7 +1044,7 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
       title={t(hint)} onClick={() => { setButlerView(view); onNavigate?.(); }}
       className={`w-full justify-between transition ${activeView === view ? 'font-medium text-ink' : 'text-ink-2 hover:bg-fill-hover hover:text-ink'}`}>
       <span className="flex items-center gap-2.5">
-        <Icon size={16} className={activeView === view ? 'text-primary' : 'text-ink-3'} aria-hidden="true" />
+        <Icon size={16} className={activeView === view ? 'text-ink' : 'text-ink-3'} aria-hidden="true" />
         {t(label)}
       </span>
       {count > 0 && (
@@ -948,216 +1055,60 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
     </button>
   ));
 
-  if (!nativeRuntime) {
-    return (
-      <aside className="butler-conversation-history" aria-label={t('butler.history.navAria')}>
-        <div className="butler-codex-product-switcher flex h-[52px] min-h-[52px] items-center justify-between border-b border-line px-3.5">
-          <button
-            type="button"
-            className="butler-codex-back-rocketx"
-            aria-label={t('butler.history.backRocketXAria')}
-            onClick={() => setModule('messages')}
-          >
-            <ArrowLeft size={16} aria-hidden="true" />
-          </button>
-          <div className="butler-codex-product-title"><strong>{t('butler.history.brandTitle')}</strong></div>
-          <button
-            type="button"
-            data-testid="butler-open-guide-btn"
-            aria-label={t('agent.guide.openBtnAria')}
-            aria-current={activeView === 'guide' ? 'page' : undefined}
-            title={t('agent.guide.openBtnTitle')}
-            onClick={() => {
-              setButlerView('guide');
-              onNavigate?.();
-            }}
-            className={`flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
-              activeView === 'guide'
-                ? 'bg-fill-active text-primary'
-                : 'text-ink-3 hover:bg-fill-hover hover:text-ink'
-            }`}
-          >
-            <BookOpen size={14} aria-hidden="true" />
-          </button>
-        </div>
-        <BotRosterStrip accountScope={botAccountScope} onOpenStudio={openBotStudio} />
-        <div className="mx-3 mb-2 rounded-xl bg-surface-3 p-2.5 text-xs leading-5 text-ink-2">
-          {t('butler.history.onboardingNotice')}
-          <button
-            type="button"
-            onClick={() => { setModule('settings'); onNavigate?.(); }}
-            className="mt-2.5 flex h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-primary text-xs font-medium text-white shadow-raise transition hover:bg-primary-hover"
-          >
-            <Bot size={13} />
-            {t('butler.history.configureButler')}
-          </button>
-        </div>
-        {aiRuntimeProvider === 'none' ? (
-          <nav className="butler-codex-surface-nav work-first-primary-nav" aria-label={t('butler.history.aiCollabAria')}>
-            {primaryNavigation}
-            <button
-              type="button"
-              aria-current={activeView === 'kanban' ? 'page' : undefined}
-              onClick={() => { setButlerView('kanban'); onNavigate?.(); }}
-              className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 transition ${
-                activeView === 'kanban'
-                  ? 'bg-surface-4 font-semibold text-ink shadow-raise ring-1 ring-line'
-                  : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
-              }`}
-            >
-              <span className="flex items-center gap-2"><SquareKanban size={13} />{t('butler.history.myWork')}</span>
-            </button>
-            <button
-              type="button"
-              aria-current={activeView === 'assistant' ? 'page' : undefined}
-              onClick={() => { setButlerView('assistant'); onNavigate?.(); }}
-              className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 transition ${
-                activeView === 'assistant'
-                  ? 'bg-surface-4 font-semibold text-ink shadow-raise ring-1 ring-line'
-                  : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
-              }`}
-            >
-              <span className="flex items-center gap-2"><Sparkles size={13} />{t('butler.history.personalAssistant')}</span>
-            </button>
-            <button
-              type="button"
-              aria-current={activeView === 'acp-hub' ? 'page' : undefined}
-              onClick={() => { setButlerView('acp-hub'); onNavigate?.(); }}
-              className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 transition ${
-                activeView === 'acp-hub'
-                  ? 'bg-surface-4 font-semibold text-ink shadow-raise ring-1 ring-line'
-                  : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
-              }`}
-            >
-              <span className="flex items-center gap-2"><Cpu size={13} />{t('butler.history.acpClient')}</span>
-            </button>
-          </nav>
-        ) : null}
-        {hostedSessionCount > 0 ? hostedSessionsNavigation : null}
-        <BotStudioDrawer
-          open={botStudioOpen}
-          accountScope={botAccountScope}
-          initialBotId={botStudioTargetId}
-          availableAcpAgents={availableAcpAgents}
-          onClose={() => setBotStudioOpen(false)}
-        />
-      </aside>
-    );
-  }
+  const start = () => {
+    if (desktopRuntime && nativeRuntime) { void createConversation(); return; }
+    setButlerView('ketchup');
+    onNavigate?.();
+    requestAnimationFrame(() => window.dispatchEvent(new CustomEvent('rocketx:focus-goal')));
+  };
+  const search = () => {
+    if (!nativeRuntime) { onNavigate?.(); useUI.getState().setSwitcherOpen(true); return; }
+    if (searchOpen) closeSearch();
+    else setSearchOpen(true);
+  };
 
   return (
-    <aside className="butler-conversation-history work-first-navigation" aria-label={t('butler.history.navAria')}>
-      <div className="butler-codex-product-switcher flex h-[52px] min-h-[52px] items-center justify-between border-b border-line px-3.5">
-        <div className="flex items-center gap-1.5 min-w-0">
-          {!localMode ? (
-            <button
-              type="button"
-              className="butler-codex-back-rocketx p-1 -ml-1 text-ink-3 hover:text-ink transition-colors rounded-md hover:bg-fill-hover"
-              aria-label={t('butler.history.backRocketXAria')}
-              onClick={() => setModule('messages')}
-            >
-              <ArrowLeft size={15} aria-hidden="true" />
-            </button>
-          ) : null}
-          <div className="butler-codex-product-title flex items-center gap-1.5 truncate">
-            <strong className="text-sm font-semibold text-ink">{t('butler.history.brandTitle')}</strong>
-          </div>
-        </div>
-        <div className="flex items-center gap-0.5">
-          <button
-            type="button"
-            data-testid="butler-open-guide-btn"
-            aria-label={t('agent.guide.openBtnAria')}
-            aria-current={activeView === 'guide' ? 'page' : undefined}
-            title={t('agent.guide.openBtnTitle')}
-            onClick={() => {
-              setButlerView('guide');
-              onNavigate?.();
-            }}
-            className={`flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
-              activeView === 'guide'
-                ? 'bg-fill-active text-primary'
-                : 'text-ink-3 hover:bg-fill-hover hover:text-ink'
-            }`}
-          >
-            <BookOpen size={14} aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            aria-label={t('agent.attention.drawerTitle')}
-            aria-expanded={attentionDrawerOpen}
-            title={`${t('agent.attention.drawerTitle')} (Alt+Shift+N)`}
-            onClick={() => toggleAttentionDrawer()}
-            className={`relative flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
-              attentionDrawerOpen
-                ? 'bg-fill-active text-ink'
-                : needsYouBadgeCount > 0
-                  ? 'text-warning hover:bg-fill-hover'
-                  : 'text-ink-3 hover:bg-fill-hover hover:text-ink'
-            }`}
-          >
-            <Bell size={14} aria-hidden="true" />
-            {needsYouBadgeCount > 0 ? (
-              <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-warning px-1 text-2xs font-semibold tabular-nums text-white">
-                {needsYouBadgeCount > 9 ? '9+' : needsYouBadgeCount}
-              </span>
-            ) : null}
-          </button>
-          <button
-            type="button"
-            aria-label={t(searchOpen ? 'butler.history.closeSearchAria' : 'butler.history.openSearchAria')}
-            aria-pressed={searchOpen}
-            onClick={() => setSearchOpen((current) => !current)}
-            className="flex h-7 w-7 items-center justify-center rounded-lg text-ink-3 hover:bg-fill-hover hover:text-ink transition-colors"
-          >
-            <Search size={14} aria-hidden="true" />
-          </button>
-          {desktopRuntime && !piRuntime ? (
-            <button
-              type="button"
-              aria-label={t('butler.history.switchToCodexAria')}
-              disabled={openingCodex || (
-                activeView === 'conversation' && Boolean(activeThreadId) && (Boolean(activeTurnId) || status === 'external')
-              )}
-              onClick={() => void openCodex()}
-              className="flex h-7 w-7 items-center justify-center rounded-lg text-ink-3 hover:bg-fill-hover hover:text-ink transition-colors"
-            >
-              {openingCodex
-                ? <Loader2 size={13} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
-                : <ArrowUpRight size={13} aria-hidden="true" />}
-            </button>
-          ) : null}
-          <button
-            type="button"
-            onClick={() => useUI.getState().toggleButlerSidebarCollapsed()}
-            title={t('butler.sidebar.collapseTitle')}
-            aria-label={t('butler.sidebar.collapseAria')}
-            className="flex h-7 w-7 items-center justify-center rounded-lg text-ink-3 hover:bg-fill-hover hover:text-ink transition-colors"
-          >
-            <PanelLeft size={14} aria-hidden="true" />
-          </button>
-        </div>
-      </div>
-
-      <BotRosterStrip accountScope={botAccountScope} onOpenStudio={openBotStudio} />
-      <ProactiveChecksControl accountScope={botAccountScope} />
-
-      {(desktopRuntime || searchOpen) && <header className="px-2.5 pb-1.5">
-        {desktopRuntime && <button
-          type="button"
-          onClick={() => void createConversation()}
-          aria-label={t('butler.history.newConversation')}
-          className="butler-history-new-cta flex h-8.5 w-full items-center justify-center gap-1.5 rounded-lg px-3 text-xs font-medium text-white transition active:scale-[0.985] disabled:opacity-50"
-        >
-          <MessageSquarePlus size={14} className="text-white" aria-hidden="true" />
-          <span className="text-white">{t('butler.history.newConversation')}</span>
+    <aside className="butler-conversation-history work-first-navigation rx-projects" aria-label={t('butler.history.navAria')}>
+      {onNavigate && <div className="butler-codex-product-switcher sticky top-0 z-10 flex h-[52px] min-h-[52px] items-center justify-between bg-surface-2">
+        {!localMode && <button type="button" className="butler-codex-back-rocketx"
+          aria-label={t('butler.history.backRocketXAria')} onClick={() => setModule('messages')}>
+          <ArrowLeft size={16} aria-hidden="true" />
         </button>}
+        <div className="butler-codex-product-title"><strong>{t('butler.history.brandTitle')}</strong></div>
+      </div>}
+      <header className="rx-project-actions">
+        <button type="button" disabled={creating} aria-busy={creating} onClick={start}
+          className="rx-compose-new" aria-label={t('butler.history.newConversation')}>
+          {creating ? <Loader2 size={16} className="animate-spin" /> : <SquarePen size={16} />}
+          <span>{t('nav.workspace.new')}</span>
+        </button>
+        <button ref={toggleSearch} type="button" onClick={search} aria-expanded={searchOpen}
+          aria-label={t(searchOpen ? 'butler.history.closeSearchAria' : 'butler.history.openSearchAria')}
+          title={t(searchOpen ? 'butler.history.closeSearchAria' : 'butler.history.openSearchAria')}>
+          <Search size={16} /><span>{t('nav.workspace.search')}</span>
+        </button>
         {searchOpen ? (
           <label className="butler-codex-task-search mt-2">
             <Search size={14} aria-hidden="true" />
             <input
               autoFocus
               type="search"
+              ref={searchInput}
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+                if (event.key === 'Escape') {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  if (query) setQuery('');
+                  else closeSearch();
+                } else if (['ArrowDown', 'ArrowUp', 'Enter'].includes(event.key)) {
+                  event.preventDefault();
+                  const rows = projects.current?.querySelectorAll<HTMLButtonElement>('.codex-native-thread-main');
+                  if (!rows?.length) return;
+                  if (event.key === 'Enter') rows[0].click();
+                  else rows[event.key === 'ArrowDown' ? 0 : rows.length - 1].focus();
+                }
+              }}
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               aria-label={t('butler.history.openSearchAria')}
@@ -1165,12 +1116,12 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
             />
           </label>
         ) : null}
-      </header>}
+      </header>
 
       <nav className="butler-codex-surface-nav work-first-primary-nav" aria-label={t('butler.history.aiCollabAria')}>
         {primaryNavigation}
 
-        <details className="work-first-more-features" open={moreFeaturesOpen} onToggle={(event) => setMoreFeaturesOpen(event.currentTarget.open)}>
+        {nativeRuntime ? <details className="work-first-more-features" open={moreFeaturesOpen} onToggle={(event) => setMoreFeaturesOpen(event.currentTarget.open)}>
           <summary><MoreHorizontal size={15} aria-hidden="true" /><span>{t('butler.history.moreFeatures')}</span><ChevronRight size={13} aria-hidden="true" /></summary>
           <div className="work-first-secondary-nav">
         <button
@@ -1327,13 +1278,70 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
           <FolderOpen size={14} className="text-ink-3" aria-hidden="true" />{t('butler.history.addProjectDir')}
         </button>
           </div>
-        </details>
+        </details> : <>
+          <div className="rx-section-label">{t('nav.workspace.workspace')}</div>
+            <button
+              type="button"
+              aria-current={activeView === 'kanban' ? 'page' : undefined}
+              onClick={() => { setButlerView('kanban'); onNavigate?.(); }}
+              className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 transition ${
+                activeView === 'kanban'
+                  ? 'bg-surface-4 font-semibold text-ink shadow-raise ring-1 ring-line'
+                  : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
+              }`}
+            >
+              <span className="flex items-center gap-2"><SquareKanban size={13} />{t('butler.history.myWork')}</span>
+            </button>
+            <button
+              type="button"
+              aria-current={activeView === 'assistant' ? 'page' : undefined}
+              onClick={() => { setButlerView('assistant'); onNavigate?.(); }}
+              className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 transition ${
+                activeView === 'assistant'
+                  ? 'bg-surface-4 font-semibold text-ink shadow-raise ring-1 ring-line'
+                  : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
+              }`}
+            >
+              <span className="flex items-center gap-2"><Sparkles size={13} />{t('butler.history.personalAssistant')}</span>
+            </button>
+            <button
+              type="button"
+              aria-current={activeView === 'acp-hub' ? 'page' : undefined}
+              onClick={() => { setButlerView('acp-hub'); onNavigate?.(); }}
+              className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 transition ${
+                activeView === 'acp-hub'
+                  ? 'bg-surface-4 font-semibold text-ink shadow-raise ring-1 ring-line'
+                  : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
+              }`}
+            >
+              <span className="flex items-center gap-2"><Cpu size={13} />{t('butler.history.acpClient')}</span>
+            </button>
+          <button type="button" className="rx-setup-model" title={t('butler.history.onboardingNotice')}
+            onClick={() => { setModule('settings','ai'); onNavigate?.(); }}>
+            <span className="flex items-center gap-2.5"><Bot size={16} />{t('nav.workspace.configure')}</span>
+          </button>
+        </>}
       </nav>
 
       {hostedSessionCount > 0 ? hostedSessionsNavigation : null}
 
-      {visibleProjectEntries.length > 0 ? <div className="butler-codex-thread-heading">
-        <span>{t('butler.history.recentConversationsAndProjects')}</span>
+      <div ref={projects} className="butler-codex-project-list rx-project-directory"
+        aria-label={t('butler.history.projectListAria')}
+        onKeyDown={event => {
+          if (event.target instanceof Element && event.target.matches('.codex-native-thread-main')) {
+            if (event.key === 'Escape' && searchOpen) {
+              event.preventDefault();
+              event.stopPropagation();
+              searchInput.current?.focus();
+            } else moveListFocus(event, '.codex-native-thread-main');
+          }
+        }}>
+        {!query.trim() && pinned.length > 0 && <>
+          <div className="rx-section-label">{t('nav.workspace.pinned')}</div>
+          {renderThreadHistory(true)}
+        </>}
+      {!query.trim() && visibleProjectEntries.length > 0 ? <div className="butler-codex-thread-heading">
+        <span title={t('butler.history.recentConversationsAndProjects')}>{t('nav.workspace.projects')}</span>
         <button
           type="button"
           aria-label={t('butler.history.addHostedProject')}
@@ -1341,12 +1349,11 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
           disabled={!desktopRuntime}
           onClick={() => void chooseWorkspace().catch((reason) => toast.error(reason, t('butler.history.addProjectFailed')))}
         >
-          <Plus size={13} aria-hidden="true" />
+          <FolderPlus size={16} aria-hidden="true" />
         </button>
       </div> : null}
 
-      <div className="butler-codex-project-list !max-h-none !min-h-0 !flex-1" aria-label={t('butler.history.projectListAria')}>
-        {visibleProjectEntries.map((entry, index) => {
+        {!nativeRuntime ? null : query.trim() ? renderThreadHistory() : visibleProjectEntries.map((entry, index) => {
           const active = entry.path === workspaceRoot;
           const expanded = active && collapsedWorkspace !== entry.path;
           const workspaceBucket = foldedSignals.byWorkspace.get(workspaceKey(entry.path));
@@ -1416,52 +1423,98 @@ export default function ButlerConversationHistory({ onNavigate }: { onNavigate?:
         })}
       </div>
 
-      <div className="space-y-1.5 border-t border-line px-2.5 py-2">
-        {desktopRuntime ? (
-          <ButlerQuotaQuickPill
-            className="w-full min-w-0"
-            placement="top"
-            onOpenTokenUsage={() => {
-              setButlerView('token-usage');
-              onNavigate?.();
-            }}
-            onOpenSettings={() => {
-              setModule('settings');
-              onNavigate?.();
-            }}
-          />
-        ) : null}
-        <button
-          type="button"
-          onClick={() => {
-            setModule('settings');
-            onNavigate?.();
-          }}
-          className="flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-left text-xs text-ink-2 transition-colors hover:bg-fill-hover hover:text-ink"
-          title={t('butler.history.settingsTitle')}
-          aria-label={t('butler.history.settingsLabel')}
-        >
-          <div className="flex min-w-0 items-center gap-2">
-            <span
-              className={`h-2 w-2 shrink-0 rounded-full ${
-                status === 'ready' || status === 'running' || status === 'waiting-input'
-                  ? 'bg-success'
-                  : status === 'connecting'
-                    ? 'bg-warning animate-pulse'
-                    : 'bg-ink-4'
-              }`}
-            />
-            <span className="truncate font-medium text-ink">
-              {t('butler.history.settingsLabel')}
-              <span className="text-ink-3">
-                {' · '}{activeModel?.displayName || selectedModel || t('butler.history.configureModel')}
-              </span>
-            </span>
-          </div>
-          <Settings size={13} className="shrink-0 text-ink-3" />
-        </button>
-      </div>
+      <div className="rx-project-tools">
+        <details ref={controls} open={toolsOpen} onToggle={e => setToolsOpen(e.currentTarget.open)}
+          onKeyDown={event => {
+            if (event.key === 'Escape' && !event.nativeEvent.isComposing) {
+              event.preventDefault(); event.stopPropagation(); setToolsOpen(false);
+              controls.current?.querySelector('summary')?.focus();
+            }
+          }}>
+          <summary title={t('nav.workspace.tools')}><SlidersHorizontal size={15} />{t('nav.workspace.tools')}</summary>
+          <div className="rx-setup-pop">
+            <BotRosterStrip accountScope={botAccountScope} onOpenStudio={openBotStudio} />
+            {nativeRuntime && <ProactiveChecksControl accountScope={botAccountScope} />}
+            <div className="space-y-1 px-1">
+              {nativeRuntime && desktopRuntime ? (
+                <ButlerQuotaQuickPill
+                  className="w-full min-w-0"
+                  placement="top"
+                  onOpenTokenUsage={() => {
+                    setButlerView('token-usage');
+                    onNavigate?.();
+                  }}
+                  onOpenSettings={() => {
+                    setModule('settings');
+                    onNavigate?.();
+                  }}
+                />
+              ) : null}
+              <button
+                type="button"
+                onClick={() => {
+                  setModule('settings');
+                  onNavigate?.();
+                }}
+                className="flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-left text-xs text-ink-2 transition-colors hover:bg-fill-hover hover:text-ink"
+                title={t('butler.history.settingsTitle')}
+                aria-label={t('butler.history.settingsLabel')}
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <span
+                    className={`h-2 w-2 shrink-0 rounded-full ${
+                      status === 'ready' || status === 'running' || status === 'waiting-input'
+                        ? 'bg-success'
+                        : status === 'connecting'
+                          ? 'bg-warning animate-pulse'
+                          : 'bg-ink-4'
+                    }`}
+                  />
+                  <span className="truncate font-medium text-ink">
+                    {t('butler.history.settingsLabel')}
+                    <span className="text-ink-3">
+                      {' · '}{activeModel?.displayName || selectedModel || t('butler.history.configureModel')}
+                    </span>
+                  </span>
+                </div>
+                <Settings size={13} className="shrink-0 text-ink-3" />
+              </button>
+            </div>
 
+          </div>
+        </details>
+        <button type="button" title={t('agent.attention.drawerTitle')} aria-label={t('agent.attention.drawerTitle')}
+          onClick={() => toggleAttentionDrawer()} aria-expanded={attentionDrawerOpen}>
+          <Bell size={15} aria-hidden="true" />
+            {needsYouBadgeCount > 0 ? (
+              <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-warning px-1 text-2xs font-semibold tabular-nums text-white">
+                {needsYouBadgeCount > 9 ? '9+' : needsYouBadgeCount}
+              </span>
+            ) : null}
+        </button>
+          <button
+            type="button"
+            data-testid="butler-open-guide-btn"
+            aria-label={t('agent.guide.openBtnAria')}
+            aria-current={activeView === 'guide' ? 'page' : undefined}
+            title={t('agent.guide.openBtnTitle')}
+            onClick={() => {
+              setButlerView('guide');
+              onNavigate?.();
+            }}
+            className={`flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
+              activeView === 'guide'
+                ? 'bg-fill-active text-primary'
+                : 'text-ink-3 hover:bg-fill-hover hover:text-ink'
+            }`}
+          >
+            <BookOpen size={14} aria-hidden="true" />
+          </button>
+
+        {desktopRuntime && !piRuntime && <button type="button" disabled={openingCodex}
+          aria-label={t('butler.history.switchToCodexAria')} title={t('butler.history.switchToCodexAria')}
+          onClick={() => void openCodex()}><ArrowUpRight size={15} /></button>}
+      </div>
       {workspaceToRemove ? (
         <ConfirmDialog
           title={t('butler.history.removeProjectDialogTitle', { name: workspaceName(workspaceToRemove) })}

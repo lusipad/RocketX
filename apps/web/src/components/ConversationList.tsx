@@ -1,11 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
   Bell,
   BellOff,
   Bot,
   Check,
   ChevronDown,
-  ChevronRight,
   Eye,
   EyeOff,
   Folder as FolderIcon,
@@ -13,9 +12,13 @@ import {
   Hash,
   Lock,
   MessagesSquare,
+  MoreHorizontal,
+  Search,
+  X,
   Pin,
   PinOff,
-  Plus,
+  SquarePen,
+  ListFilter,
   Tag,
   User,
   Users,
@@ -38,7 +41,9 @@ import {
 } from '../lib/butlerChatBridge';
 import { useRoomAiParticipants } from '../stores/roomAiParticipants';
 import { toast } from '../stores/toast';
+import { pinyinMatch, usePinyinReady } from '../lib/pinyin';
 import { buildConversationView } from '../lib/conversationView';
+import GroupFilter from './GroupFilter';
 import AliasDialog from './AliasDialog';
 import Avatar from './Avatar';
 import ContextMenu, { type MenuItem } from './ContextMenu';
@@ -158,222 +163,245 @@ function ConversationItem({
   const avatarSize = avatarOnly
     ? 40
     : viewMode === 'extended'
-      ? 40
+      ? 34
       : viewMode === 'medium'
-        ? 34
-        : 26;
+        ? 25
+        : 21;
   const showPreview = viewMode === 'extended';
-  const padY = avatarOnly ? 'py-2' : viewMode === 'condensed' ? 'py-1' : 'py-2';
+  const padY = avatarOnly || showPreview ? 'py-2' : viewMode === 'condensed' ? 'py-1' : 'py-1.5';
 
   return (
     <>
-    <button
-      draggable
-      onDragStart={(e) => {
-        e.dataTransfer.setData('text/rcx-rid', conv.rid);
-        if (aiParticipant) {
-          writeAiParticipantDrag(e.dataTransfer, {
-            source: aiParticipant.isDiscussion ? 'ai_discussion' : 'butler',
-            mode: aiParticipant.mode,
-            seats: aiParticipant.seats,
-            agentKind: aiParticipant.agentKind,
-            agentId: aiParticipant.agentId,
-            agentName: aiParticipant.agentName,
-            discussionRid: conv.rid,
-            discussionName: shownName,
-            threadId: aiParticipant.threadId,
-            acpSessionKey: aiParticipant.acpSessionKey,
-            workspaceRoot: aiParticipant.workspaceRoot,
-            summary: conv.lastPreview || undefined,
-            decisionSummary: aiParticipant.latestDecisionSummary,
-          });
-        }
-        e.dataTransfer.effectAllowed = 'copy';
-        setDragging(true);
-      }}
-      onDragEnd={() => setDragging(false)}
-      onDragOver={(e) => {
-        const isAi = hasAiParticipantDrag(e.dataTransfer);
-        const isShare = hasButlerShareDrag(e.dataTransfer);
-        if (!isAi && !isShare) return;
-        e.preventDefault();
-        e.stopPropagation();
-        e.dataTransfer.dropEffect = 'copy';
-        if (isAi) setAiDropHover(true);
-        else setShareDropHover(true);
-      }}
-      onDragLeave={() => {
-        setShareDropHover(false);
-        setAiDropHover(false);
-      }}
-      onDrop={(e) => {
-        const aiDrag = readAiParticipantDrag(e.dataTransfer);
-        const shared = !aiDrag ? readButlerShareDrag(e.dataTransfer) : null;
-        setShareDropHover(false);
-        setAiDropHover(false);
-        if (aiDrag) {
-          e.preventDefault();
-          e.stopPropagation();
-          const roomMeta = useChat.getState().subscriptions[conv.rid] ?? useChat.getState().rooms[conv.rid];
-          const isDiscussion = Boolean(roomMeta?.prid);
-          useRoomAiParticipants.getState().enrollFromDrag(conv.rid, isDiscussion, aiDrag);
-          useUI.getState().setModule('messages');
-          void openRoom(conv.rid).then(() => {
-            if (e.shiftKey) {
-              useUI.getState().seedComposer(formatAiDiscussionHandoffDraft(aiDrag), 'append');
-              toast.success(
-                t('chat.aiParticipant.enrolledWithHandoffToast', {
-                  agent: aiDrag.agentName,
-                  room: shownName,
-                }),
-              );
-            } else {
-              toast.success(
-                t('chat.aiParticipant.enrolledToast', {
-                  agent: aiDrag.agentName,
-                  room: shownName,
-                }),
-              );
+      <div className="chat-entry" data-menu-open={!!menu} data-preview={!avatarOnly && showPreview}>
+        <button
+          type="button"
+          data-chat-entry={conv.rid}
+          aria-current={active ? 'true' : undefined}
+          draggable
+          onDragStart={(e) => {
+            e.dataTransfer.setData('text/rcx-rid', conv.rid);
+            if (aiParticipant) {
+              writeAiParticipantDrag(e.dataTransfer, {
+                source: aiParticipant.isDiscussion ? 'ai_discussion' : 'butler',
+                mode: aiParticipant.mode,
+                seats: aiParticipant.seats,
+                agentKind: aiParticipant.agentKind,
+                agentId: aiParticipant.agentId,
+                agentName: aiParticipant.agentName,
+                discussionRid: conv.rid,
+                discussionName: shownName,
+                threadId: aiParticipant.threadId,
+                acpSessionKey: aiParticipant.acpSessionKey,
+                workspaceRoot: aiParticipant.workspaceRoot,
+                summary: conv.lastPreview || undefined,
+                decisionSummary: aiParticipant.latestDecisionSummary,
+              });
             }
-          }).catch(() => undefined);
-          return;
-        }
-        if (!shared) return;
-        e.preventDefault();
-        e.stopPropagation();
-        const markdown = formatSharePayloadForChat(shared);
-        useUI.getState().setModule('messages');
-        void openRoom(conv.rid).then(() => {
-          useUI.getState().seedComposer(markdown, 'append');
-          toast.info(t('chat.butlerBridge.draftInsertedToast'));
-        }).catch(() => undefined);
-      }}
-      onClick={() => {
-        // 再点已打开的会话 = 回到最新消息（跳去看历史后点会话名回底部，issue #18.6）
-        if (active) scrollToLatest();
-        else {
-          if (filter === 'unread') retainUnread(conv.rid);
-          void (conv.hidden
-            ? restoreConv(conv).then(() => openRoom(conv.rid))
-            : openRoom(conv.rid)).catch(() => {});
-        }
-      }}
-      onContextMenu={(e) => {
-        if (menuItems.length === 0) return;
-        e.preventDefault();
-        setMenu({ x: e.clientX, y: e.clientY });
-      }}
-      aria-label={avatarOnly ? shownName : undefined}
-      title={
-        avatarOnly
-          ? shownName
-          : t('chat.conv.rowTooltip')
-      }
-      className={`flex w-full cursor-pointer items-center rounded-xl ${
-        avatarOnly ? 'justify-center px-1' : 'gap-2.5 px-2.5'
-      } ${padY} text-left transition ${
-        active ? 'bg-surface-4 shadow-raise ring-1 ring-line/80' : 'hover:bg-fill-hover'
-      } ${dragging ? 'opacity-40 ring-1 ring-primary ring-inset' : ''} ${
-        shareDropHover || aiDropHover ? 'bg-primary-light/60 ring-2 ring-primary' : ''
-      }`}
-    >
-      {showAvatar && (
-        <div className="relative shrink-0">
-          <Avatar
-            name={shownName}
-            username={conv.avatarUsername}
-            roomId={conv.avatarUsername ? undefined : conv.rid}
-            size={avatarSize}
-            status={peerStatus}
-          />
-          {conv.unread > 0 ? (
-            <span
-              className={`absolute -top-1 -right-1 flex h-4 min-w-4 items-center justify-center rounded-full border-2 border-surface-2 px-1 text-2xs font-medium text-white ${
-                conv.muted ? 'bg-ink-3' : 'bg-danger'
-              }`}
-            >
-              {conv.unread > 99 ? '99+' : conv.unread}
-            </span>
-          ) : conv.alert && !active ? (
-            <span
-              className={`absolute -top-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-surface-2 ${
-                conv.muted ? 'bg-ink-3' : 'bg-danger'
-              }`}
-            />
-          ) : null}
-        </div>
-      )}
-      {!avatarOnly && (
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center justify-between gap-2">
-            <span className="flex min-w-0 items-center gap-1 truncate text-sm font-medium text-ink">
-              {conv.isTeam ? (
-                <Users size={12} className="shrink-0 text-ink-3" />
-              ) : conv.isMultiDM ? (
-                <UsersRound size={12} className="shrink-0 text-ink-3" />
-              ) : conv.type === 'p' ? (
-                <Lock size={12} className="shrink-0 text-ink-3" />
-              ) : conv.type === 'c' ? (
-                <Hash size={12} className="shrink-0 text-ink-3" />
-              ) : null}
-              <span
-                className="truncate"
-                title={currentAlias ? t('chat.conv.originalName', { name: conv.name }) : undefined}
-              >
-                {shownName}
-              </span>
-              {aiParticipant && (
+            e.dataTransfer.effectAllowed = 'copy';
+            setDragging(true);
+          }}
+          onDragEnd={() => setDragging(false)}
+          onDragOver={(e) => {
+            const isAi = hasAiParticipantDrag(e.dataTransfer);
+            const isShare = hasButlerShareDrag(e.dataTransfer);
+            if (!isAi && !isShare) return;
+            e.preventDefault();
+            e.stopPropagation();
+            e.dataTransfer.dropEffect = 'copy';
+            if (isAi) setAiDropHover(true);
+            else setShareDropHover(true);
+          }}
+          onDragLeave={(e) => {
+            if (e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget)) return;
+            setShareDropHover(false);
+            setAiDropHover(false);
+          }}
+          onDrop={(e) => {
+            const aiDrag = readAiParticipantDrag(e.dataTransfer);
+            const shared = !aiDrag ? readButlerShareDrag(e.dataTransfer) : null;
+            setShareDropHover(false);
+            setAiDropHover(false);
+            if (aiDrag) {
+              e.preventDefault();
+              e.stopPropagation();
+              const roomMeta = useChat.getState().subscriptions[conv.rid] ?? useChat.getState().rooms[conv.rid];
+              const isDiscussion = Boolean(roomMeta?.prid);
+              useRoomAiParticipants.getState().enrollFromDrag(conv.rid, isDiscussion, aiDrag);
+              useUI.getState().setModule('messages');
+              void openRoom(conv.rid).then(() => {
+                if (e.shiftKey) {
+                  useUI.getState().seedComposer(formatAiDiscussionHandoffDraft(aiDrag), 'append');
+                  toast.success(
+                    t('chat.aiParticipant.enrolledWithHandoffToast', {
+                      agent: aiDrag.agentName,
+                      room: shownName,
+                    }),
+                  );
+                } else {
+                  toast.success(
+                    t('chat.aiParticipant.enrolledToast', {
+                      agent: aiDrag.agentName,
+                      room: shownName,
+                    }),
+                  );
+                }
+              }).catch(() => undefined);
+              return;
+            }
+            if (!shared) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const markdown = formatSharePayloadForChat(shared);
+            useUI.getState().setModule('messages');
+            void openRoom(conv.rid).then(() => {
+              useUI.getState().seedComposer(markdown, 'append');
+              toast.info(t('chat.butlerBridge.draftInsertedToast'));
+            }).catch(() => undefined);
+          }}
+          onClick={() => {
+            // 再点已打开的会话 = 回到最新消息（跳去看历史后点会话名回底部，issue #18.6）
+            if (active) scrollToLatest();
+            else {
+              if (filter === 'unread') retainUnread(conv.rid);
+              void (conv.hidden
+                ? restoreConv(conv).then(() => openRoom(conv.rid))
+                : openRoom(conv.rid)).catch(() => {});
+            }
+          }}
+          onContextMenu={(e) => {
+            if (menuItems.length === 0) return;
+            e.preventDefault();
+            setMenu({ x: e.clientX, y: e.clientY });
+          }}
+          aria-label={avatarOnly ? shownName : undefined}
+          title={
+            avatarOnly
+              ? shownName
+              : t('chat.conv.rowTooltip')
+          }
+          className={`flex w-full cursor-pointer items-center rounded-lg ${
+            avatarOnly ? 'justify-center px-1' : 'gap-2 px-2'
+          } ${padY} text-left transition ${
+            active ? 'bg-fill-active' : 'hover:bg-fill-hover'
+          } ${dragging ? 'opacity-40 ring-1 ring-primary ring-inset' : ''} ${
+            shareDropHover || aiDropHover ? 'bg-primary-light/60 ring-2 ring-primary' : ''
+          }`}
+        >
+          {showAvatar && (
+            <div className="relative shrink-0">
+              <Avatar
+                name={shownName}
+                username={conv.avatarUsername}
+                roomId={conv.avatarUsername ? undefined : conv.rid}
+                size={avatarSize}
+                status={peerStatus}
+              />
+              {conv.unread > 0 ? (
                 <span
-                  className="inline-flex h-4 shrink-0 items-center rounded-full bg-primary-light px-1 text-2xs font-medium text-primary"
-                  title={t('chat.aiParticipant.badgedTitle')}
-                >
-                  <Bot size={11} />
-                </span>
-              )}
-              {conv.userMentions > 0 && (
-                <span
-                  className="shrink-0 rounded bg-danger px-1 text-xs font-medium text-white"
-                  title={t('chat.conv.mentionedYou')}
-                >
-                  @
-                </span>
-              )}
-              {conv.muted && <BellOff size={12} className="shrink-0 text-ink-3" />}
-            </span>
-            <span className="flex shrink-0 items-center gap-1 text-xs text-ink-3">
-              {conv.favorite && <Pin size={12} className="text-primary" />}
-              {viewMode !== 'condensed' && fmtConvTime(conv.lastTs)}
-              {/* 不显示头像时未读角标挪到右侧 */}
-              {!showAvatar && conv.unread > 0 && (
-                <span
-                  className={`flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-2xs text-white ${
+                  className={`absolute -top-1 -right-1 flex h-4 min-w-4 items-center justify-center rounded-full border-2 border-surface-2 px-1 text-2xs font-medium text-white ${
                     conv.muted ? 'bg-ink-3' : 'bg-danger'
                   }`}
                 >
                   {conv.unread > 99 ? '99+' : conv.unread}
                 </span>
-              )}
-            </span>
-          </div>
-          {showPreview && (
-            <div
-              className={`mt-0.5 truncate text-xs ${
-                conv.unread > 0 || conv.alert ? 'text-ink-2' : 'text-ink-3'
-              }`}
-            >
-              {showDraft ? (
-                <>
-                  <span className="text-danger">{t('chat.conv.draftTag')}</span>
-                  {draft}
-                </>
-              ) : (
-                conv.lastPreview || ' '
+              ) : conv.alert && !active ? (
+                <span
+                  className={`absolute -top-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-surface-2 ${
+                    conv.muted ? 'bg-ink-3' : 'bg-danger'
+                  }`}
+                />
+              ) : null}
+            </div>
+          )}
+          {!avatarOnly && (
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className={`flex min-w-0 items-center gap-1 truncate text-sm text-ink ${
+                  conv.unread || conv.alert || active ? 'font-medium' : 'font-normal'
+                }`}>
+                  {conv.isTeam ? (
+                    <Users size={12} className="shrink-0 text-ink-3" />
+                  ) : conv.isMultiDM ? (
+                    <UsersRound size={12} className="shrink-0 text-ink-3" />
+                  ) : conv.type === 'p' ? (
+                    <Lock size={12} className="shrink-0 text-ink-3" />
+                  ) : conv.type === 'c' ? (
+                    <Hash size={12} className="shrink-0 text-ink-3" />
+                  ) : null}
+                  <span
+                    className="truncate"
+                    title={currentAlias ? t('chat.conv.originalName', { name: conv.name }) : undefined}
+                  >
+                    {shownName}
+                  </span>
+                  {aiParticipant && (
+                    <span
+                      className="inline-flex h-4 shrink-0 items-center rounded-full bg-primary-light px-1 text-2xs font-medium text-primary"
+                      title={t('chat.aiParticipant.badgedTitle')}
+                    >
+                      <Bot size={11} />
+                    </span>
+                  )}
+                  {conv.userMentions > 0 && (
+                    <span
+                      className="shrink-0 rounded bg-danger px-1 text-xs font-medium text-white"
+                      title={t('chat.conv.mentionedYou')}
+                    >
+                      @
+                    </span>
+                  )}
+                  {conv.muted && <BellOff size={12} className="shrink-0 text-ink-3" />}
+                </span>
+                <span className="chat-entry-meta flex min-w-6 shrink-0 items-center justify-end gap-1 text-xs tabular-nums text-ink-3">
+                  {conv.favorite && <Pin size={12} className="text-primary" />}
+                  {viewMode !== 'condensed' && fmtConvTime(conv.lastTs)}
+                  {/* 不显示头像时未读角标挪到右侧 */}
+                  {!showAvatar && conv.unread > 0 && (
+                    <span
+                      className={`flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-2xs text-white ${
+                        conv.muted ? 'bg-ink-3' : 'bg-danger'
+                      }`}
+                    >
+                      {conv.unread > 99 ? '99+' : conv.unread}
+                    </span>
+                  )}
+                </span>
+              </div>
+              {showPreview && (
+                <div
+                  className={`mt-0.5 truncate text-xs ${
+                    conv.unread > 0 || conv.alert ? 'text-ink-2' : 'text-ink-3'
+                  }`}
+                >
+                  {showDraft ? (
+                    <>
+                      <span className="text-danger">{t('chat.conv.draftTag')}</span>
+                      {draft}
+                    </>
+                  ) : (
+                    conv.lastPreview || ' '
+                  )}
+                </div>
               )}
             </div>
           )}
-        </div>
-      )}
-    </button>
+        </button>
+        {!avatarOnly && (
+          <button
+            type="button"
+            title={t('chat.conv.actions', { name: shownName })}
+            aria-expanded={!!menu}
+            className="chat-entry-actions"
+            onMouseDown={(event) => { if (menu) event.stopPropagation(); }}
+            onClick={(event) => {
+              const rect = event.currentTarget.getBoundingClientRect();
+              setMenu(menu ? null : { x: rect.right - 160, y: rect.bottom + 4 });
+            }}
+          >
+            <MoreHorizontal size={16} aria-hidden="true" />
+          </button>
+        )}
+      </div>
       {/* 弹窗移到 button 外：React 事件沿组件树冒泡，放里面点弹窗任意处都会触发
           外层会话按钮的 onClick（切会话+标已读），还有 button 套 button 的非法嵌套（P1-15） */}
       {menu && (
@@ -440,8 +468,9 @@ function LoadingConversations() {
 
 /** 每个分类下「新建」对应什么动作；没有对应动作的分类（未读、@我…）不显示入口 */
 const NEW_ACTIONS: Partial<
-  Record<ConvFilter, { labelKey: MessageKey; dialog: 'dm' | 'group' | 'team' | 'discussion'; icon: typeof Plus }>
+  Record<ConvFilter, { labelKey: MessageKey; dialog: 'dm' | 'group' | 'team' | 'discussion'; icon: typeof SquarePen }>
 > = {
+  all: { labelKey: 'chat.conv.newDm', dialog: 'dm', icon: User },
   dm: { labelKey: 'chat.conv.newDm', dialog: 'dm', icon: User },
   multi: { labelKey: 'chat.conv.newMulti', dialog: 'dm', icon: UsersRound },
   groups: { labelKey: 'chat.conv.newGroup', dialog: 'group', icon: Hash },
@@ -452,9 +481,13 @@ const NEW_ACTIONS: Partial<
 
 export default function ConversationList({
   width = 280,
+  groupCollapsed,
+  onToggleGroups,
   avatarOnly = false,
 }: {
   width?: number;
+  groupCollapsed: boolean;
+  onToggleGroups: () => void;
   avatarOnly?: boolean;
 }) {
   // 跨过零点后「昨天 / 周X」这类相对时间要跟着变
@@ -477,6 +510,43 @@ export default function ConversationList({
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   const folder = folders.find((f) => f.id === activeFolder);
 
+  const [search, setSearch] = useState<string | null>(null);
+  const searchToggle = useRef<HTMLButtonElement>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const aliases = useAliases((s) => s.aliases);
+  const pinyinReady = usePinyinReady();
+  const query = search?.trim() ?? '';
+
+  useEffect(() => { setSearch(null); }, [filter, activeFolder, activeRid]);
+
+  const closeSearch = () => {
+    setSearch(null);
+    requestAnimationFrame(() => searchToggle.current?.focus());
+  };
+
+  // 仅在当前分类里找会话。方向键只移动焦点，按回车才打开并标为已读。
+  const navigate = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.nativeEvent.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+    if (event.key === 'Escape' && search !== null) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeSearch();
+      return;
+    }
+    const fromSearch = event.target === input.current;
+    if (!fromSearch && !(event.target instanceof Element && event.target.matches('[data-chat-entry]'))) return;
+    if (!['ArrowDown', 'ArrowUp', ...(fromSearch ? ['Enter'] : ['Home', 'End'])].includes(event.key)) return;
+    event.preventDefault();
+    const rows = [...(list.current?.querySelectorAll<HTMLButtonElement>('[data-chat-entry]') ?? [])];
+    if (fromSearch && event.key === 'Enter') { rows[0]?.click(); return; }
+    const current = rows.findIndex((row) => row === event.target);
+    if (current === 0 && event.key === 'ArrowUp' && input.current) { input.current.focus(); return; }
+    const index = event.key === 'Home' ? 0 : event.key === 'End' ? rows.length - 1 :
+      event.key === 'ArrowUp' ? (fromSearch ? rows.length - 1 : Math.max(0, current - 1)) : Math.min(rows.length - 1, current + 1);
+    rows[index]?.focus();
+  };
+
   const sections = useMemo(() => {
     const all = buildConversations(subscriptions, rooms, filter === 'hidden');
     return buildConversationView(all, {
@@ -490,11 +560,21 @@ export default function ConversationList({
     });
   }, [subscriptions, rooms, filter, prefs, folder, retainedUnreadRid, locale]);
 
-  const total = sections.reduce((n, s) => n + s.items.length, 0);
+  const filteredSections = useMemo(() => {
+    if (!query) return sections;
+    return sections.map((section) => ({
+      ...section,
+      items: section.items.filter((conv) => pinyinMatch(query,
+        conv.name, conv.avatarUsername, aliases[conv.avatarUsername ? `u:${conv.avatarUsername}` : `r:${conv.rid}`],
+      )),
+    })).filter((section) => section.items.length);
+  }, [sections, query, aliases, pinyinReady]);
+
+  const total = filteredSections.reduce((n, s) => n + s.items.length, 0);
   const viewMode = prefs.sidebarViewMode;
   const showAvatar = prefs.sidebarDisplayAvatar;
   const discussionsEnabled = useChat((s) => s.discussionsEnabled);
-  const showHeaders = !avatarOnly && !folder && filter === 'all' && prefs.sidebarGroupByType;
+  const showHeaders = !query && !avatarOnly && !folder && filter === 'all' && prefs.sidebarGroupByType;
   const title = folder ? folder.name : t(FILTER_TITLE_KEYS[filter]);
 
   /**
@@ -513,23 +593,51 @@ export default function ConversationList({
   return (
     <aside
       style={{ width }}
-      className="flex shrink-0 flex-col border-r border-line bg-surface-2"
+      aria-label={title}
+      className="chat-directory flex min-h-0 shrink-0 flex-col bg-surface-2"
     >
       {!avatarOnly && (
-        <div className="flex h-14 shrink-0 items-center justify-between border-b border-line-soft px-4">
-          <span className="text-base font-semibold text-ink">{title}</span>
-          {newAction && (
+        search === null ? (
+          <GroupFilter collapsed={groupCollapsed} onCollapse={onToggleGroups} title={title}>
             <button
-              onClick={openNew}
-              title={newActionLabel}
-              className="flex h-7 w-7 items-center justify-center rounded-lg text-ink-3 transition hover:bg-fill-hover hover:text-primary"
+              type="button"
+              ref={searchToggle}
+              title={t('chat.conv.search')}
+              className="chat-icon-btn"
+              onClick={() => setSearch('')}
             >
-              <Plus size={15} />
+              <ListFilter size={16} />
             </button>
-          )}
-        </div>
+            {newAction && (
+              <button type="button" onClick={openNew} title={newActionLabel} className="chat-icon-btn">
+                <SquarePen size={16} />
+              </button>
+            )}
+          </GroupFilter>
+        ) : (
+          <div className="chat-directory-head">
+            <div className="chat-list-search">
+              <Search size={15} aria-hidden="true" />
+              <input
+                ref={input}
+                type="text"
+                autoFocus
+                value={search}
+                aria-label={t('chat.conv.search')}
+                placeholder={t('chat.conv.searchPlaceholder')}
+                onChange={(event) => setSearch(event.currentTarget.value)}
+                onKeyDown={navigate}
+              />
+              <button type="button" className="chat-icon-btn" onClick={closeSearch} title={t('chat.conv.closeSearch')}>
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+        )
       )}
       <div
+        ref={list}
+        onKeyDown={navigate}
         className={`flex-1 overflow-y-auto pb-2 ${avatarOnly ? 'px-1 pt-2' : 'px-2'}`}
         onContextMenu={(e) => {
           // 只处理空白处的右键；会话行自己有菜单，别抢它的
@@ -542,7 +650,7 @@ export default function ConversationList({
         {!avatarOnly && !ready && <LoadingConversations />}
         {!avatarOnly && ready && total === 0 && (
           <div className="p-4 text-center text-sm leading-relaxed text-ink-3">
-            {folder ? (
+            {query ? <span role="status">{t('chat.conv.noMatch')}</span> : folder ? (
               <>
                 {t('chat.conv.folderEmptyTitle')}
                 <div className="mt-1 text-xs">{t('chat.conv.folderEmptyHint')}</div>
@@ -564,19 +672,20 @@ export default function ConversationList({
             )}
           </div>
         )}
-        {sections.map((section) => {
+        {filteredSections.map((section) => {
           const isCollapsed = collapsedKeys.includes(section.key);
           const sectionUnread = section.items.reduce((n, c) => n + c.unread, 0);
           return (
             <div key={section.key} className="mb-1">
               {showHeaders && (
                 <button
+                  aria-expanded={!isCollapsed}
                   onClick={() => toggleCollapse(section.key)}
-                  className="flex w-full items-center gap-1 px-2 py-1.5 text-xs font-medium text-ink-3 transition hover:text-ink-2"
+                  className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium text-ink-3 transition hover:bg-fill-hover hover:text-ink"
                 >
-                  {isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                  <ChevronDown size={13} className={`transition-transform ${isCollapsed ? '-rotate-90' : ''}`} />
                   {section.label}
-                  <span className="text-ink-3">({section.items.length})</span>
+                  <span className="text-ink-3 tabular-nums">{section.items.length}</span>
                   {isCollapsed && sectionUnread > 0 && (
                     <span className="ml-auto flex h-4 min-w-4 items-center justify-center rounded-full bg-danger px-1 text-2xs text-white">
                       {sectionUnread}

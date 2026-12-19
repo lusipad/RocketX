@@ -31,7 +31,7 @@ test('管家首页由 ButlerPage 承载 Codex 式三工作面，任务面由原�
   assert.match(history, /setButlerView\('routines'\)/);
   assert.match(history, /setButlerView\('plugins'\)/);
   assert.match(history, /await startThread\(\)/);
-  assert.match(history, /void resumeThread\(thread\.id\)/);
+  assert.match(history, /await resumeThread\(thread\.id\)/);
   assert.match(history, /title: t\('butler\.chooseWorkspaceTitle'\)/);
   assert.match(zhCN['butler.chooseWorkspaceTitle'], /选择工作区/);
   assert.ok(enUS['butler.chooseWorkspaceTitle'].trim());
@@ -58,7 +58,7 @@ test('管家首页由 ButlerPage 承载 Codex 式三工作面，任务面由原�
   assert.match(history, /const \[historyExpanded, setHistoryExpanded\] = useState\(false\)/);
   assert.match(history, /const recent = visibleThreads\.slice\(0, THREAD_PREVIEW_LIMIT\)/);
   assert.match(history, /const active = visibleThreads\.find\(\(thread\) => thread\.id === activeThreadId\)/);
-  assert.match(history, /displayedThreads\.map\(\(thread\) => \{/);
+  assert.match(history, /\(pinList \? pinned : displayedThreads\)\.map\(\(thread\) => \{/);
   assert.match(history, /tp\(hiddenThreadCount, 'butler\.history\.expandOlderOne', 'butler\.history\.expandOlderOther'\)/);
   assert.match(zhCN['butler.history.expandOlderOne'], /展开其余 \{count\} 个/);
   assert.match(zhCN['butler.history.expandOlderOther'], /展开其余 \{count\} 个/);

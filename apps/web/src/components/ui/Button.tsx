@@ -19,10 +19,10 @@ type Variant = 'primary' | 'secondary' | 'ghost' | 'danger';
 type Size = 'sm' | 'md';
 
 const VARIANT: Record<Variant, string> = {
-  primary: 'bg-primary text-white shadow-raise hover:bg-primary-hover active:bg-primary-active disabled:hover:bg-primary',
-  secondary: 'border border-line bg-surface-4 text-ink shadow-raise hover:bg-fill-hover active:bg-fill-active disabled:hover:bg-surface-4',
+  primary: 'bg-(--action-bg) text-(color:--action-fg) hover:bg-(--action-hover) active:opacity-80 disabled:hover:bg-(--action-bg)',
+  secondary: 'border border-line bg-surface-4 text-ink hover:bg-fill-hover active:bg-fill-active disabled:hover:bg-surface-4',
   ghost: 'text-ink-2 hover:bg-fill-hover hover:text-ink active:bg-fill-active disabled:hover:bg-transparent',
-  danger: 'border border-danger/35 bg-surface-4 text-danger shadow-raise hover:bg-danger/10 active:bg-danger/15 disabled:hover:bg-surface-4',
+  danger: 'border border-danger/35 bg-surface-4 text-danger hover:bg-danger/10 active:bg-danger/15 disabled:hover:bg-surface-4',
 };
 
 /** 高度与内边距成对出现——分开写就是 h-7/8/9/10 与 px-1..6 各自漂移的由来 */

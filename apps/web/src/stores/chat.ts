@@ -228,6 +228,7 @@ interface ChatState {
   seedUserStatus: (users: { username: string; status?: string }[]) => void;
   /** 滚到当前会话最新消息。再点一次已打开的会话时用（跳看历史后想回底部） */
   scrollToLatest: () => void;
+  closeRoom: () => void;
   openRoom: (
     rid: string,
     options?: { entry?: MessageScrollEntry; messageId?: string },
@@ -1740,6 +1741,14 @@ export const useChat = create<ChatState>((set, get) => ({
       console.warn('[rcx] LAN 服务启动失败', error);
     });
   },
+
+  // The narrow layout actually leaves the room. Hidden messages must not be marked read.
+  closeRoom: () => set(state => ({
+    activeRid: null, rightPanel: null, replyTo: null, highlightMid: null,
+    selectMode: false, selectedMids: new Set<string>(),
+    messageScrollGeneration: state.messageScrollGeneration + 1,
+    messageScrollTransaction: null,
+  })),
 
   openRoom: async (rid, options) => {
     const requestGeneration = retainedRoomGeneration;

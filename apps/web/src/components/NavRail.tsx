@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ChevronDown,
+  PanelLeft,
   BookUser,
   Blocks,
   Bot,
@@ -10,10 +12,12 @@ import {
   ListTodo,
   LogIn,
   LogOut,
+  Menu,
   MessageCircle,
   MessageCirclePlus,
   MessagesSquare,
-  PanelLeft,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   Rocket,
   Search,
@@ -23,7 +27,11 @@ import {
   Timer,
   Users,
   UsersRound,
+  X,
 } from 'lucide-react';
+import WorkspaceHistory from './WorkspaceHistory';
+import { moveListFocus } from '../lib/listFocus';
+import { shortcutKeyOf } from '../lib/shortcutKey';
 import { useI18n, type MessageKey } from '../i18n';
 import { useAuth } from '../stores/auth';
 import { useCommandUi } from '../stores/commandUi';
@@ -82,8 +90,8 @@ const KNOWN_CORE_MODULE_IDS = new Set([
   ...WORK_MODULE_IDS,
 ]);
 
-/** 飞书网页版式深色导航栏：头像 + 发起会话 + 全局搜索 + 模块列表（支持 60px 紧凑/210px 展开切换） */
-export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => void }) {
+/** One ordering drives both the visible navigation and its keyboard shortcuts. */
+export default function NavRail({ frame, onOpenShortcuts }: { frame?: 'assistant' | 'mobile' | 'messages'; onOpenShortcuts: () => void }) {
   const { t, tp } = useI18n();
   const user = useAuth((s) => s.user);
   const localMode = useAuth((s) => s.localMode);
@@ -162,6 +170,38 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
         ...moduleSections.filter((sec) => sec.id !== 'butler'),
       ]
     : moduleSections;
+  const moduleOrder = [...displaySections.flatMap(section => section.modules.map(item => item.key)), 'settings'];
+  const orderRef = useRef(moduleOrder);
+  orderRef.current = moduleOrder;
+  const shortcut = (key: string) => {
+    const index = moduleOrder.indexOf(key);
+    return index >= 0 && index < 9 ? `Alt+${index + 1}` : undefined;
+  };
+
+  useEffect(() => {
+    const onShortcut = (event: KeyboardEvent) => {
+      if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.defaultPrevented ||
+          event.isComposing || document.querySelector('[aria-modal="true"], [data-context-menu]')) return;
+      const key = shortcutKeyOf(event);
+      const order = orderRef.current;
+      const index = order.indexOf(useUI.getState().module);
+      let target: string | undefined;
+      if (key === 'arrowup' || key === 'arrowdown') {
+        const step = key === 'arrowup' ? -1 : 1;
+        target = order[Math.max(0, Math.min(order.length - 1, index + step))];
+      } else if (/^[1-9]$/.test(key)) {
+        target = order[Number(key) - 1];
+      }
+      if (target) {
+        event.preventDefault();
+        setPlusMenu(false);
+        setModule(target);
+      }
+    };
+    document.addEventListener('keydown', onShortcut);
+    return () => document.removeEventListener('keydown', onShortcut);
+  }, [setModule]);
+
   const [plusMenu, setPlusMenu] = useState(false);
   const [dialog, setDialog] = useState<'dm' | 'group' | 'team' | 'discussion' | 'ai-discussion' | null>(null);
   const [selfCard, setSelfCard] = useState(false);
@@ -171,6 +211,7 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
   const discussionsEnabled = useChat((s) => s.discussionsEnabled);
   const focusNow = useNow(!!focusSession);
   const [confirmLogout, setConfirmLogout] = useState(false);
+  const plusMenuRef = useRef<HTMLDivElement>(null);
   const plusButtonRef = useRef<HTMLButtonElement>(null);
 
   const closeCreateDialog = () => {
@@ -180,8 +221,9 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
 
   useEffect(() => {
     if (!plusMenu) return;
+    plusMenuRef.current?.querySelector('button')?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || event.isComposing) return;
       event.preventDefault();
       setPlusMenu(false);
       plusButtonRef.current?.focus();
@@ -322,37 +364,69 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
   );
 
   const [localExpanded, setLocalExpanded] = useState(false);
-  const compactSurface = useUI(s => s.module === 'work-panel' || (s.module === 'butler-view' && s.butlerView === 'ketchup'));
+  const panelOpen = useChat(s => s.rightPanel !== null);
   const [narrowRail, setNarrowRail] = useState(false);
   const [expandedHere, setExpandedHere] = useState(false);
+  const collapseButton = useRef<HTMLButtonElement>(null);
+  const closeRail = () => {
+    setExpandedHere(false);
+    (launchButton.current ?? collapseButton.current)?.focus();
+  };
   useEffect(() => {
-    if (!compactSurface || !window.matchMedia) return;
-    const narrow = window.matchMedia('(max-width: 640px)');
+    if (!expandedHere || plusMenu) return;
+    const dismiss = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.isComposing || e.defaultPrevented || document.querySelector('[aria-modal="true"]')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      closeRail();
+    };
+    document.addEventListener('keydown', dismiss, true);
+    return () => document.removeEventListener('keydown', dismiss, true);
+  }, [expandedHere, plusMenu]);
+  useEffect(() => {
+    if (!window.matchMedia) return;
+    const narrow = window.matchMedia(active === 'messages' && panelOpen ? '(max-width: 1180px)' : '(max-width: 939px)');
     const resize = () => { setNarrowRail(narrow.matches); setExpandedHere(false); };
     resize();
     narrow.addEventListener('change', resize);
     return () => narrow.removeEventListener('change', resize);
-  }, [compactSurface, active]);
+  }, [panelOpen, active]);
   const messagesDragTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => {
     if (messagesDragTimerRef.current) clearTimeout(messagesDragTimerRef.current);
   }, []);
-  const isCollapsed = localMode ? !localExpanded : compactSurface && narrowRail ? !expandedHere : navRailCollapsed;
+  const isCollapsed = frame ? !expandedHere : narrowRail ? !expandedHere : localMode ? !localExpanded : navRailCollapsed;
   const toggleCollapse = () => {
-    if (localMode) {
-      setLocalExpanded((v) => !v);
-    } else if (compactSurface && narrowRail) {
+    if (narrowRail || frame) {
       setExpandedHere(v => !v);
+    } else if (localMode) {
+      setLocalExpanded((v) => !v);
     } else {
       toggleNavRailCollapsed();
     }
   };
 
+  const launchButton = useRef<HTMLButtonElement>(null);
+  const menuPanel = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (expandedHere && frame) menuPanel.current?.querySelector<HTMLElement>('[data-module][aria-current], [data-module]')?.focus();
+  }, [expandedHere, frame]);
+  useEffect(() => { setExpandedHere(false); }, [frame]);
   const plusMenuPopup = plusMenu ? (
     <>
       <div className="fixed inset-0 z-20" onClick={() => setPlusMenu(false)} />
-      <div role="menu" className="absolute left-0 z-30 mt-1.5 w-38 rounded-xl border border-line bg-surface-4 py-1.5 shadow-pop">
+      <div
+        ref={plusMenuRef}
+        role="menu"
+        aria-label={t('nav.rail.newChatOrGroup')}
+        onKeyDown={(e) => moveListFocus(e, 'button')}
+        onBlur={event => {
+          if (!event.currentTarget.contains(event.relatedTarget)) setPlusMenu(false);
+        }}
+        className="rx-create-menu absolute top-full left-0 z-30 mt-1.5 w-56 rounded-xl border border-line bg-panel p-1 shadow-pop"
+      >
         <button
+          type="button"
           onClick={() => {
             setPlusMenu(false);
             setDialog('dm');
@@ -363,6 +437,7 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
           {t('nav.plus.newChat')}
         </button>
         <button
+          type="button"
           onClick={() => {
             setPlusMenu(false);
             setDialog('group');
@@ -373,6 +448,7 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
           {t('nav.plus.createGroup')}
         </button>
         <button
+          type="button"
           onClick={() => {
             setPlusMenu(false);
             setDialog('team');
@@ -385,6 +461,7 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
         {/* Rocket.Chat 允许不选消息直接开讨论；服务端关掉讨论后不给入口 */}
         {discussionsEnabled && (
           <button
+            type="button"
             onClick={() => {
               setPlusMenu(false);
               setDialog('discussion');
@@ -397,6 +474,7 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
         )}
         {discussionsEnabled && (
           <button
+            type="button"
             onClick={() => {
               setPlusMenu(false);
               setDialog('ai-discussion');
@@ -409,6 +487,7 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
         )}
         <div className="my-1 h-px bg-line" />
         <button
+          type="button"
           onClick={() => {
             setPlusMenu(false);
             useCommandUi.getState().open({ kind: 'join', prefill: '' });
@@ -419,6 +498,7 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
           {t('nav.plus.joinChannel')}
         </button>
         <button
+          type="button"
           onClick={() => {
             setPlusMenu(false);
             useCommandUi.getState().open({ kind: 'status', prefill: '' });
@@ -435,10 +515,40 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
   return (
     <nav
       aria-label={t('nav.rail.ariaLabel')}
-      className={`flex ${isCollapsed ? 'w-[56px] px-2' : 'w-[208px] px-2.5'} shrink-0 flex-col border-r border-line bg-surface-1 pb-3 text-ink transition-[width,padding] duration-150`}
+      data-collapsed={isCollapsed}
+      data-local={localMode || undefined}
+      data-frame={frame}
+      data-transient={(narrowRail || !!frame) && expandedHere || undefined}
+      className={`rx-rail flex ${isCollapsed ? 'w-[56px] px-2' : 'w-[208px] px-2.5'} shrink-0 flex-col border-r border-line-soft bg-surface-2 pb-2 text-ink transition-[width,padding] duration-150`}
     >
+      {expandedHere && <div className="rx-rail-backdrop" aria-hidden="true" onClick={closeRail} />}
+      <div className="workspace-chrome">
+        {frame === 'assistant' && <button type="button" aria-label={t('butler.sidebar.collapseAria')}
+          title={t('butler.sidebar.collapseTitle')} onClick={() => useUI.getState().toggleButlerSidebarCollapsed()}>
+          <PanelLeft size={17} />
+        </button>}
+        {frame === 'mobile' && <button type="button" className="mobile-launch" ref={launchButton}
+          aria-expanded={expandedHere} title={t(expandedHere ? 'nav.rail.collapse' : 'nav.rail.expand')} onClick={toggleCollapse}>
+          {expandedHere ? <X size={18} /> : <Menu size={18} />}
+        </button>}
+        <WorkspaceHistory key={localMode ? 'local' : user?._id} />
+        {frame !== 'mobile' && <button type="button" ref={launchButton} className="workspace-switch"
+          aria-expanded={expandedHere} title={t('nav.workspace.open')} onClick={toggleCollapse}>
+          RocketX <ChevronDown size={13} />
+        </button>}
+      </div>
+      <div className="rx-rail-commands" ref={menuPanel}
+        onClick={event => {
+          if (!expandedHere || !(event.target instanceof Element)) return;
+          const button = event.target.closest('button');
+          if (button && button !== plusButtonRef.current && button !== collapseButton.current) setExpandedHere(false);
+        }}
+        onBlur={event => {
+          if (frame && expandedHere && !plusMenu && event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)
+              && event.relatedTarget !== launchButton.current) setExpandedHere(false);
+        }}>
       {/* 头像 + 发起会话 */}
-      <div className={`flex h-[52px] shrink-0 items-center ${isCollapsed ? 'justify-center' : 'justify-between gap-1.5 px-0.5'} border-b border-line-soft mb-2`}>
+      <div className={`rx-rail-profile flex h-[60px] shrink-0 items-center ${isCollapsed ? 'justify-center' : 'justify-between gap-1.5 px-0.5'} mb-0.5`}>
         <button
           onClick={() => (localMode ? setModule('settings') : setSelfCard(true))}
           title={localMode ? t('nav.rail.localModeProfileTitle') : (user?.name || user?.username || t('nav.rail.profile'))}
@@ -446,8 +556,8 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
         >
           <div className="relative shrink-0">
             {localMode ? (
-              <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-line-strong bg-surface-4 text-ink">
-                <Rocket size={15} strokeWidth={2} aria-hidden="true" />
+              <div className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-(--action-bg) text-(color:--action-fg)">
+                <Rocket size={18} strokeWidth={1.8} aria-hidden="true" />
               </div>
             ) : (
               <Avatar
@@ -465,7 +575,10 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
           </div>
           {!isCollapsed && (
             localMode ? (
-              <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-2xs font-semibold text-emerald-500">{t('nav.rail.localMode')}</span>
+              <span className="min-w-0 text-left">
+                <strong className="block text-sm font-semibold leading-tight">RocketX</strong>
+                <span className="block truncate text-xs text-ink-3">{t('nav.rail.localMode')}</span>
+              </span>
             ) : (
               <span className="min-w-0 truncate text-left text-xs font-medium text-ink">
                 {user?.name || user?.username || t('nav.rail.signedIn')}
@@ -493,7 +606,7 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
       </div>
 
       {!localMode && isCollapsed ? (
-        <div className="relative mb-1 flex justify-center shrink-0">
+        <div className="rx-team-create relative mb-1 flex justify-center shrink-0">
           <button
             ref={plusButtonRef}
             onClick={() => {
@@ -502,7 +615,7 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
             title={t('nav.rail.newChatOrGroup')}
             aria-haspopup="menu"
             aria-expanded={plusMenu}
-            className="mx-auto flex h-9 w-9 items-center justify-center rounded-xl text-ink-3 transition-colors hover:bg-fill-hover hover:text-ink"
+            className="mx-auto flex h-9 w-9 items-center justify-center rounded-[10px] text-ink-2 transition-colors hover:bg-fill-hover hover:text-ink"
           >
             <Plus size={17} />
           </button>
@@ -512,23 +625,25 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
 
       {/* 全局搜索（打开 Ctrl+K 快速切换） */}
       <button
+        data-rail-search
         onClick={() => setSwitcherOpen(true)}
         title={t('nav.rail.searchTitle')}
         className={isCollapsed
           ? 'mx-auto mb-1 flex h-9 w-9 items-center justify-center rounded-xl text-ink-3 transition-colors hover:bg-fill-hover hover:text-ink'
-          : 'mb-1.5 flex h-8 w-full items-center gap-2 rounded-lg border border-line bg-surface-2 px-2.5 text-xs text-ink-3 transition hover:border-line-hover hover:text-ink-2'}
+          : 'mb-1 flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-sm text-ink-2 transition-colors hover:bg-fill-hover hover:text-ink'}
       >
-        <Search size={isCollapsed ? 17 : 14} className="shrink-0" />
+        <Search size={18} strokeWidth={1.8} className="shrink-0" />
         {!isCollapsed ? (
           <>
             <span>{t('common.search')}</span>
-            <kbd className="ml-auto rounded border border-line bg-surface-3 px-1.5 py-0.5 font-sans text-2xs font-medium text-ink-3">Ctrl+K</kbd>
+            <kbd className="ml-auto font-sans text-2xs text-ink-3">Ctrl+K</kbd>
           </>
         ) : null}
       </button>
 
       {/* 专注模式入口：进行中显示倒计时（daily-loop 规格 v1） */}
       <button
+        data-rail-focus
         onClick={() => setFocusDialog(true)}
         title={focusSession ? t('nav.rail.focusing', { remaining: formatRemaining(focusSession.endsAt, focusNow) }) : t('nav.rail.focusMode')}
         className={isCollapsed
@@ -537,23 +652,24 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
                 ? 'bg-primary-light text-primary'
                 : 'text-ink-3 hover:bg-fill-hover hover:text-ink'
             }`
-          : `mb-2 flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-xs transition-colors ${
+          : `mb-2 flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-sm transition-colors ${
               focusSession
                 ? 'bg-primary-light font-medium text-primary'
                 : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
             }`}
       >
-        <Timer size={isCollapsed ? 17 : 15} className="shrink-0" />
+        <Timer size={18} strokeWidth={1.8} className="shrink-0" />
         {!isCollapsed ? (focusSession ? t('nav.rail.focusing', { remaining: formatRemaining(focusSession.endsAt, focusNow) }) : t('nav.rail.focus')) : null}
       </button>
 
       {/* 模块列表 */}
-      <div className="flex flex-1 flex-col gap-0.5 overflow-y-auto overflow-x-hidden">
+      <div className="rx-rail-modules flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden"
+        onKeyDown={event => moveListFocus(event, '[data-module]')}>
         {displaySections.map((section, sectionIndex) => (
           <section
             key={section.id}
             aria-label={section.ariaLabel}
-            className={sectionIndex === 0 ? 'flex flex-col gap-1' : 'mt-2 flex flex-col gap-1 border-t border-line-soft pt-2'}
+            className={sectionIndex === 0 ? 'flex flex-col gap-0.5' : 'mt-2 flex flex-col gap-0.5 border-t border-line-soft pt-2'}
           >
             {section.modules.map(({ key, label, icon: Icon }) => {
               const isActive = key === active;
@@ -569,7 +685,11 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
               return (
                 <button
                   key={key}
-                  onClick={() => setModule(key)}
+                  type="button"
+                  data-module={key}
+                  aria-current={isActive ? 'page' : undefined}
+                  aria-keyshortcuts={shortcut(key)}
+                  onClick={() => { setExpandedHere(false); setModule(key); }}
                   onDragOver={(e) => {
                     if (key !== 'messages' || (!hasButlerShareDrag(e.dataTransfer) && !hasAiParticipantDrag(e.dataTransfer))) return;
                     e.preventDefault();
@@ -588,35 +708,20 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
                     }
                   }}
                   title={buttonTitle}
-                  aria-label={key === 'butler-view' && butlerProactiveCount > 0 ? buttonTitle : undefined}
-                  className={isCollapsed
-                    ? `relative mx-auto flex h-9 w-9 items-center justify-center rounded-xl transition-colors ${
-                        isActive
-                          ? 'bg-fill-active text-ink'
-                          : 'text-ink-3 hover:bg-fill-hover hover:text-ink'
-                      }`
-                    : `relative flex h-8.5 w-full items-center gap-2.5 rounded-lg px-2.5 text-xs transition-colors ${
-                        isActive
-                          ? 'bg-fill-active font-medium text-ink'
-                          : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
-                      }`}
+                  aria-label={isCollapsed || (key === 'butler-view' && butlerProactiveCount > 0) ? buttonTitle : undefined}
+                  className={`rx-rail-module relative flex h-9 items-center rounded-[9px] transition-colors ${
+                    isCollapsed ? 'mx-auto w-9 justify-center' : 'w-full gap-2.5 px-2.5 text-sm'
+                  }`}
                 >
-                  {isActive ? (
-                    <span
-                      aria-hidden="true"
-                      className={`absolute top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-r-full bg-primary ${
-                        isCollapsed ? '-left-2' : 'left-0'
-                      }`}
-                    />
-                  ) : null}
+                  <Icon size={18} strokeWidth={isActive ? 2 : 1.7} className="shrink-0" aria-hidden="true" />
+                  {!isCollapsed && <span className="truncate">{label}</span>}
                   {isCollapsed ? (
-                    <Icon size={18} strokeWidth={isActive ? 2.1 : 1.8} />
-                  ) : (
-                    <>
-                      <Icon size={16} className={isActive ? 'shrink-0 text-primary' : 'shrink-0 text-ink-3'} />
-                      <span className="truncate">{label}</span>
-                    </>
-                  )}
+                    <span aria-hidden="true" className="rx-rail-hint">
+                      {label}{shortcut(key) && <kbd>{shortcut(key)}</kbd>}
+                    </span>
+                  ) : !hasBadge && shortcut(key) ? (
+                    <kbd aria-hidden="true" className="rx-rail-key ml-auto font-sans text-2xs text-ink-3">{shortcut(key)}</kbd>
+                  ) : null}
 
                   {/* 展开态：右侧完整 Badge */}
                   {!isCollapsed && key === 'messages' && (
@@ -688,7 +793,7 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
       </div>
 
       {/* 底部功能栏 */}
-      <div className="flex flex-col gap-1 border-t border-line-soft pt-2.5">
+      <div className="rx-rail-footer flex shrink-0 flex-col gap-0.5 border-t border-line-soft pt-2">
         <button
           onClick={onOpenShortcuts}
           title={t('nav.rail.shortcuts')}
@@ -700,7 +805,10 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
           {!isCollapsed ? t('nav.rail.shortcuts') : null}
         </button>
         <button
+          data-rail-settings
           onClick={() => setModule('settings')}
+          aria-current={active === 'settings' ? 'page' : undefined}
+          aria-keyshortcuts={shortcut('settings')}
           title={t('nav.rail.settings')}
           className={isCollapsed
             ? `mx-auto flex h-9 w-9 items-center justify-center rounded-xl transition-colors ${
@@ -715,7 +823,7 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
               }`}
         >
           <Settings size={isCollapsed ? 17 : 15} />
-          {!isCollapsed ? t('nav.rail.settings') : null}
+          {!isCollapsed || (frame === 'assistant' && localMode) ? <span>{t('nav.rail.settings')}</span> : null}
         </button>
         <button
           onClick={() => (offlineAuthPrompt ? void exitLocalMode() : setConfirmLogout(true))}
@@ -735,18 +843,21 @@ export default function NavRail({ onOpenShortcuts }: { onOpenShortcuts: () => vo
         {/* 展开/折叠切换按钮 */}
         <button
           type="button"
+          ref={collapseButton}
           onClick={toggleCollapse}
+          aria-expanded={!isCollapsed}
           title={isCollapsed ? t('nav.rail.expand') : t('nav.rail.collapse')}
           aria-label={isCollapsed ? t('nav.rail.expand') : t('nav.rail.collapse')}
           className={isCollapsed
             ? 'mx-auto flex h-9 w-9 items-center justify-center rounded-xl text-ink-3 transition-colors hover:bg-fill-hover hover:text-ink'
             : 'flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-xs text-ink-3 transition-colors hover:bg-fill-hover hover:text-ink'}
         >
-          <PanelLeft size={isCollapsed ? 17 : 15} />
+          {isCollapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={16} />}
           {!isCollapsed ? <span>{t('nav.rail.collapseShort')}</span> : null}
         </button>
       </div>
 
+      </div>
       {confirmLogout && (
         <ConfirmDialog
           title={t('nav.rail.logout')}

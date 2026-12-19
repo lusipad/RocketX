@@ -98,6 +98,8 @@ export function ExternalOpenMenu({
         type="button"
         disabled={disabled}
         aria-expanded={open}
+        aria-label={t('agent.external.openMenuLabel')}
+        title={t('agent.external.openMenuLabel')}
         onClick={() => setOpen((v) => !v)}
         className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-line bg-surface-4/70 px-2.5 text-xs text-ink-2 transition hover:border-line-hover hover:bg-surface-4 hover:text-ink aria-expanded:border-line-hover aria-expanded:bg-surface-4 aria-expanded:text-ink disabled:opacity-50"
       >

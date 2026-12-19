@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   AtSign,
   ChevronDown,
@@ -9,17 +9,19 @@ import {
   EyeOff,
   MessageSquareText,
   MessagesSquare,
-  PanelLeftClose,
-  PanelLeftOpen,
+  Check,
+  ChevronRight,
+  MoreHorizontal,
   Pencil,
   Star,
-  RefreshCw,
+  MailOpen,
   Trash2,
   User,
   Users,
   UsersRound,
   Wand2,
 } from 'lucide-react';
+import { moveListFocus } from '../lib/listFocus';
 import { buildConversations, useChat } from '../stores/chat';
 import { useT, type MessageKey } from '../i18n';
 import { inFolder, useFolders } from '../stores/folders';
@@ -31,7 +33,7 @@ import FolderRulesDialog from './FolderRulesDialog';
 
 const FILTERS: { key: ConvFilter; labelKey: MessageKey; icon: typeof AtSign }[] = [
   { key: 'all', labelKey: 'chat.filter.all', icon: MessageSquareText },
-  { key: 'unread', labelKey: 'chat.filter.unread', icon: RefreshCw },
+  { key: 'unread', labelKey: 'chat.filter.unread', icon: MailOpen },
   { key: 'mentions', labelKey: 'chat.filter.mentions', icon: AtSign },
   // 图钉在本应用里已经代表「置顶」，收藏改用星标，两个概念别共用一个图标
   { key: 'favorites', labelKey: 'chat.filter.favorites', icon: Star },
@@ -79,6 +81,7 @@ function FolderDialog({
           value={name}
           onChange={(e) => setName(e.target.value)}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return;
             if (e.key === 'Enter' && name.trim()) {
               onSubmit(name);
               onClose();
@@ -113,13 +116,17 @@ function FolderDialog({
   );
 }
 
-/** 飞书式「分组」栏：系统过滤器 + 自定义分组 */
+/** 把系统筛选器和支持拖拽的自定义分组合并到会话列。 */
 export default function GroupFilter({
   collapsed,
   onCollapse,
+  title,
+  children,
 }: {
   collapsed: boolean;
   onCollapse: () => void;
+  title: string;
+  children: ReactNode;
 }) {
   const t = useT();
   const subscriptions = useChat((s) => s.subscriptions);
@@ -191,19 +198,29 @@ export default function GroupFilter({
     },
   ];
 
-  const btnCls = (active: boolean) =>
-    `flex h-8 items-center gap-2 rounded-xl px-2.5 text-xs transition ${
-      active
-        ? 'bg-surface-4 font-medium text-ink shadow-raise ring-1 ring-line/80'
-        : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
-    }`;
-
-  const compactBtnCls = (active: boolean) =>
-    `relative flex h-8 w-8 shrink-0 items-center justify-center rounded-xl transition ${
-      active
-        ? 'bg-surface-4 text-primary shadow-raise ring-1 ring-line/80'
-        : 'text-ink-2 hover:bg-fill-hover hover:text-primary'
-    }`;
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  const id = useId();
+  const close = () => {
+    setOpen(false);
+    trigger.current?.focus();
+  };
+  useEffect(() => {
+    if (!open) return;
+    (panel.current?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]')
+      ?? panel.current?.querySelector<HTMLButtonElement>('button'))?.focus();
+    const outside = (event: Event) => {
+      if (event.target instanceof Node && !root.current?.contains(event.target)) setOpen(false);
+    };
+    document.addEventListener('pointerdown', outside, true);
+    document.addEventListener('focusin', outside, true);
+    return () => {
+      document.removeEventListener('pointerdown', outside, true);
+      document.removeEventListener('focusin', outside, true);
+    };
+  }, [open]);
 
   const selectFilter = (key: ConvFilter) => {
     setActiveFolder(null);
@@ -212,187 +229,141 @@ export default function GroupFilter({
       retainUnread(active && (active.unread > 0 || active.alert) ? activeRid : null);
     }
     setFilter(key);
+    close();
   };
 
-  // 窄条只给未读/@ 这类需要注意的数字留角标，会话总数不展示。
-  const compactCount = (count: number) =>
-    count > 0 ? (
-      <span
-        className="absolute -right-1 -top-1 min-w-3.5 rounded-full bg-danger px-0.5 text-center text-2xs leading-3 text-surface-4"
-      >
-        {count > 9 ? '9+' : count}
-      </span>
-    ) : null;
-
-  const renderFolderButton = (folder: (typeof folders)[number], compact: boolean) => {
-    const active = activeFolder === folder.id;
-    const isDragOver = dragOver === folder.id;
-    const count = folderCounts[folder.id];
-    const dragProps = {
-      onDragOver: (event: React.DragEvent<HTMLButtonElement>) => {
-        event.preventDefault();
-        setDragOver(folder.id);
-      },
-      onDragLeave: () => setDragOver(null),
-      onDrop: (event: React.DragEvent<HTMLButtonElement>) => {
-        event.preventDefault();
-        setDragOver(null);
-        const rid = event.dataTransfer.getData('text/rcx-rid');
-        if (rid) addRoom(folder.id, rid);
-      },
-    };
-
-    if (compact) {
-      return (
-        <button
-          key={folder.id}
-          onClick={() => setActiveFolder(folder.id)}
-          onContextMenu={(event) => {
-            event.preventDefault();
-            setMenu({ x: event.clientX, y: event.clientY, id: folder.id });
-          }}
-          {...dragProps}
-          title={folder.name}
-          aria-label={t('chat.groupFilter.folderAriaLabel', { name: folder.name })}
-          className={`${compactBtnCls(active)} ${isDragOver ? 'ring-2 ring-primary ring-inset' : ''}`}
-        >
-          <FolderIcon size={16} />
-        </button>
-      );
-    }
-
-    return (
-      <button
-        key={folder.id}
-        onClick={() => setActiveFolder(folder.id)}
-        onContextMenu={(event) => {
-          event.preventDefault();
-          setMenu({ x: event.clientX, y: event.clientY, id: folder.id });
-        }}
-        {...dragProps}
-        className={`${btnCls(active)} ${isDragOver ? 'ring-2 ring-primary ring-inset' : ''}`}
-        title={t('chat.groupFilter.folderTooltip')}
-      >
-        <FolderIcon size={14} className={active ? 'text-primary' : ''} />
-        <span className="min-w-0 truncate">{folder.name}</span>
-        {folder.rules?.length ? <Wand2 size={12} className="shrink-0 text-ink-3" /> : null}
-        {count > 0 && <span className="ml-auto text-xs text-ink-3">{count}</span>}
-      </button>
-    );
+  const openFolder = (folder: string) => {
+    setActiveFolder(folder);
+    if (open) close();
   };
 
   return (
-    <aside className={`flex shrink-0 flex-col border-r border-line bg-surface-2 ${
-      collapsed ? 'w-12 min-h-0 overflow-x-hidden p-2' : 'w-[156px] px-2.5 py-3'
-    }`}>
-      {collapsed ? (
-        <>
-          <div className="flex flex-col items-center gap-0.5">
-            {FILTERS.map(({ key, labelKey, icon: Icon }) => {
-              const label = t(labelKey);
-              const active = !activeFolder && key === filter;
-              const count = counts[key];
-              const highlight = key === 'unread' || key === 'mentions';
-              return (
-                <button
-                  key={key}
-                  onClick={() => selectFilter(key)}
-                  title={label}
-                  aria-label={
-                    highlight && count > 0
-                      ? t('chat.groupFilter.unreadFilterAria', { label, count })
-                      : label
-                  }
-                  className={compactBtnCls(active)}
-                >
-                  <Icon size={16} />
-                  {highlight ? compactCount(count) : null}
+    <>
+      <div className="chat-directory-head">
+        <div ref={root} className="mr-auto min-w-0">
+          <button
+            type="button"
+            ref={trigger}
+            className="chat-filter-trigger"
+            aria-label={`${t('chat.groupFilter.title')} · ${title}`}
+            title={t('chat.groupFilter.title')}
+            aria-expanded={open}
+            aria-controls={open ? id : undefined}
+            onKeyDown={e => {
+              if (e.key === 'ArrowDown' && !e.altKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                setOpen(true);
+              }
+            }}
+            onClick={() => setOpen(value => !value)}
+          >
+            <span className="truncate">{title}</span>
+            <ChevronDown size={14} className="shrink-0 text-ink-3" />
+          </button>
+          {open && (
+            <div role="group" ref={panel} id={id} aria-label={t('chat.groupFilter.title')}
+              className="chat-filter-menu"
+              onKeyDown={event => {
+                if (event.nativeEvent.isComposing) return;
+                if (event.key === 'Escape') {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  close();
+                } else moveListFocus(event, 'button');
+              }}>
+              {FILTERS.map(({ key, labelKey, icon: Icon }) => {
+                const active = !activeFolder && key === filter;
+                const count = counts[key];
+                return (
+                  <button type="button" key={key} aria-pressed={active} onClick={() => selectFilter(key)}>
+                    <Icon size={15} aria-hidden="true" />
+                    <span className="mr-auto truncate">{t(labelKey)}</span>
+                    {count > 0 && <span className="tabular-nums text-ink-3">{count > 99 ? '99+' : count}</span>}
+                    {active && <Check size={14} aria-hidden="true" />}
+                  </button>
+                );
+              })}
+              <div className="my-1 h-px bg-line" />
+              {collapsed && folders.map(folder => (
+                <button type="button" key={folder.id} aria-pressed={activeFolder === folder.id}
+                  onClick={() => openFolder(folder.id)}>
+                  <FolderIcon size={15} />
+                  <span className="mr-auto truncate">{folder.name}</span>
+                  {activeFolder === folder.id && <Check size={14} />}
                 </button>
-              );
-            })}
-          </div>
-
-          <div className="mt-2 flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto border-t border-line pt-2">
-            <div className="flex flex-col items-center gap-0.5">
-              {folders.map((folder) => renderFolderButton(folder, true))}
-            </div>
-          </div>
-
-          <div className="mt-auto flex flex-col items-center gap-1 border-t border-line pt-2">
-            <button
-              title={t('chat.groupFilter.expand')}
-              aria-label={t('chat.groupFilter.expand')}
-              onClick={onCollapse}
-              className="flex h-8 w-8 items-center justify-center rounded-md text-ink-3 transition hover:bg-fill-hover hover:text-primary"
-            >
-              <PanelLeftOpen size={16} />
-            </button>
-            <button
-              title={t('chat.groupFilter.newFolder')}
-              aria-label={t('chat.groupFilter.newFolder')}
-              onClick={() => setDialog({ mode: 'create' })}
-              className="flex h-8 w-8 items-center justify-center rounded-md text-ink-3 transition hover:bg-fill-hover hover:text-primary"
-            >
-              <FolderPlus size={16} />
-            </button>
-          </div>
-        </>
-      ) : (
-        <>
-          <div className="flex items-center justify-between px-2 pb-2">
-            <span className="text-xs font-medium text-ink">{t('chat.groupFilter.title')}</span>
-            <div className="flex items-center gap-0.5">
-              <button
-                title={t('chat.groupFilter.collapse')}
-                aria-label={t('chat.groupFilter.collapse')}
-                onClick={onCollapse}
-                className="flex h-6 w-6 items-center justify-center rounded text-ink-3 transition hover:bg-fill-hover hover:text-primary"
-              >
-                <PanelLeftClose size={14} />
-              </button>
-              <button
-                title={t('chat.groupFilter.newFolder')}
-                aria-label={t('chat.groupFilter.newFolder')}
-                onClick={() => setDialog({ mode: 'create' })}
-                className="flex h-6 w-6 items-center justify-center rounded text-ink-3 transition hover:bg-fill-hover hover:text-primary"
-              >
-                <FolderPlus size={14} />
+              ))}
+              <button type="button" onClick={() => { close(); setDialog({ mode: 'create' }); }}>
+                <FolderPlus size={15} />
+                {t('chat.groupFilter.newFolder')}
               </button>
             </div>
-          </div>
+          )}
+        </div>
+        {children}
+      </div>
 
-          <div className="flex flex-1 flex-col gap-0.5 overflow-y-auto">
-            {FILTERS.map(({ key, labelKey, icon: Icon }) => {
-              const label = t(labelKey);
-              const active = !activeFolder && key === filter;
-              const count = counts[key];
-              const highlight = (key === 'unread' || key === 'mentions') && count > 0;
-              return (
-                <button key={key} onClick={() => selectFilter(key)} className={btnCls(active)}>
-                  <Icon size={14} className={active ? 'text-primary' : ''} />
-                  {label}
-                  {count > 0 && (
-                    <span className={`ml-auto text-xs ${
-                      highlight ? 'font-medium text-danger' : 'text-ink-3'
-                    }`}>
-                      {count > 99 ? '99+' : count}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-
-            {/* 自定义分组：可拖拽会话进来 */}
-            {folders.length > 0 && (
-              <div className="mt-2 px-2 pb-1 text-xs text-ink-3">{t('chat.groupFilter.myFolders')}</div>
-            )}
-            {folders.map((folder) => renderFolderButton(folder, false))}
-
-            {folders.length === 0 && (
-              <div className="mt-2 px-2 text-xs text-ink-3">{t('chat.groupFilter.noCustomFolders')}</div>
-            )}
-          </div>
-        </>
+      {folders.length > 0 && (
+        <section className="chat-folders" aria-label={t('chat.groupFilter.myFolders')}>
+          <button type="button" onClick={onCollapse} aria-expanded={!collapsed}
+            onDragEnter={event => {
+              if (collapsed && event.dataTransfer.types.includes('text/rcx-rid')) onCollapse();
+            }}
+            className="flex w-full items-center rounded-lg text-xs text-ink-3 hover:bg-fill-hover hover:text-ink"
+            title={t(collapsed ? 'chat.groupFilter.expand' : 'chat.groupFilter.collapse')}
+            aria-label={t(collapsed ? 'chat.groupFilter.expand' : 'chat.groupFilter.collapse')}>
+            <span className={collapsed ? 'w-12 min-h-0 overflow-x-hidden p-2' : 'w-8 p-2'}>
+              <ChevronRight size={14} className={collapsed ? '' : 'rotate-90'} />
+            </span>
+            <span className={collapsed ? '-ml-4 truncate' : 'truncate'}>{t('chat.groupFilter.myFolders')}</span>
+            <span className="ml-auto mr-2 tabular-nums">{folders.length}</span>
+          </button>
+          {!collapsed && (
+            <div className="flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto"
+              onKeyDown={event => moveListFocus(event, 'button[data-folder]')}>
+              {folders.map(folder => {
+                const manage = (el: HTMLElement) => {
+                  const bounds = el.getBoundingClientRect();
+                  setMenu({ x: bounds.left + 8, y: bounds.bottom, id: folder.id });
+                };
+                return (
+                  <div key={folder.id} className="chat-folder-row"
+                    onDragOver={event => {
+                      if (!event.dataTransfer.types.includes('text/rcx-rid')) return;
+                      event.preventDefault();
+                      setDragOver(folder.id);
+                    }}
+                    onDragLeave={() => setDragOver(null)}
+                    onDrop={event => {
+                      event.preventDefault();
+                      setDragOver(null);
+                      const rid = event.dataTransfer.getData('text/rcx-rid');
+                      if (rid) addRoom(folder.id, rid);
+                    }}
+                  >
+                    <button type="button" data-folder aria-pressed={activeFolder === folder.id}
+                      title={t('chat.groupFilter.folderTooltip')}
+                      className={dragOver === folder.id ? 'ring-2 ring-primary ring-inset' : ''}
+                      onClick={() => openFolder(folder.id)}
+                      onContextMenu={event => {
+                        event.preventDefault();
+                        setMenu({ x: event.clientX, y: event.clientY, id: folder.id });
+                      }}>
+                      <FolderIcon size={15} />
+                      <span className="mr-auto truncate">{folder.name}</span>
+                      {!!folder.rules?.length && <Wand2 size={13} />}
+                      <span className="text-xs tabular-nums text-ink-3">{folderCounts[folder.id]}</span>
+                    </button>
+                    <button type="button" aria-label={t('chat.groupFilter.folderAriaLabel', {name: folder.name})}
+                      className="chat-icon-btn" aria-expanded={menu?.id === folder.id}
+                      onClick={event => manage(event.currentTarget)}>
+                      <MoreHorizontal size={15} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
       )}
 
       {dialog && (
@@ -439,6 +410,6 @@ export default function GroupFilter({
           onClose={() => setConfirmDelete(null)}
         />
       )}
-    </aside>
+    </>
   );
 }

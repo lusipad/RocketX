@@ -114,7 +114,7 @@ export function BotRosterStrip({
 
   const multiple = visibleBots.length > 1;
   return (
-    <section aria-label={t('agent.bots.rosterAria')} className={compact ? 'px-2 py-1.5' : 'p-2.5'}>
+    <section aria-label={t('agent.bots.rosterAria')} className={compact ? 'px-2 py-1.5' : 'shrink-0 px-2.5 py-1.5'}>
       {visibleBots.length === 0 && (
         <button type="button" onClick={() => onOpenStudio()} className="flex w-full items-center gap-2 rounded-lg p-2 text-xs text-ink-2 hover:bg-fill-hover">
           <Settings size={15} aria-hidden="true" />{t('agent.bots.openStudioAria')}

@@ -1,4 +1,4 @@
-import { useId, useState, type DragEvent } from 'react';
+import { useId, useRef, useState, type DragEvent } from 'react';
 import { ArrowRight, Check, GitBranch, GitPullRequest, History, Pencil, Sparkles, X } from 'lucide-react';
 import { parseWorkSessionProviderMeta } from '../agent/superAgentBridge';
 import { useI18n, type ResolvedLocale } from '../i18n';
@@ -102,6 +102,7 @@ export default function WorkPanelRow({
   const setCustomSummary = useWorkPanelView((state) => state.setCustomSummary);
   const [editingSummary, setEditingSummary] = useState(false);
   const [summaryDraft, setSummaryDraft] = useState('');
+  const editButton = useRef<HTMLButtonElement>(null);
   const rowId = useId();
   const summary = digest.trim() === card.title.trim() ? '' : digest;
 
@@ -123,17 +124,18 @@ export default function WorkPanelRow({
     setEditingSummary(true);
   };
 
-  const saveSummary = () => {
-    setCustomSummary(card.id, summaryDraft.trim() || null);
+  const finishSummary = (save: boolean) => {
+    if (save) setCustomSummary(card.id, summaryDraft.trim() || null);
     setEditingSummary(false);
+    requestAnimationFrame(() => editButton.current?.focus({ preventScroll: true }));
   };
 
   return (
     <article
       data-card-id={card.id}
       data-view-mode={viewMode}
-      draggable={viewMode === 'kanban'}
-      onDragStart={viewMode === 'kanban' ? onDragStart : undefined}
+      draggable={viewMode === 'kanban' && !editingSummary}
+      onDragStart={viewMode === 'kanban' && !editingSummary ? onDragStart : undefined}
       className="work-first-row group"
       data-selected={selected}
       data-checked={multiSelected}
@@ -160,7 +162,7 @@ export default function WorkPanelRow({
               checked={multiSelected}
               onChange={onToggleMultiSelect}
               aria-label={t('agent.workPanel.delegateBar.selectCardAria', { title: card.title })}
-              className="h-4 w-4 cursor-pointer rounded border-line accent-primary"
+              className="h-4 w-4 cursor-pointer rounded border-line"
             />
           </label>
         )}
@@ -215,7 +217,7 @@ export default function WorkPanelRow({
               </span>
             )}
         </span>
-        {summary && <span id={`${rowId}-summary`} className="work-first-row-summary">{summary}</span>}
+        {summary && <span id={`${rowId}-summary`} className="work-first-row-summary" title={summary}>{summary}</span>}
         <span className="work-first-row-meta">
           <span className="font-medium text-ink-2" title={roots.join('\n')}>
             {project}
@@ -288,6 +290,7 @@ export default function WorkPanelRow({
         {!editingSummary && (
           <button
             type="button"
+            ref={editButton}
             onClick={startEditSummary}
             aria-label={t('agent.workPanel.editSummaryBtnAria', { title: card.title })}
             title={t('agent.workPanel.editSummaryBtnTitle')}
@@ -304,7 +307,7 @@ export default function WorkPanelRow({
           onClick={(e) => e.stopPropagation()}
           onSubmit={(e) => {
             e.preventDefault();
-            saveSummary();
+            finishSummary(true);
           }}
         >
           <input
@@ -312,28 +315,32 @@ export default function WorkPanelRow({
             value={summaryDraft}
             onChange={(e) => setSummaryDraft(e.target.value)}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) {
+                if (e.key === 'Enter') e.preventDefault();
+                return;
+              }
               if (e.key === 'Escape') {
                 e.preventDefault();
                 e.stopPropagation();
-                setEditingSummary(false);
+                finishSummary(false);
               }
             }}
             aria-label={t('agent.workPanel.editSummaryAria', { title: card.title })}
             placeholder={t('agent.workPanel.editSummaryPlaceholder')}
-            className="min-w-0 flex-1 rounded-md border border-primary bg-surface-3 px-2.5 py-1 text-xs text-ink outline-none"
+            className="min-w-0 flex-1 rounded-lg border border-line-strong bg-surface-3 px-2.5 py-1.5 text-xs text-ink"
           />
           <button
             type="submit"
             aria-label={t('common.save')}
-            className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-primary text-white hover:bg-primary-hover"
+            className="work-first-primary-button"
           >
             <Check size={12} />
           </button>
           <button
             type="button"
             aria-label={t('common.cancel')}
-            onClick={() => setEditingSummary(false)}
-            className="inline-flex h-6 w-6 items-center justify-center rounded-md text-ink-3 hover:bg-fill-hover hover:text-ink"
+            onClick={() => finishSummary(false)}
+            className="work-first-view-button"
           >
             <X size={12} />
           </button>

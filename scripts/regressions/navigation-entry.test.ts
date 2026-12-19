@@ -58,7 +58,7 @@ test('全局左栏保留，管家内部工作面改由 ButlerPage/History 承载
   assert.match(history, /aria-label=\{t\('butler\.history\.newConversation'\)\}/);
   assert.equal(zhCN['butler.history.newConversation'], '新管家对话');
   assert.ok(enUS['butler.history.newConversation'].length > 0);
-  assert.match(history, /aria-label=\{t\('butler\.history\.codexHistoryAria'\)\}/);
+  assert.match(history, /aria-label=\{t\(pinList \? 'nav\.workspace\.pinned' : 'butler\.history\.codexHistoryAria'\)\}/);
   assert.equal(zhCN['butler.history.codexHistoryAria'], 'Codex 对话历史');
   assert.ok(enUS['butler.history.codexHistoryAria'].length > 0);
   assert.doesNotMatch(history, /aria-label="任务"/);

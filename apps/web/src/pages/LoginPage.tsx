@@ -1,5 +1,5 @@
-import { useState, type FormEvent } from 'react';
-import { Bot, Building2, Rocket, SquareKanban } from 'lucide-react';
+import { useRef, useState, type FormEvent } from 'react';
+import { ArrowRight, Bot, Building2, Eye, EyeOff, Loader2, Rocket, SquareKanban } from 'lucide-react';
 import { useT } from '../i18n';
 import { useAuth } from '../stores/auth';
 import { useUI } from '../stores/ui';
@@ -14,6 +14,15 @@ import { loadWorkspaceSource } from '../lib/workspaceConfig';
 import FirstRunPage from './FirstRunPage';
 import LanguageSelector from '../components/LanguageSelector';
 
+function LoginError({ failure }: { failure: LoginFailureDisplay }) {
+  return (
+    <div role="alert" className="mt-2 text-xs leading-relaxed text-danger [overflow-wrap:anywhere]">
+      <p className="font-medium">{failure.summary}</p>
+      {failure.detail && <p className="mt-0.5 text-ink-2">{failure.detail}</p>}
+    </div>
+  );
+}
+
 export default function LoginPage({ embedded = false }: { embedded?: boolean } = {}) {
   const t = useT();
   const { status, error, login, enterLocalMode } = useAuth();
@@ -27,6 +36,9 @@ export default function LoginPage({ embedded = false }: { embedded?: boolean } =
   );
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const serverRef = useRef<HTMLInputElement>(null);
+  const [showPassword, setShowPassword] = useState(false);
+  const [capsLock, setCapsLock] = useState(false);
   const [serverError, setServerError] = useState<LoginFailureDisplay | null>(null);
   const [checking, setChecking] = useState(false);
   const [firstRun, setFirstRun] = useState(() => {
@@ -73,8 +85,10 @@ export default function LoginPage({ embedded = false }: { embedded?: boolean } =
   const onSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (busy) return;
+    setShowPassword(false);
     const trimmed = server.trim();
     if (isTauri && !trimmed) {
+      serverRef.current?.focus();
       setServerError({
         kind: 'invalid_address',
         stage: 'probe',
@@ -89,6 +103,7 @@ export default function LoginPage({ embedded = false }: { embedded?: boolean } =
         const url = new URL(trimmed);
         if (!url.hostname || !['http:', 'https:'].includes(url.protocol)) throw new Error();
       } catch {
+        serverRef.current?.focus();
         setServerError({
           kind: 'invalid_address',
           stage: 'probe',
@@ -114,163 +129,170 @@ export default function LoginPage({ embedded = false }: { embedded?: boolean } =
   };
 
   return (
-    <div
-      className={
-        embedded
-          ? 'flex min-w-0 flex-1 items-center justify-center overflow-y-auto px-6 py-8'
-          : 'flex h-full items-center justify-center'
-      }
-      style={{ background: 'linear-gradient(160deg,#e8f3ff 0%,#f5f8ff 45%,#ffffff 100%)' }}
-    >
-      <div className="w-full max-w-[420px] rounded-2xl bg-surface-4 p-9 shadow-[0_8px_36px_rgba(31,35,41,0.1)]">
-        <div className="mb-4 flex items-center justify-end gap-2">
-          <LanguageSelector variant="compact" />
-          {isTauri ? (
-            <button
-              type="button"
-              onClick={() => setFirstRun(true)}
-              className="shrink-0 rounded-md border border-line px-2.5 py-1 text-xs text-ink-2 transition hover:bg-fill-hover hover:text-ink"
-            >
-              {t('auth.login.teamConfig')}
-            </button>
-          ) : null}
-        </div>
-        <div className="mb-6 flex items-center gap-3">
-          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-primary text-white">
-            <Rocket size={24} />
-          </div>
-          <div className="min-w-0">
-            <div className="mb-0.5 text-xs text-primary">
-              {embedded ? t('auth.login.embeddedSubtitle') : t('auth.login.connectRocketChat')}
-            </div>
-            <div className="text-xl font-semibold">RocketChat X</div>
-            <div className="text-xs text-ink-3">{t('auth.login.tagline')}</div>
-          </div>
-        </div>
+    <main className="rx-connect flex h-full min-w-0 flex-1 flex-col overflow-y-auto bg-surface-3 text-ink">
+      <header className="flex shrink-0 flex-wrap items-center justify-end gap-2 px-5 py-3">
+        {isTauri && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              setShowPassword(false);
+              setFirstRun(true);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs text-ink-2 hover:bg-fill-hover hover:text-ink"
+          >
+            <Building2 size={14} aria-hidden="true" />
+            {t('auth.login.teamConfig')}
+          </button>
+        )}
+        <LanguageSelector variant="compact" />
+      </header>
+      <div className="mx-auto my-auto w-full max-w-[424px] px-5 pb-10 pt-3">
+        <header className="mb-6 text-center">
+          <Rocket className="mx-auto mb-3" size={35} strokeWidth={1.55} aria-hidden="true" />
+          <h1 className="text-2xl font-semibold tracking-tight">RocketChat X</h1>
+          <p className="mt-1.5 text-sm text-ink-2">
+            {embedded ? t('auth.login.embeddedSubtitle') : t('auth.login.tagline')}
+          </p>
+        </header>
 
-        <form onSubmit={onSubmit} className="space-y-4">
-          {teamServer ? (
-            <div className="rounded-lg border border-line bg-fill-1 px-3 py-2.5">
-              <div className="flex items-center gap-2 text-sm text-ink-2">
-                <Building2 size={14} className="text-primary" />
-                <span className="font-medium">{workspace.name || t('auth.workspace.defaultTitle')}</span>
-              </div>
-              <div className="mt-1 flex items-center justify-between gap-3 text-xs text-ink-3">
-                <span className="min-w-0 truncate">{getServerBase()}</span>
+        <form onSubmit={onSubmit} aria-busy={busy} className="space-y-4">
+          <div>
+            {teamServer ? (
+              <div className="flex items-center gap-3 rounded-xl bg-surface-2 p-3">
+                <Building2 size={19} className="shrink-0 text-ink-2" aria-hidden="true" />
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-sm font-medium">{workspace.name || t('auth.workspace.defaultTitle')}</p>
+                  <p className="truncate text-xs text-ink-2" title={getServerBase()}>{getServerBase()}</p>
+                </div>
                 <button
                   type="button"
-                  onClick={() => setEditServer(true)}
-                  className="shrink-0 text-primary hover:underline"
+                  disabled={busy}
+                  onClick={() => {
+                    setEditServer(true);
+                    setServerError(null);
+                    requestAnimationFrame(() => serverRef.current?.select());
+                  }}
+                  className="shrink-0 rounded-md px-2 py-1 text-xs text-ink-2 hover:bg-fill-hover hover:text-ink"
                 >
                   {t('auth.login.changeServer')}
                 </button>
               </div>
-              {serverError && (
-                <div className="mt-1 text-xs text-danger">
-                  <div>{serverError.summary}</div>
-                  {serverError.detail && <div className="mt-1 text-xs text-danger/80">{serverError.detail}</div>}
-                </div>
-              )}
-            </div>
-          ) : (
-            <div>
-              <label className="mb-1.5 block text-sm text-ink-2">{t('auth.login.serverUrlLabel')}</label>
-              <input
-                value={server}
-                onChange={(e) => setServer(e.target.value)}
-                autoComplete="url"
-                className="h-10 w-full rounded-md border border-line px-3 text-sm outline-none transition focus:border-primary focus:ring-2 focus:ring-primary-light"
-                placeholder={isTauri ? 'https://chat.example.com' : t('auth.login.serverUrlWebPlaceholder')}
-              />
-              {serverError && (
-                <div className="mt-1 text-xs text-danger">
-                  <div>{serverError.summary}</div>
-                  {serverError.detail && <div className="mt-1 text-xs text-danger/80">{serverError.detail}</div>}
-                </div>
-              )}
-            </div>
-          )}
+            ) : (
+              <>
+                <label className="rx-connect-label" htmlFor="rx-login-server">{t('auth.login.serverUrlLabel')}</label>
+                <input
+                  ref={serverRef}
+                  id="rx-login-server"
+                  value={server}
+                  disabled={busy}
+                  onChange={(e) => {
+                    setServer(e.target.value);
+                    setServerError(null);
+                  }}
+                  autoComplete="url"
+                  inputMode="url"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  aria-invalid={serverError ? true : undefined}
+                  className="rx-connect-input"
+                  placeholder={isTauri ? 'https://chat.example.com' : t('auth.login.serverUrlWebPlaceholder')}
+                />
+              </>
+            )}
+            {serverError && <LoginError failure={serverError} />}
+          </div>
           <div>
-            <label className="mb-1.5 block text-sm text-ink-2">{t('auth.login.usernameLabel')}</label>
+            <label className="rx-connect-label" htmlFor="rx-login-user">{t('auth.login.usernameLabel')}</label>
             <input
+              id="rx-login-user"
               value={username}
+              disabled={busy}
               onChange={(e) => setUsername(e.target.value)}
               autoFocus={!embedded}
               autoComplete="username"
-              className="h-10 w-full rounded-md border border-line px-3 text-sm outline-none transition focus:border-primary focus:ring-2 focus:ring-primary-light"
+              autoCapitalize="none"
+              spellCheck={false}
+              className="rx-connect-input"
               placeholder={t('auth.login.usernamePlaceholder')}
             />
           </div>
           <div>
-            <label className="mb-1.5 block text-sm text-ink-2">{t('auth.login.passwordLabel')}</label>
-            <input
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              autoComplete="current-password"
-              className="h-10 w-full rounded-md border border-line px-3 text-sm outline-none transition focus:border-primary focus:ring-2 focus:ring-primary-light"
-              placeholder={t('auth.login.passwordPlaceholder')}
-            />
-          </div>
-          {error && (
-            <div className="text-sm text-danger">
-              <div>{error.summary}</div>
-              {error.detail && <div className="mt-1 text-xs text-danger/80">{error.detail}</div>}
+            <label className="rx-connect-label" htmlFor="rx-login-password">{t('auth.login.passwordLabel')}</label>
+            <div
+              className="relative"
+              onBlur={(event) => {
+                if (!event.currentTarget.contains(event.relatedTarget)) setShowPassword(false);
+              }}
+            >
+              <input
+                id="rx-login-password"
+                type={showPassword ? 'text' : 'password'}
+                value={password}
+                disabled={busy}
+                onChange={(e) => setPassword(e.target.value)}
+                onKeyDown={(e) => setCapsLock(e.getModifierState('CapsLock'))}
+                onKeyUp={(e) => setCapsLock(e.getModifierState('CapsLock'))}
+                onBlur={() => setCapsLock(false)}
+                autoComplete="current-password"
+                autoCapitalize="none"
+                spellCheck={false}
+                className="rx-connect-input"
+                placeholder={t('auth.login.passwordPlaceholder')}
+              />
+              <button
+                type="button"
+                disabled={busy}
+                aria-label={showPassword ? t('auth.login.hidePassword') : t('auth.login.showPassword')}
+                title={showPassword ? t('auth.login.hidePassword') : t('auth.login.showPassword')}
+                onMouseDown={(e) => {
+                  if (document.activeElement?.id === 'rx-login-password') e.preventDefault();
+                }}
+                onClick={() => setShowPassword((value) => !value)}
+                className="absolute inset-y-0 right-1.5 my-auto grid size-8 place-items-center rounded-lg text-ink-3 transition-colors hover:bg-fill-hover hover:text-ink"
+              >
+                {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+              </button>
             </div>
-          )}
+            {capsLock && <p role="status" className="mt-1.5 text-xs text-ink-2">{t('auth.login.capsLock')}</p>}
+          </div>
+          {error && !serverError && <LoginError failure={error} />}
           <button
             type="submit"
             disabled={busy || !username || !password}
-            className="h-10 w-full rounded-md bg-primary text-sm font-medium text-white transition hover:bg-primary-hover active:bg-primary-active disabled:cursor-not-allowed disabled:opacity-50"
+            className="rx-connect-action"
           >
+            {busy && <Loader2 className="animate-spin" size={16} aria-hidden="true" />}
             {checking ? t('auth.login.checkingServer') : status === 'authing' ? t('auth.login.signingIn') : t('auth.login.submit')}
+            {!busy && <ArrowRight size={16} aria-hidden="true" />}
           </button>
         </form>
 
-        <div className="mt-5 border-t border-line pt-4">
+        <footer className="mt-6 border-t border-line pt-4 text-center">
           {embedded ? (
             <>
-              <div className="grid grid-cols-2 gap-2.5">
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => setModule('butler-view')}
-                  className="flex h-9 items-center justify-center gap-1.5 rounded-md border border-line bg-surface-2 px-3 text-xs font-medium text-ink-2 transition hover:border-primary/40 hover:bg-fill-hover hover:text-ink"
-                >
-                  <Bot size={14} className="text-primary" />
+              <p className="text-xs text-ink-2">{t('auth.login.embeddedLocalHint')}</p>
+              <div className="mt-2 flex flex-wrap justify-center gap-x-1">
+                <button type="button" disabled={busy} onClick={() => setModule('butler-view')} className="rx-connect-link">
+                  <Bot size={15} aria-hidden="true" />
                   {t('auth.login.useButler')}
                 </button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => setButlerView('kanban')}
-                  className="flex h-9 items-center justify-center gap-1.5 rounded-md border border-line bg-surface-2 px-3 text-xs font-medium text-ink-2 transition hover:border-primary/40 hover:bg-fill-hover hover:text-ink"
-                >
-                  <SquareKanban size={14} className="text-primary" />
+                <button type="button" disabled={busy} onClick={() => setButlerView('kanban')} className="rx-connect-link">
+                  <SquareKanban size={15} aria-hidden="true" />
                   {t('auth.login.openKanban')}
                 </button>
-              </div>
-              <div className="mt-2.5 text-center text-xs leading-5 text-ink-3">
-                {t('auth.login.embeddedLocalHint')}
               </div>
             </>
           ) : (
             <>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void enterLocalMode()}
-                className="h-10 w-full rounded-md border border-line bg-surface-2 text-sm font-medium text-ink-2 transition hover:border-primary/40 hover:bg-fill-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
-              >
+              <button type="button" disabled={busy} onClick={() => void enterLocalMode()} className="rx-connect-link">
                 {t('auth.login.useLocally')}
               </button>
-              <div className="mt-2 text-center text-xs text-ink-3">
-                {t('auth.login.localHint')}
-              </div>
+              <p className="mt-1 text-xs text-ink-2">{t('auth.login.localHint')}</p>
             </>
           )}
-        </div>
+        </footer>
       </div>
-    </div>
+    </main>
   );
 }

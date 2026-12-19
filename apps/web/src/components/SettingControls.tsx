@@ -1,4 +1,12 @@
-/** 设置页通用控件：开关、单选组、滑块、下拉 */
+import { createContext, useContext, useEffect, useId, useRef } from 'react';
+import { Check } from 'lucide-react';
+
+// The same controls can appear inside nested rows or stand alone in a panel.
+const SettingLabel = createContext<{ labelId: string; hintId?: string } | null>(null);
+
+// Resolve the search target when the matching row actually mounts, including
+// preferences that need the server and sections loaded through Suspense.
+export const SettingTarget = createContext<{ label: string } | null>(null);
 
 export function Row({
   label,
@@ -9,25 +17,35 @@ export function Row({
   label: string;
   hint?: string;
   children: React.ReactNode;
-  /** 控件与标题同行（开关类用） */
   inline?: boolean;
 }) {
-  if (inline) {
-    return (
-      <div className="flex items-center justify-between gap-6 border-b border-line py-3.5 last:border-b-0">
-        <div className="min-w-0">
-          <div className="text-sm font-medium text-ink">{label}</div>
-          {hint && <div className="mt-0.5 text-xs leading-relaxed text-ink-3">{hint}</div>}
-        </div>
-        <div className="shrink-0">{children}</div>
-      </div>
-    );
-  }
+  const labelId = useId();
+  const row = useRef<HTMLDivElement>(null);
+  const target = useContext(SettingTarget);
+  useEffect(() => {
+    if (!row.current || target?.label !== label) return;
+    row.current.scrollIntoView({ block: 'center', inline: 'nearest' });
+    if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      row.current.animate?.([{ backgroundColor: 'var(--color-fill-active)' }, { backgroundColor: 'transparent' }], 900);
+    }
+  }, [target, label]);
+
+  const hintId = hint ? `${labelId}-hint` : undefined;
   return (
-    <div className="border-b border-line py-4 last:border-b-0">
-      <div className="mb-1.5 text-sm font-medium text-ink">{label}</div>
-      {hint && <div className="mb-2 text-xs leading-relaxed text-ink-3">{hint}</div>}
-      {children}
+    <div
+      ref={row}
+      role="group"
+      aria-labelledby={labelId}
+      aria-describedby={hintId}
+      className={`preference-row border-b border-line py-4 last:border-b-0 ${inline ? 'flex items-center justify-between gap-5' : ''}`}
+    >
+      <div className={inline ? 'min-w-0' : 'mb-2.5'}>
+        <div id={labelId} className="text-sm font-medium text-ink">{label}</div>
+        {hint && <div id={hintId} className="mt-1 text-xs leading-relaxed text-ink-2">{hint}</div>}
+      </div>
+      <SettingLabel.Provider value={{ labelId, hintId }}>
+        {inline ? <div className="max-w-[55%] shrink-0">{children}</div> : children}
+      </SettingLabel.Provider>
     </div>
   );
 }
@@ -43,22 +61,20 @@ export function Toggle({
   disabled?: boolean;
   label?: string;
 }) {
+  const row = useContext(SettingLabel);
   return (
     <button
+      type="button"
       role="switch"
       aria-checked={checked}
       aria-label={label}
+      aria-labelledby={label ? undefined : row?.labelId}
+      aria-describedby={row?.hintId}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className={`relative h-6 w-11 shrink-0 rounded-full transition disabled:cursor-not-allowed disabled:opacity-60 ${
-        checked ? 'bg-primary' : 'bg-fill-active'
-      }`}
+      className="preference-switch relative block h-6 w-10 shrink-0 rounded-full disabled:cursor-not-allowed disabled:opacity-50"
     >
-      <span
-        className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow-sm transition-all ${
-          checked ? 'left-[22px]' : 'left-0.5'
-        }`}
-      />
+      <span className="absolute left-[3px] top-[3px] size-[18px] rounded-full shadow-sm" />
     </button>
   );
 }
@@ -79,18 +95,17 @@ export function RadioGroup<T extends string>({
         return (
           <button
             key={key}
+            type="button"
             disabled={disabled}
+            aria-pressed={active}
             onClick={() => onChange(key)}
-            className={`min-w-24 rounded-lg border px-3 py-2 text-left transition disabled:cursor-not-allowed disabled:opacity-50 ${
-              active
-                ? 'border-primary bg-primary-light'
-                : 'border-line hover:border-ink-3 hover:bg-fill-hover'
-            }`}
+            className={`preference-option relative rounded-lg border px-3 py-2 text-left text-sm transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${hint ? 'basis-48 grow' : ''}`}
           >
-            <div className={`text-sm ${active ? 'font-medium text-primary' : 'text-ink'}`}>
-              {label}
-            </div>
-            {hint && <div className="mt-0.5 text-xs text-ink-3">{hint}</div>}
+            <span className="flex items-center justify-between gap-2">
+              <span className={active ? 'font-medium' : ''}>{label}</span>
+              <Check size={15} className={active ? '' : 'invisible'} aria-hidden="true" />
+            </span>
+            {hint && <span className="mt-1 block text-xs text-ink-2">{hint}</span>}
           </button>
         );
       })}
@@ -111,17 +126,21 @@ export function Slider({
   max?: number;
   suffix?: string;
 }) {
+  const row = useContext(SettingLabel);
   return (
-    <div className="flex w-64 items-center gap-3">
+    <div className="flex w-64 max-w-full items-center gap-3">
       <input
         type="range"
+        aria-labelledby={row?.labelId}
+        aria-describedby={row?.hintId}
+        aria-valuetext={`${value}${suffix}`}
         min={min}
         max={max}
         value={value}
         onChange={(e) => onChange(Number(e.target.value))}
-        className="h-1.5 flex-1 cursor-pointer appearance-none rounded-full bg-fill-active accent-primary"
+        className="h-6 min-w-0 flex-1 cursor-pointer accent-ink"
       />
-      <span className="w-12 shrink-0 text-right text-xs text-ink-2">
+      <span className="w-12 shrink-0 text-right text-xs tabular-nums text-ink-2">
         {value}
         {suffix}
       </span>

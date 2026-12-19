@@ -62,8 +62,10 @@ test('Butler 桌面顶栏保持 52px，窄窗对话顶栏随内容增高且无�
   assert.match(conversation, /butlerSidebarCollapsed\s*\?\s*\(/);
   assert.doesNotMatch(conversation, /\(\{workspaceRoot\}\)/);
 
-  // 新建对话主按钮保持显式白色文字；导航保持精确契约且不含禁用旧词
-  assert.match(history, /<span className="text-white">\{t\('butler\.history\.newConversation'\)\}<\/span>/);
+  // 新对话与搜索共用导航行样式，保留原有可访问名称。
+  assert.equal(zhCN['nav.workspace.new'], '新对话');
+  assert.equal(enUS['nav.workspace.new'], 'New chat');
+  assert.match(history, /className="rx-compose-new" aria-label=\{t\('butler\.history\.newConversation'\)\}[\s\S]*?<span>\{t\('nav\.workspace\.new'\)\}<\/span>/);
   assert.equal(zhCN['butler.history.newConversation'], '新管家对话');
   assert.ok(enUS['butler.history.newConversation'].length > 0);
   assert.match(history, /<nav className="butler-codex-surface-nav work-first-primary-nav" aria-label=\{t\('butler\.history\.aiCollabAria'\)\}>/);

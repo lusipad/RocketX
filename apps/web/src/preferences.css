@@ -1,0 +1,332 @@
+/* Settings and account setup share the same quiet controls and accent. */
+.rx-preferences {
+  container: preferences / inline-size;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.rx-preferences-nav,
+.rx-preferences > main { grid-row: 1 / -1; }
+
+.rx-preferences-nav {
+  width: clamp(12.5rem, 21cqi, 15rem);
+  min-width: 0;
+  border-right: 1px solid var(--color-line-soft);
+}
+
+.rx-preferences-content {
+  padding-inline: clamp(1.25rem, 4cqi, 3rem);
+}
+
+.rx-preferences-content :is(input, select, textarea, button, summary) {
+  scroll-margin-top: 5rem;
+}
+
+.rx-preference-fields button.bg-primary,
+.rx-connect-action {
+  background: var(--action-bg, var(--color-ink));
+  color: var(--action-fg, var(--color-surface-3));
+  border-radius: .625rem;
+}
+
+.rx-preference-fields button.bg-primary:hover:enabled,
+.rx-connect-action:hover:enabled {
+  background: color-mix(in srgb, var(--action-bg, var(--color-ink)) 86%, var(--action-fg, var(--color-surface-3)));
+}
+
+.preference-option,
+.rx-language-options [role='radio'] {
+  background: var(--color-surface-3);
+  border-color: var(--color-line-strong);
+  color: var(--color-ink-2);
+}
+
+.preference-option:hover:enabled,
+.rx-language-options [role='radio']:hover {
+  background: var(--color-surface-2);
+  border-color: var(--color-ink-3);
+}
+
+.preference-option[aria-pressed='true'],
+.rx-language-options [aria-checked='true'] {
+  border-color: var(--color-ink);
+  background: var(--color-surface-2);
+  color: var(--color-ink);
+}
+
+.preference-switch {
+  background: color-mix(in srgb, var(--color-ink) 32%, transparent);
+  transition: background-color 150ms ease;
+}
+
+.preference-switch > span {
+  background: var(--action-fg, var(--color-surface-3));
+  transition: transform 150ms ease;
+}
+
+.preference-switch[aria-checked='true'] {
+  background: var(--action-bg, var(--color-ink));
+}
+
+.preference-switch[aria-checked='true'] > span {
+  transform: translateX(16px);
+}
+
+.rx-theme-options,
+.rx-language-options {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: .75rem;
+}
+
+.rx-language-options [role='radio'] {
+  display: grid;
+  width: auto;
+  grid-template-columns: auto 1fr;
+  align-content: start;
+  gap: .25rem .5rem;
+  padding: .8rem;
+  border-width: 1px;
+  border-radius: .75rem;
+  text-align: left;
+  box-shadow: none;
+}
+
+.rx-language-options [role='radio'] svg {
+  width: 1rem;
+  color: inherit;
+}
+
+.rx-language-options [role='radio'] span {
+  color: inherit;
+}
+
+.rx-language-options [role='radio'] span:last-child {
+  grid-column: 1 / -1;
+  color: var(--color-ink-2);
+}
+
+/* Miniature previews remain light and dark regardless of the active theme. */
+.rx-theme-preview {
+  --example-base: #fff;
+  --example-ink: #222;
+  position: relative;
+  overflow: hidden;
+  width: 100%;
+  height: clamp(4rem, 8cqi, 6rem);
+  border-radius: .45rem;
+  border: 1px solid var(--color-line);
+  background: var(--example-base);
+}
+
+.rx-theme-preview[data-mode='dark'] {
+  --example-base: #242424;
+  --example-ink: #fff;
+}
+
+.rx-theme-preview[data-mode='system'] {
+  --example-base: linear-gradient(115deg, white 50%, #242424 50%);
+}
+
+.rx-theme-preview::before,
+.rx-theme-preview::after,
+.rx-theme-preview > span {
+  content: '';
+  position: absolute;
+  background: var(--example-ink);
+  border-radius: 3px;
+}
+
+.rx-theme-preview::before {
+  inset: 0 auto 0 0;
+  width: 26%;
+  opacity: .065;
+}
+
+.rx-theme-preview::after {
+  top: 15%;
+  left: 4%;
+  width: 17%;
+  height: 7%;
+  opacity: .24;
+}
+
+.rx-theme-preview > span:nth-child(1) { top: 38%; left: 38%; width: 41%; height: 5%; opacity: .42; }
+.rx-theme-preview > span:nth-child(2) { top: 50%; left: 38%; width: 26%; height: 5%; opacity: .20; }
+.rx-theme-preview > span:nth-child(3) { bottom: 11%; left: 34%; width: 55%; height: 20%; opacity: .11; border-radius: .4rem; }
+
+.rx-theme-preview[data-mode='system'] > span {
+  background: white;
+  mix-blend-mode: difference;
+}
+
+@container preferences (max-width: 46rem) {
+  .rx-theme-options, .rx-language-options {
+    grid-template-columns: minmax(0, 1fr);
+    gap: .5rem;
+  }
+
+  .rx-theme-options button {
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .rx-theme-options .rx-theme-preview {
+    flex-shrink: 0;
+    width: 5rem;
+    height: 2.5rem;
+  }
+
+  .rx-language-options [role='radio'] {
+    grid-template-columns: auto auto 1fr;
+  }
+
+  .rx-language-options [role='radio'] span:last-child {
+    grid-column: auto;
+    text-align: right;
+  }
+}
+
+/* Keep search and all categories reachable when the navigation would
+   otherwise squeeze the form. Left/right arrows also work on this strip. */
+@container preferences (max-width: 39rem) {
+  .rx-preferences-nav,
+  .rx-preferences > main {
+    grid-column: 1 / -1;
+  }
+
+  .rx-preferences-nav {
+    width: auto;
+    grid-row: 1;
+    place-self: start stretch;
+    padding-top: .625rem;
+    border: 0;
+  }
+
+  .rx-preferences > main { grid-row: 2; }
+
+  .rx-preferences-nav > div:first-child,
+  .rx-preference-categories > div > p { display: none; }
+
+  .rx-preference-categories {
+    display: flex;
+    gap: .25rem;
+    flex: none;
+    overflow-x: auto;
+    padding-bottom: .375rem;
+    white-space: nowrap;
+  }
+
+  .rx-preference-categories > div { flex-shrink: 0; max-width: 80%; }
+  .rx-preferences-content { padding-inline: 1rem; }
+  .preference-row:has(> div:last-child button:not([role='switch'])) {
+    flex-wrap: wrap;
+    row-gap: .75rem;
+  }
+  .preference-row > div:last-child:has(button:not([role='switch'])) { max-width: 100%; }
+}
+
+.rx-connect-label {
+  display: block;
+  margin-bottom: .375rem;
+  font-size: var(--text-xs);
+  line-height: var(--line-ui-normal);
+  font-weight: 500;
+}
+
+.rx-connect-input {
+  display: block;
+  height: 2.625rem;
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--color-line-strong);
+  border-radius: .65rem;
+  padding-inline: .75rem;
+  font-size: var(--text-sm);
+  transition: border-color 130ms ease, box-shadow 130ms ease;
+}
+
+.rx-connect-input::placeholder { color: var(--color-ink-3); }
+.rx-connect-input:hover { border-color: var(--color-ink-4); }
+.rx-connect-input:focus {
+  outline: none;
+  border-color: var(--color-ink-2);
+  box-shadow: 0 0 0 3px var(--color-fill-hover);
+}
+
+.rx-connect-input[aria-invalid='true'] { border-color: var(--color-danger); }
+#rx-login-password { padding-right: 2.75rem; }
+#rx-login-password::-ms-reveal { display: none; }
+
+.rx-connect-action,
+.rx-connect-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .5rem;
+  font-weight: 500;
+  padding-inline: .75rem;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.rx-connect-action {
+  width: 100%;
+  min-height: 2.625rem;
+  font-size: var(--text-sm);
+}
+
+.rx-connect-link {
+  min-height: 2.25rem;
+  font-size: var(--text-xs);
+  border-radius: .6rem;
+  color: var(--color-ink-2);
+}
+
+.rx-connect-link:hover:enabled {
+  background: var(--color-fill-hover);
+  color: var(--color-ink);
+}
+
+.rx-connect :is(button, input):disabled { cursor: not-allowed; }
+.rx-connect-action:disabled, .rx-connect-link:disabled { opacity: .48; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .rx-connect-action > .lucide-arrow-right { transition: transform 150ms ease; }
+  .rx-connect-action:hover:enabled > .lucide-arrow-right { transform: translateX(3px); }
+}
+
+.rx-setup { container: setup / inline-size; }
+
+.rx-setup-stage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2rem;
+  margin: auto;
+  width: min(100%, 34rem);
+  padding: 1.5rem 1.25rem 4rem;
+  overflow-wrap: anywhere;
+}
+
+.rx-setup-stage > section { background: var(--color-surface-3); }
+.rx-setup-stage h1, .rx-setup-stage h2 {
+  text-wrap: balance;
+  font-size: var(--text-lg);
+  line-height: var(--line-ui-heading);
+  font-weight: 600;
+}
+
+.rx-setup-stage h1 {
+  font-size: var(--font-size-title);
+  letter-spacing: -.02em;
+}
+
+@container setup (min-width: 48rem) {
+  .rx-setup-stage {
+    width: min(100%, 68rem);
+    padding-inline: 4cqi;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: clamp(2rem, 6cqi, 6rem);
+    align-items: center;
+  }
+}

@@ -3,7 +3,7 @@ import { t as i18nT, tp as i18nTp, useI18n } from '../i18n';
 import { buildConversations, isViewingConversation, useChat } from '../stores/chat';
 import { usePrefs } from '../stores/prefs';
 import { useUI } from '../stores/ui';
-import { kernelRegistry, useKernelContributions } from '../kernel/registry';
+import { useKernelContributions } from '../kernel/registry';
 import { useFolders } from '../stores/folders';
 import { clearTaskbarFlash, setTaskbarBadge } from '../lib/taskbar';
 import { shortcutKeyOf } from '../lib/shortcutKey';
@@ -17,7 +17,6 @@ import {
 } from '../lib/tray';
 import { totalUnread } from '../lib/unread';
 import NavRail from '../components/NavRail';
-import GroupFilter from '../components/GroupFilter';
 import ConversationList from '../components/ConversationList';
 import ChatArea from '../components/ChatArea';
 import QuickSwitcher from '../components/QuickSwitcher';
@@ -61,10 +60,8 @@ import { startWorkPanelTracker } from '../agent/workPanelTracker';
 import { startWorktreeLifecycleBridge } from '../agent/worktreeLifecycle';
 
 const NARROW_LAYOUT_WIDTH = 1180;
+const SINGLE_PANE_WIDTH = 800;
 const MIN_CHAT_WIDTH = 420;
-const NAV_WIDTH = 210;
-const GROUP_WIDTH = 150;
-const COLLAPSED_GROUP_WIDTH = 48;
 const RESIZER_WIDTH = 6;
 
 export default function MainPage() {
@@ -73,6 +70,7 @@ export default function MainPage() {
   const subscriptions = useChat((s) => s.subscriptions);
   const rooms = useChat((s) => s.rooms);
   const rightPanel = useChat((s) => s.rightPanel);
+  const hasActiveRoom = useChat(s => Boolean(s.activeRid));
   const layoutPanelOpen = rightPanel !== null && rightPanel.kind !== 'butler';
   const module = useUI((s) => s.module);
   const initialSettingsSection = useUI((s) => s.initialSettingsSection);
@@ -209,7 +207,8 @@ export default function MainPage() {
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
-  const navRailCollapsed = useUI((s) => s.navRailCollapsed);
+  const sidebarClosed = useUI((s) => s.butlerSidebarCollapsed);
+  const singlePane = windowWidth < SINGLE_PANE_WIDTH;
   const narrowLayout = windowWidth < NARROW_LAYOUT_WIDTH;
   const userGroupCollapsed = narrowLayout ? !narrowGroupExpanded : savedGroupCollapsed;
   const groupCollapsed = groupFilterPanelState.panelCollapsed || userGroupCollapsed;
@@ -218,8 +217,6 @@ export default function MainPage() {
     Math.max(
       MIN_CONVERSATION_WIDTH,
       windowWidth -
-        (navRailCollapsed ? 60 : NAV_WIDTH) -
-        (groupCollapsed ? COLLAPSED_GROUP_WIDTH : GROUP_WIDTH) -
         RESIZER_WIDTH -
         MIN_CHAT_WIDTH,
     ),
@@ -350,8 +347,11 @@ export default function MainPage() {
     };
 
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing) return;
       const mod = e.ctrlKey || e.metaKey;
       const key = shortcutKeyOf(e);
+      // Keep a dialog's arrow keys and app shortcuts local to the current task.
+      if (document.querySelector('[aria-modal="true"]') && !(mod && key === 'k' && useUI.getState().switcherOpen)) return;
       // Ctrl+K 快速切换会话
       if (mod && key === 'k' && !e.shiftKey) { e.preventDefault(); switcherTab.current = undefined; setSwitcher(!useUI.getState().switcherOpen); return; }
       // Ctrl+Shift+F 全局搜索消息
@@ -361,31 +361,6 @@ export default function MainPage() {
       // Ctrl+↑/↓ 上下切换会话
       if (mod && !e.shiftKey && e.key === 'ArrowUp') { e.preventDefault(); switchConv(-1); return; }
       if (mod && !e.shiftKey && e.key === 'ArrowDown') { e.preventDefault(); switchConv(1); return; }
-      // Alt+↑/↓ 切换左侧模块
-      if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
-        e.preventDefault();
-        const moduleOrder = [
-          'messages',
-          ...kernelRegistry.get('nav.module').map((candidate) => candidate.id),
-          'settings',
-        ];
-        const cur = moduleOrder.indexOf(useUI.getState().module);
-        const next = e.key === 'ArrowUp' ? Math.max(0, cur - 1) : Math.min(moduleOrder.length - 1, cur + 1);
-        useUI.getState().setModule(moduleOrder[next]);
-        return;
-      }
-      // Alt+1~9 直接跳到当前可见模块
-      if (e.altKey && !mod && key >= '1' && key <= '9') {
-        e.preventDefault();
-        const moduleOrder = [
-          'messages',
-          ...kernelRegistry.get('nav.module').map((candidate) => candidate.id),
-          'settings',
-        ];
-        const target = moduleOrder[Number(key) - 1];
-        if (target) useUI.getState().setModule(target);
-        return;
-      }
       if (mod && key === '/') {
         if (e.defaultPrevented) return;
         e.preventDefault();
@@ -408,18 +383,23 @@ export default function MainPage() {
     return () => document.removeEventListener('keydown', onKey);
   }, []);
 
+  const frame = windowWidth < 1024 ? 'mobile'
+    : module === 'butler-view' && !sidebarClosed ? 'assistant'
+    : module === 'messages' && !localMode && !needsReauth && conversationWidth >= 228 ? 'messages'
+    : undefined;
+
   return (
-    <div className={`flex h-full min-h-[640px] overflow-hidden bg-surface-1 ${
-      module === 'butler-view' || module === 'work-panel' ? 'main-page-butler min-w-0' :
-        (localMode || needsReauth) && module === 'messages' ? 'min-w-0' : 'min-w-[940px]'
+    <div data-frame={frame} style={{ '--thread-width': `${conversationWidth}px` } as React.CSSProperties} className={`rx-shell relative flex h-full min-h-0 min-w-0 overflow-hidden bg-surface-1 ${
+      module === 'butler-view' || module === 'work-panel' ? 'main-page-butler' : ''
     }`}>
-      <NavRail onOpenShortcuts={() => setShortcutsOpen(true)} />
-      <div className="rcx-app-stage flex min-h-0 min-w-0 flex-1 overflow-hidden bg-surface-3">
+      <NavRail frame={frame} onOpenShortcuts={() => setShortcutsOpen(true)} />
+      <div data-module={module} className="rcx-app-stage flex min-h-0 min-w-0 flex-1 overflow-hidden bg-surface-3">
         {module === 'messages' ? (localMode ? <LoginPage embedded /> : needsReauth ? <LoginPage embedded /> : (
           <>
-            <GroupFilter collapsed={groupCollapsed} onCollapse={toggleGroupFilter} />
-            <ConversationList width={conversationWidth} />
-            <div
+            {(!singlePane || !hasActiveRoom) && (
+              <ConversationList width={conversationWidth} groupCollapsed={groupCollapsed} onToggleGroups={toggleGroupFilter} />
+            )}
+            {!singlePane && <div
               role="separator"
               aria-label={t('nav.main.resizeConversationAria')}
               aria-orientation="vertical"
@@ -453,8 +433,10 @@ export default function MainPage() {
             >
               <span className="h-full w-px bg-line transition-colors group-hover:bg-primary/50 group-focus:bg-primary" />
               <span className="pointer-events-none absolute h-8 w-1 rounded-full bg-transparent transition-all group-hover:bg-primary group-focus:bg-primary" />
-            </div>
-            <ChatArea hasUnread={hasUnread} onNextUnread={openNextUnread} />
+            </div>}
+            {(!singlePane || hasActiveRoom) && (
+              <ChatArea hasUnread={hasUnread} onNextUnread={openNextUnread} singlePane={singlePane} />
+            )}
           </>)) : module === 'settings' ? <SettingsPage initialSection={initialSettingsSection} /> : ActiveModule ? (
           <ActiveModule />
         ) : (
@@ -468,7 +450,7 @@ export default function MainPage() {
       )}
       {switcher && (
         <QuickSwitcher
-          onClose={() => setSwitcher(false)}
+          onClose={() => { switcherTab.current = undefined; setSwitcher(false); }}
           initialTab={switcherCommandCenter ? 'all' : switcherTab.current}
           commandCenter={switcherCommandCenter}
         />

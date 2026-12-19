@@ -9,7 +9,7 @@ import {
   type KeyboardEvent,
 } from 'react';
 import type { RcUser } from '@rcx/rc-client';
-import { AtSign, BarChart3, Bot, CircleHelp, Image, Network, Paperclip, Reply, SendHorizontal, Slash, Smile, X } from 'lucide-react';
+import { ArrowUp, AtSign, BarChart3, Bot, CircleHelp, Image, Network, Paperclip, Plus, Reply, Slash, Smile, Sticker, X } from 'lucide-react';
 import { stripQuotePrefix, useChat } from '../stores/chat';
 import { getServerBase, isTauri, rest } from '../lib/client';
 import { openDesktopDialog } from '../platform/desktopDialog';
@@ -30,6 +30,7 @@ import {
 import { composerCommands, dispatchInput } from '../kernel/dispatch';
 import { useKernelContributions } from '../kernel/registry';
 import EmojiPicker from './EmojiPicker';
+import ContextMenu from './ContextMenu';
 import Avatar from './Avatar';
 import { shouldInsertNewline, shouldSendMessage } from '../lib/sendKeys';
 import {
@@ -119,6 +120,8 @@ export default function Composer() {
   );
   const [text, setText] = useState('');
   const draftTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingDraft = useRef<string | null>(null);
+  const [tools, setTools] = useState<{ x: number; y: number } | null>(null);
   const [picker, setPicker] = useState(false);
   const [stickerPicker, setStickerPicker] = useState(false);
   const [StickerPickerComponent, setStickerPickerComponent] = useState<ComponentType<StickerPickerProps> | null>(null);
@@ -139,16 +142,23 @@ export default function Composer() {
   /** 光标停在命令名上时的前缀（'' 表示刚打了个 /）；null 表示不在命令补全状态 */
   const [slashQuery, setSlashQuery] = useState<string | null>(null);
   const [slashIndex, setSlashIndex] = useState(0);
+  const mentionListRef = useRef<HTMLDivElement>(null);
   const slashListRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (replyTo) textareaRef.current?.focus();
+  }, [replyTo]);
 
   // 切换会话时恢复该会话草稿并预取成员（供 @ 补全）
   useEffect(() => {
     const rid = activeRid;
     setText(rid ? (useChat.getState().drafts[rid] ?? '') : '');
     setMentionQuery(null);
+    setSlashQuery(null);
+    setTools(null);
     setPicker(false);
     setStickerPicker(false);
     setPendingInvites([]); // 待邀请名单跟着会话走，切走就清
@@ -163,12 +173,29 @@ export default function Composer() {
     }
   }, [activeRid, loadMembers]);
 
+  // Flush pending input before a fast room switch or a return to the list.
+  useEffect(() => {
+    const owner = useAuth.getState().user?._id;
+    const server = getServerBase();
+    return () => {
+      if (draftTimer.current) clearTimeout(draftTimer.current);
+      if (pendingDraft.current !== null && activeRid && owner === useAuth.getState().user?._id && server === getServerBase()) {
+        setDraft(activeRid, pendingDraft.current);
+      }
+      pendingDraft.current = null;
+    };
+  }, [activeRid, setDraft]);
+
   // 草稿防抖保存
   const persistDraft = (value: string) => {
     if (!activeRid) return;
     if (draftTimer.current) clearTimeout(draftTimer.current);
     const rid = activeRid;
-    draftTimer.current = setTimeout(() => setDraft(rid, value.trim() ? value : ''), 300);
+    pendingDraft.current = value.trim() ? value : '';
+    draftTimer.current = setTimeout(() => {
+      if (pendingDraft.current !== null) setDraft(rid, pendingDraft.current);
+      pendingDraft.current = null;
+    }, 300);
   };
 
   const pinyinReady = usePinyinReady();
@@ -358,6 +385,10 @@ export default function Composer() {
       ?.scrollIntoView({ block: 'nearest' });
   }, [slashIndex, slashQuery]);
 
+  useEffect(() => {
+    mentionListRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
+  }, [mentionIndex, mentionQuery, candidates.length]);
+
   const refreshMention = (value: string, cursor: number) => {
     setMentionQuery(mentionQueryAtCursor(value, cursor, roomType));
     setMentionIndex(0);
@@ -532,6 +563,7 @@ export default function Composer() {
     setSlashQuery(null);
     if (activeRid) {
       if (draftTimer.current) clearTimeout(draftTimer.current);
+      pendingDraft.current = null;
       setDraft(activeRid, '');
     }
     textareaRef.current?.focus();
@@ -614,6 +646,17 @@ export default function Composer() {
       insertNewline();
       return;
     }
+    if (!composing && e.key === 'Escape' && (slashQuery !== null || mentionQuery !== null || replyTo)) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (slashQuery !== null || mentionQuery !== null) {
+        setSlashQuery(null);
+        setMentionQuery(null);
+      } else {
+        setReplyTo(null);
+      }
+      return;
+    }
     if (!composing && slashQuery !== null && slashCandidates.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -636,14 +679,10 @@ export default function Composer() {
         );
         if (isTab || !typedIsComplete) {
           e.preventDefault();
-          insertCommand(slashCandidates[slashIndex].command);
+          insertCommand((slashCandidates[slashIndex] ?? slashCandidates[0]).command);
           return;
         }
         // 打全了：落到下面的发送逻辑，由 doSend 派发成命令
-      }
-      if (e.key === 'Escape') {
-        setSlashQuery(null);
-        return;
       }
     }
     if (!composing && mentionQuery !== null && candidates.length > 0) {
@@ -659,17 +698,12 @@ export default function Composer() {
       }
       if (e.key === 'Enter' || e.key === 'Tab') {
         e.preventDefault();
-        insertMention(candidates[mentionIndex]);
-        return;
-      }
-      if (e.key === 'Escape') {
-        setMentionQuery(null);
+        insertMention(candidates[mentionIndex] ?? candidates[0]);
         return;
       }
     }
     if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
-    // 偏好还没加载完就先按「Ctrl+Enter 才发送」这条保守规则：否则默认值是 Enter 发送，
-    // 而用户真实设置可能是「Enter 换行」，一按回车就把半句话发出去（P1-6）。
+    // 发送手势与当前显示的快捷键一致。
     if (shouldSendMessage(effectiveMode, e)) {
       e.preventDefault();
       void doSend();
@@ -712,17 +746,31 @@ export default function Composer() {
     if (paths.length > 0 && await sendP2pFiles(paths)) clearInput();
   };
 
-  const toolBtn =
-    'flex h-7 w-7 items-center justify-center rounded-lg text-ink-2 transition hover:bg-fill-hover hover:text-ink';
+  const showSlash = slashQuery !== null && slashCandidates.length > 0;
+  const showMention = !showSlash && mentionQuery !== null && candidates.length > 0;
+  const alternative = prefsLoaded && sendOnEnter === 'alternative';
 
   return (
     <>
-    <div className="relative shrink-0 px-4 pt-1.5 pb-3">
-      {/* 斜杠命令补全弹层：命令有 27 个，装不下就滚，别把数据砍掉 */}
-      {slashQuery !== null && slashCandidates.length > 0 && (
+    <div
+      className="chat-composer relative shrink-0"
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing || event.key !== 'Escape' || (!picker && !stickerPicker)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setPicker(false);
+        setStickerPicker(false);
+        textareaRef.current?.focus();
+      }}
+    >
+      {/* 补全列表支持键盘翻页与鼠标选择 */}
+      {showSlash && (
         <div
           ref={slashListRef}
-          className="absolute bottom-full left-4 z-30 mb-2 max-h-72 w-80 overflow-y-auto overscroll-contain rounded-xl border border-line bg-surface-4 py-1.5 shadow-pop"
+          id="composer-command-list"
+          role="listbox"
+          aria-label={t('chat.composer.slashBtn')}
+          className="chat-suggestions absolute bottom-full left-0 z-30 mb-1 rounded-xl border border-line bg-panel p-1 shadow-pop"
         >
           {slashCandidates.map((c, i) => {
             // 服务器给的是 i18n 键名（Slash_Shrug_Description），得翻成人话
@@ -732,13 +780,17 @@ export default function Composer() {
               <button
                 key={c.command}
                 data-slash-index={i}
+                role="option"
+                id={`composer-command-option-${i}`}
+                aria-selected={i === slashIndex}
+                tabIndex={-1}
                 onMouseDown={(e) => {
                   e.preventDefault();
                   insertCommand(c.command);
                 }}
                 onMouseEnter={() => setSlashIndex(i)}
                 className={`flex w-full flex-col gap-0.5 px-3 py-1.5 text-left ${
-                  i === slashIndex ? 'bg-primary-light' : ''
+                  i === slashIndex ? 'bg-fill-active' : ''
                 }`}
               >
                 <span className="flex items-baseline gap-1.5">
@@ -753,12 +805,13 @@ export default function Composer() {
       )}
 
       {/* @ 成员补全弹层 */}
-      {mentionQuery !== null && candidates.length > 0 && (
+      {showMention && (
         <div
+          ref={mentionListRef}
           id="composer-mention-list"
           role="listbox"
           aria-label={t('chat.composer.mentionListAria')}
-          className="absolute bottom-full left-4 z-30 mb-2 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-line bg-surface-4 py-1.5 shadow-pop"
+          className="chat-suggestions absolute bottom-full left-0 z-30 mb-1 rounded-xl border border-line bg-panel p-1 shadow-pop"
         >
           {candidates.map((u, i) => (
             <button
@@ -766,13 +819,14 @@ export default function Composer() {
               id={`composer-mention-option-${i}`}
               role="option"
               aria-selected={i === mentionIndex}
+              tabIndex={-1}
               onMouseDown={(e) => {
                 e.preventDefault();
                 insertMention(u);
               }}
               onMouseEnter={() => setMentionIndex(i)}
               className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm ${
-                i === mentionIndex ? 'bg-primary-light' : ''
+                i === mentionIndex ? 'bg-fill-active' : ''
               }`}
             >
               {u.kind === 'agent' ? (
@@ -834,211 +888,238 @@ export default function Composer() {
         <EmojiPicker
           onPick={(e) => insertEmoji(e.char)}
           onClose={() => setPicker(false)}
-          className="absolute bottom-full left-4 mb-1 shadow-lg"
+          className="absolute bottom-full left-0 mb-1 shadow-pop"
         />
       )}
       {stickerPicker && StickerPickerComponent && (
         <StickerPickerComponent
           onPick={(sticker) => void pickSticker(sticker)}
           onClose={() => setStickerPicker(false)}
-          className="absolute bottom-full left-4 mb-1 shadow-lg"
+          className="absolute bottom-full left-0 mb-1 shadow-pop"
         />
       )}
 
-      {/* 引用回复条（飞书交互） */}
-      {replyTo && (
-        <div className="mb-2 flex items-center gap-2 rounded-xl border border-line-soft border-l-2 border-l-primary bg-fill-1/85 px-3 py-1.5">
-          <Reply size={14} className="shrink-0 text-primary" />
-          <span className="min-w-0 flex-1 truncate text-xs text-ink-2">
-            {t('chat.composer.replyPrefix', { name: replyTo.u.name || replyTo.u.username })}
-            {stripQuotePrefix(stripAgentSessionMarker(replyTo.msg)) || t('chat.projection.cardMessage')}
-          </span>
-          <button
-            onClick={() => setReplyTo(null)}
-            aria-label={t('chat.composer.cancelReplyAria')}
-            className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-ink-3 transition hover:bg-fill-hover hover:text-ink"
-          >
-            <X size={12} />
-          </button>
-        </div>
+      {tools && (
+        <ContextMenu
+          {...tools}
+          above
+          onClose={() => setTools(null)}
+          items={[
+            {
+              label: t('chat.composer.sendImageBtn'),
+              icon: Image,
+              onClick: () => isTauri ? void chooseNativeFiles(true) : imageInputRef.current?.click(),
+            },
+            ...(activeRid ? [{
+              label: t('chat.cmd.poll.title'),
+              icon: BarChart3,
+              onClick: () => useCommandUi.getState().open({ kind: 'poll', rid: activeRid, prefill: '' }),
+            }] : []),
+            {
+              label: t('chat.composer.helpAria'),
+              icon: CircleHelp,
+              onClick: () => useCommandUi.getState().open({ kind: 'help' }),
+            },
+          ]}
+        />
       )}
-      <div className="rounded-2xl border border-line bg-surface-4 shadow-card transition focus-within:border-primary/70 focus-within:ring-2 focus-within:ring-primary/15">
-      <div className="flex items-center gap-1 border-b border-line-soft px-2.5 py-1.5">
-        <button
-          title={t('chat.composer.emojiBtn')}
-          className={toolBtn}
-          onClick={() => {
-            setStickerPicker(false);
-            setPicker((v) => !v);
-          }}
-        >
-          <Smile size={16} />
-        </button>
-        <button
-          type="button"
-          title={t('chat.composer.stickerBtn')}
-          aria-label={t('chat.composer.stickerBtn')}
-          className={`${toolBtn} text-xs font-medium`}
-          onClick={() => {
-            if (stickerPicker) {
-              setStickerPicker(false);
-              return;
+
+      <div className="chat-input-surface">
+        {/* 引用回复条 */}
+        {replyTo && (
+          <div className="mx-2 mt-2 flex items-center gap-2 rounded-lg bg-fill-2 px-2 py-1.5">
+            <Reply size={14} className="shrink-0 text-primary" />
+            <span className="min-w-0 flex-1 truncate text-xs text-ink-2">
+              {t('chat.composer.replyPrefix', { name: replyTo.u.name || replyTo.u.username })}
+              {stripQuotePrefix(stripAgentSessionMarker(replyTo.msg)) || t('chat.projection.cardMessage')}
+            </span>
+            <button
+              onClick={() => { setReplyTo(null); textareaRef.current?.focus(); }}
+              aria-label={t('chat.composer.cancelReplyAria')}
+              className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-ink-3 transition hover:bg-fill-hover hover:text-ink"
+            >
+              <X size={12} />
+            </button>
+          </div>
+        )}
+        <input ref={imageInputRef} type="file" accept="image/*" multiple hidden onChange={onFiles} />
+        <input ref={fileInputRef} type="file" multiple hidden onChange={onFiles} />
+
+        {paramHint && (
+          <div
+            data-command-hint
+            className="mx-2.5 mt-2 flex items-baseline gap-2 rounded-xl border border-line-soft bg-fill-1/80 px-3 py-1.5"
+          >
+            <span className="shrink-0 text-xs text-ink-2">
+              {paramHint.params || t('chat.composer.noParams')}
+            </span>
+            <span className="min-w-0 truncate text-xs text-ink-3">{paramHint.desc}</span>
+            {!paramHint.hasArgs && (
+              <span className="ml-auto shrink-0 text-xs text-ink-3">{t('chat.composer.allCommandsShortcut')}</span>
+            )}
+          </div>
+        )}
+        <div className="px-3.5 pt-2.5 pb-1">
+          <textarea
+            ref={textareaRef}
+            data-composer-input
+            value={text}
+            onChange={onChange}
+            onKeyDown={onKeyDown}
+            onPaste={onPaste}
+            onClick={(e) =>
+              refreshMention(text, (e.target as HTMLTextAreaElement).selectionStart ?? 0)
             }
-            setPicker(false);
-            void ensureStickerPicker()
-              .then(() => setStickerPicker(true))
-              .catch((err) => toast.error(err, t('chat.composer.loadStickersFailed')));
-          }}
-        >
-          {t('chat.composer.stickerShort')}
-        </button>
-        {canMention && (
-          <button
-            title={t('chat.composer.mentionBtn')}
-            className={toolBtn}
-            onClick={() => {
-              const el = textareaRef.current;
-              const cursor = el?.selectionStart ?? text.length;
-              const prefix = text.slice(0, cursor);
-              const needsSpace = prefix && !/\s$/.test(prefix);
-              const inserted = `${needsSpace ? ' ' : ''}@`;
-              const next = prefix + inserted + text.slice(cursor);
-              setText(next);
-              persistDraft(next);
-              setMentionQuery('');
-              requestAnimationFrame(() => el?.focus());
-            }}
-          >
-            <AtSign size={16} />
-          </button>
-        )}
-        {slashCommands.length > 0 && (
-          <button
-            title={t('chat.composer.slashBtn')}
-            className={toolBtn}
-            onClick={() => {
-              // 命令必须在最前面，所以直接把输入框换成 "/"（原文有内容就不动）
-              if (text.trim()) {
-                setSlashQuery(null);
-                return;
-              }
-              setText('/');
-              persistDraft('/');
-              setSlashQuery('');
-              setSlashIndex(0);
-              requestAnimationFrame(() => {
-                const el = textareaRef.current;
-                el?.focus();
-                el?.setSelectionRange(1, 1);
-              });
-            }}
-          >
-            <Slash size={16} />
-          </button>
-        )}
-        <button
-          title={t('chat.composer.helpBtn')}
-          aria-label={t('chat.composer.helpAria')}
-          className={toolBtn}
-          onClick={() => useCommandUi.getState().open({ kind: 'help' })}
-        >
-          <CircleHelp size={16} />
-        </button>
-        {activeRid && (
-          <button
-            title={t('chat.cmd.poll.title')}
-            aria-label={t('chat.cmd.poll.title')}
-            className={toolBtn}
-            onClick={() => useCommandUi.getState().open({ kind: 'poll', rid: activeRid, prefill: '' })}
-          >
-            <BarChart3 size={16} />
-          </button>
-        )}
-        <button
-          title={t('chat.composer.sendImageBtn')}
-          className={toolBtn}
-          onClick={() =>
-            isTauri ? void chooseNativeFiles(true) : imageInputRef.current?.click()
-          }
-        >
-          <Image size={16} />
-        </button>
-        <button
-          title={t('chat.composer.sendFileBtn')}
-          className={toolBtn}
-          onClick={() =>
-            isTauri ? void chooseNativeFiles(false) : fileInputRef.current?.click()
-          }
-        >
-          <Paperclip size={16} />
-        </button>
-        {isTauri && (
-          <button
-            title={t('chat.composer.p2pBtn')}
-            aria-label={t('chat.composer.p2pBtn')}
-            className={toolBtn}
-            onClick={() => void chooseP2pFiles()}
-          >
-            <Network size={16} />
-          </button>
-        )}
-        {uploading > 0 && <span className="pl-1 text-xs text-ink-3">{t('chat.composer.uploadingCount', { count: uploading })}</span>}
-      </div>
-      <input ref={imageInputRef} type="file" accept="image/*" multiple hidden onChange={onFiles} />
-      <input ref={fileInputRef} type="file" multiple hidden onChange={onFiles} />
-
-      {paramHint && (
-        <div
-          data-command-hint
-          className="mx-2.5 mt-2 flex items-baseline gap-2 rounded-xl border border-line-soft bg-fill-1/80 px-3 py-1.5"
-        >
-          <span className="shrink-0 text-xs text-ink-2">
-            {paramHint.params || t('chat.composer.noParams')}
-          </span>
-          <span className="min-w-0 truncate text-xs text-ink-3">{paramHint.desc}</span>
-          {!paramHint.hasArgs && (
-            <span className="ml-auto shrink-0 text-xs text-ink-3">{t('chat.composer.allCommandsShortcut')}</span>
-          )}
-        </div>
-      )}
-      <div className="flex items-end gap-2 px-3 py-2">
-        <textarea
-          ref={textareaRef}
-          data-composer-input
-          value={text}
-          onChange={onChange}
-          onKeyDown={onKeyDown}
-          onPaste={onPaste}
-          onClick={(e) =>
-            refreshMention(text, (e.target as HTMLTextAreaElement).selectionStart ?? 0)
-          }
-          aria-autocomplete="list"
-          aria-controls={mentionQuery !== null && candidates.length > 0 ? 'composer-mention-list' : undefined}
-          aria-expanded={mentionQuery !== null && candidates.length > 0}
-          aria-activedescendant={
-            mentionQuery !== null && candidates.length > 0
+            onBlur={() => { setSlashQuery(null); setMentionQuery(null); }}
+            aria-label={t('chat.composer.inputLabel')}
+            aria-description={alternative ? t('chat.composer.placeholderAlt') : t('chat.composer.placeholderNormal')}
+            aria-autocomplete="list"
+            aria-controls={showMention ? 'composer-mention-list' : showSlash ? 'composer-command-list' : undefined}
+            aria-expanded={showMention || showSlash}
+            aria-activedescendant={showMention
               ? `composer-mention-option-${mentionIndex}`
-              : undefined
-          }
-          rows={1}
-          placeholder={
-            sendOnEnter === 'alternative'
-              // 「怎么发送」和「怎么换行」得同时讲 —— 只说一半，想发多行的人就卡住了
-              ? t('chat.composer.placeholderAlt')
-              : t('chat.composer.placeholderNormal')
-          }
-          className="max-h-40 min-h-8 flex-1 resize-none overflow-y-auto bg-transparent px-1 py-1 text-sm leading-relaxed text-ink outline-none [field-sizing:content]"
-        />
-        <button
-          onClick={() => void doSend()}
-          disabled={!text.trim()}
-          title={t('chat.composer.sendBtn')}
-          className="flex h-8 shrink-0 items-center gap-1.5 rounded-xl bg-primary px-3 text-xs font-medium text-white shadow-raise transition hover:bg-primary-hover active:bg-primary-active disabled:cursor-not-allowed disabled:opacity-40"
-        >
-          <SendHorizontal size={15} />
-          <span>{t('chat.composer.sendBtn')}</span>
-        </button>
-      </div>
+              : showSlash ? `composer-command-option-${slashIndex}` : undefined}
+            rows={1}
+            placeholder={t('chat.composer.inputLabel')}
+            className="block max-h-40 min-h-8 w-full resize-none overflow-y-auto bg-transparent py-1 text-sm leading-relaxed text-ink outline-none placeholder:text-ink-3 [field-sizing:content]"
+          />
+        </div>
+        <div className="chat-composer-footer">
+          <div className="chat-tools">
+            <button
+              type="button"
+              className="chat-icon-btn"
+              title={t('chat.composer.tools')}
+              aria-expanded={!!tools}
+              onMouseDown={(event) => { if (tools) event.stopPropagation(); }}
+              onClick={(event) => {
+                const rect = event.currentTarget.getBoundingClientRect();
+                setTools(tools ? null : { x: rect.left, y: rect.top - 4 });
+              }}
+            >
+              <Plus size={18} className={`transition-transform ${tools ? 'rotate-45' : ''}`} />
+            </button>
+            <button
+              title={t('chat.composer.sendFileBtn')}
+              className="chat-icon-btn"
+              onClick={() =>
+                isTauri ? void chooseNativeFiles(false) : fileInputRef.current?.click()
+              }
+            >
+              <Paperclip size={16} />
+            </button>
+            {isTauri && (
+              <button
+                title={t('chat.composer.p2pBtn')}
+                aria-label={t('chat.composer.p2pBtn')}
+                className="chat-icon-btn"
+                onClick={() => void chooseP2pFiles()}
+              >
+                <Network size={16} />
+              </button>
+            )}
+            <button
+              title={t('chat.composer.emojiBtn')}
+              aria-expanded={picker}
+              onMouseDown={(event) => { if (picker) event.stopPropagation(); }}
+              className="chat-icon-btn"
+              onClick={() => {
+                setStickerPicker(false);
+                setPicker((v) => !v);
+              }}
+            >
+              <Smile size={16} />
+            </button>
+            <button
+              type="button"
+              title={t('chat.composer.stickerBtn')}
+              aria-expanded={stickerPicker}
+              onMouseDown={(event) => { if (stickerPicker) event.stopPropagation(); }}
+              aria-label={t('chat.composer.stickerBtn')}
+              className="chat-icon-btn"
+              onClick={() => {
+                if (stickerPicker) {
+                  setStickerPicker(false);
+                  return;
+                }
+                setPicker(false);
+                void ensureStickerPicker()
+                  .then(() => setStickerPicker(true))
+                  .catch((err) => toast.error(err, t('chat.composer.loadStickersFailed')));
+              }}
+            >
+              <Sticker size={16} />
+            </button>
+            {canMention && (
+              <button
+                title={t('chat.composer.mentionBtn')}
+                className="chat-icon-btn"
+                onClick={() => {
+                  const el = textareaRef.current;
+                  const cursor = el?.selectionStart ?? text.length;
+                  const prefix = text.slice(0, cursor);
+                  const needsSpace = prefix && !/\s$/.test(prefix);
+                  const inserted = `${needsSpace ? ' ' : ''}@`;
+                  const next = prefix + inserted + text.slice(cursor);
+                  setText(next);
+                  persistDraft(next);
+                  setMentionQuery('');
+                  setMentionIndex(0);
+                  requestAnimationFrame(() => {
+                    el?.focus();
+                    el?.setSelectionRange(cursor + inserted.length, cursor + inserted.length);
+                  });
+                }}
+              >
+                <AtSign size={16} />
+              </button>
+            )}
+            {slashCommands.length > 0 && (
+              <button
+                title={t('chat.composer.slashBtn')}
+                className="chat-icon-btn"
+                onClick={() => {
+                  // 草稿已有内容时，打开帮助供查阅，避免覆盖已输入的正文。
+                  if (text.trim()) {
+                    useCommandUi.getState().open({ kind: 'help' });
+                    return;
+                  }
+                  setText('/');
+                  persistDraft('/');
+                  setSlashQuery('');
+                  setSlashIndex(0);
+                  requestAnimationFrame(() => {
+                    const el = textareaRef.current;
+                    el?.focus();
+                    el?.setSelectionRange(1, 1);
+                  });
+                }}
+              >
+                <Slash size={16} />
+              </button>
+            )}
+          </div>
+          {uploading > 0 ? (
+            <span role="status" className="truncate text-xs text-ink-3">{t('chat.composer.uploadingCount', { count: uploading })}</span>
+          ) : (
+            <span className="chat-send-hint" aria-hidden="true">
+              {alternative
+                ? t('chat.composer.ctrlEnterSend')
+                : t('chat.composer.lineBreak')}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => void doSend()}
+            disabled={!text.trim()}
+            title={t('chat.composer.sendBtn')}
+            aria-label={t('chat.composer.sendBtn')}
+            aria-keyshortcuts={alternative ? 'Control+Enter Meta+Enter' : 'Enter'}
+            className="chat-send"
+          >
+            <ArrowUp size={18} strokeWidth={2.25} />
+          </button>
+        </div>
       </div>
     </div>
     <UploadConfirm caption={text} onSent={clearInput} />

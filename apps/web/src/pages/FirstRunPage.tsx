@@ -2,10 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   BellRing,
-  BrainCircuit,
+  ChevronDown,
+  Focus,
   Check,
   FileUp,
   GitBranch,
+  Inbox,
+  Monitor,
   ListChecks,
   Loader2,
   MessageSquareText,
@@ -110,6 +113,18 @@ function canRetry(result: DesktopDefaultsEffectResult): boolean {
   return result === 'denied' || result === 'unavailable' || result === 'failed';
 }
 
+function SetupItem({ icon: Icon, title, detail }: { icon: typeof Rocket; title: string; detail: string }) {
+  return (
+    <div className="flex items-start gap-3">
+      <Icon size={18} strokeWidth={1.65} className="mt-0.5 shrink-0 text-ink-2" aria-hidden="true" />
+      <div className="min-w-0">
+        <h3 className="text-sm font-medium">{title}</h3>
+        <p className="mt-1 text-xs leading-relaxed text-ink-2">{detail}</p>
+      </div>
+    </div>
+  );
+}
+
 export default function FirstRunPage({
   onContinue,
   onEnterLocal,
@@ -177,12 +192,15 @@ export default function FirstRunPage({
   };
 
   const loadFile = async (file: File | undefined) => {
-    if (!file) return;
+    if (!file || busy) return;
+    setBusy(true);
     setError(null);
     try {
       acceptText(await file.text());
     } catch (err) {
       setError(err instanceof Error ? err.message : t('auth.firstRun.error.readFileFailed'));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -274,7 +292,7 @@ export default function FirstRunPage({
   };
 
   const joinTeam = async () => {
-    if (!config) return;
+    if (!config || busy) return;
     setBusy(true);
     setError(null);
     let phase: 'probe' | 'apply' = 'probe';
@@ -295,260 +313,145 @@ export default function FirstRunPage({
   const summary = config ? configSummary(config, t, tp) : [];
 
   return (
-    <main ref={pageRef} className="h-full overflow-y-auto bg-fill-2 px-3 py-3 sm:px-5 sm:py-6 lg:px-10 lg:py-8">
-      <div className="mx-auto min-h-[calc(100vh-1.5rem)] max-w-[1200px] overflow-hidden rounded-xl border border-line bg-surface-4 shadow-[0_22px_70px_rgba(31,35,41,0.12)] sm:min-h-[calc(100vh-3rem)] sm:rounded-2xl lg:min-h-[calc(100vh-4rem)]">
-        <header className="flex h-[68px] items-center justify-between border-b border-line px-5 sm:px-8">
-          <div className="flex items-center gap-3 text-sm font-semibold text-ink">
-            <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-primary text-xs font-semibold text-white">RX</span>
-            RocketX
-          </div>
-          <div className="flex items-center gap-3 text-xs text-ink-3">
-            <span className="font-medium text-primary">{currentStep} / {totalSteps}</span>
-            <span className="hidden sm:inline">{currentStepLabel}</span>
-            <LanguageSelector variant="compact" />
-          </div>
-        </header>
+    <main ref={pageRef} className="rx-connect rx-setup flex h-full min-h-0 flex-col overflow-y-auto bg-surface-3 text-ink">
+      <header className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
+        <div className="flex items-center gap-2 text-sm font-semibold">
+          <Rocket size={20} strokeWidth={1.65} aria-hidden="true" />
+          RocketX
+        </div>
+        <div className="flex min-w-0 flex-wrap items-center gap-3 text-xs text-ink-2">
+          <span role="status" className="tabular-nums">
+            {currentStep} / {totalSteps}
+            <span className="ml-2 hidden sm:inline">{currentStepLabel}</span>
+          </span>
+          <LanguageSelector variant="compact" />
+        </div>
+      </header>
 
+      <div className="rx-setup-stage" key={step}>
         {step === 'principles' ? (
-          <div className="grid lg:min-h-[calc(100vh-8.25rem)] lg:grid-cols-[1.04fr_0.96fr]">
-            <section className="px-6 py-9 sm:px-10 sm:py-10 lg:px-12 lg:py-8">
-              <div className="inline-flex items-center gap-2 rounded-full bg-primary-light px-3 py-1.5 text-xs font-semibold text-primary">
-                <BrainCircuit size={14} /> {t('auth.firstRun.principles.badge')}
-              </div>
-              <h1 className="mt-4 max-w-[620px] text-3xl leading-[1.16] font-semibold tracking-[-0.035em] text-ink sm:text-4xl xl:text-4xl">
-                {t('auth.firstRun.principles.headlineLine1')}<br className="hidden sm:block" />{t('auth.firstRun.principles.headlineLine2')}
+          <>
+            <section>
+              <h1>
+                {t('auth.firstRun.principles.headlineLine1')}<br />{t('auth.firstRun.principles.headlineLine2')}
               </h1>
-              <p className="mt-4 max-w-[590px] text-sm leading-6 text-ink-3 sm:text-base">
-                {t('auth.firstRun.principles.leadPrefix')}
-                <strong className="font-semibold text-ink">{t('auth.firstRun.principles.leadStrong')}</strong>{t('auth.firstRun.principles.leadSuffix')}
-              </p>
+              <div className="mt-7 space-y-5">
+                <SetupItem icon={Inbox} title={t('auth.firstRun.principles.pillar1Title')} detail={t('auth.firstRun.principles.pillar1Desc')} />
+                <SetupItem icon={ListChecks} title={t('auth.firstRun.principles.pillar2Title')} detail={t('auth.firstRun.principles.pillar2Desc')} />
+                <SetupItem icon={Focus} title={t('auth.firstRun.principles.pillar3Title')} detail={t('auth.firstRun.principles.pillar3Desc')} />
+              </div>
+            </section>
+            <section>
+              <h2>{t('auth.firstRun.principles.flowTitle')}</h2>
+              <div className="mt-5 space-y-4">
+                <SetupItem icon={Monitor} title={t('auth.firstRun.principles.boxWorkbenchTitle')} detail={t('auth.firstRun.principles.boxWorkbenchDesc')} />
+                <SetupItem icon={Sparkles} title={t('auth.firstRun.principles.boxButlerTitle')} detail={t('auth.firstRun.principles.boxButlerDesc')} />
+              </div>
+              <details className="group mt-4 border-y border-line">
+                <summary className="flex cursor-pointer list-none items-center justify-between gap-2 py-3 text-xs text-ink-2 hover:text-ink">
+                  {t('auth.firstRun.principles.flowEyebrow')}
+                  <ChevronDown size={15} className="shrink-0 transition-transform group-open:rotate-180" aria-hidden="true" />
+                </summary>
+                <ol className="list-decimal space-y-2 pb-4 pl-5 text-xs text-ink-2">
+                  {[
+                    [t('auth.firstRun.principles.gtd1Title'), t('auth.firstRun.principles.gtd1Desc')],
+                    [t('auth.firstRun.principles.gtd2Title'), t('auth.firstRun.principles.gtd2Desc')],
+                    [t('auth.firstRun.principles.gtd3Title'), t('auth.firstRun.principles.gtd3Desc')],
+                    [t('auth.firstRun.principles.gtd4Title'), t('auth.firstRun.principles.gtd4Desc')],
+                  ].map(([title, detail]) => (
+                    <li key={title}><strong className="mr-2 font-medium text-ink">{title}</strong>{detail}</li>
+                  ))}
+                </ol>
+              </details>
+              <button onClick={() => openDesktopStep('setup')} className="rx-connect-action mt-5">
+                {showDesktopStep ? t('auth.firstRun.principles.continueDesktop') : t('auth.firstRun.principles.continueSetup')}
+                <ArrowRight size={16} aria-hidden="true" />
+              </button>
+              <div className="mt-2 flex flex-wrap justify-center">
+                <button type="button" onClick={() => openDesktopStep('local')} className="rx-connect-link">
+                  {t('auth.firstRun.useLocally')}
+                </button>
+                <button type="button" onClick={() => openDesktopStep('personal')} className="rx-connect-link">
+                  {t('auth.firstRun.principles.manualLogin')}
+                </button>
+              </div>
+            </section>
+          </>
+        ) : step === 'desktop' ? (
+          <>
+            <section>
+              <h1>{t('auth.firstRun.desktop.headlineLine1')}<br />{t('auth.firstRun.desktop.headlineLine2')}</h1>
+              <div className="mt-7 space-y-5">
+                <SetupItem icon={BellRing} title={t('auth.firstRun.desktop.cardNotifyTitle')} detail={t('auth.firstRun.desktop.cardNotifyDesc')} />
+                <SetupItem icon={Monitor} title={t('auth.firstRun.desktop.cardAutostartTitle')} detail={t('auth.firstRun.desktop.cardAutostartDesc')} />
+              </div>
+              <button disabled={desktopBusy} onClick={() => setStep('principles')} className="rx-connect-link mt-5 -ml-3">
+                {t('auth.firstRun.backToPrinciples')}
+              </button>
+            </section>
 
-              <div className="mt-6 space-y-2">
-                {[
-                  ['1', t('auth.firstRun.principles.pillar1Title'), t('auth.firstRun.principles.pillar1Desc')],
-                  ['2', t('auth.firstRun.principles.pillar2Title'), t('auth.firstRun.principles.pillar2Desc')],
-                  ['3', t('auth.firstRun.principles.pillar3Title'), t('auth.firstRun.principles.pillar3Desc')],
-                ].map(([index, title, description]) => (
-                  <div key={index} className="flex gap-3 rounded-xl border border-line px-4 py-3">
-                    <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-fill-2 text-xs font-semibold text-primary">{index}</span>
-                    <div className="min-w-0 sm:grid sm:flex-1 sm:grid-cols-[132px_1fr] sm:items-center sm:gap-3">
-                      <strong className="block text-sm font-semibold text-ink">{title}</strong>
-                      <p className="mt-1 text-xs leading-5 text-ink-3 sm:mt-0">{description}</p>
-                    </div>
+            <section>
+              <h2>{t('auth.firstRun.desktop.title')}</h2>
+              <p className="mt-2 text-sm leading-relaxed text-ink-2">{t('auth.firstRun.desktop.subtitle')}</p>
+              <div className="mt-4 divide-y divide-line border-y border-line">
+                {([
+                  {
+                    name: 'notifications', checked: notifyChecked, update: setNotifyChecked,
+                    title: t('auth.firstRun.desktop.enableNotify'), hint: t('auth.firstRun.desktop.enableNotifyDesc'),
+                    retry: t('auth.firstRun.desktop.retryNotify'),
+                  },
+                  {
+                    name: 'autostart', checked: autostartChecked, update: setAutostartChecked,
+                    title: t('auth.firstRun.desktop.enableAutostart'), hint: t('auth.firstRun.desktop.enableAutostartDesc'),
+                    retry: t('auth.firstRun.desktop.retryAutostart'),
+                  },
+                ] as const).map(({ name, checked, update, title, hint, retry }) => (
+                  <div key={name} className="py-3">
+                    <label className="flex items-start gap-3">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={desktopApplied || desktopBusy}
+                        onChange={(event) => update(event.target.checked)}
+                        className="mt-1 size-4 shrink-0 accent-ink"
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="flex flex-wrap items-center gap-2">
+                          <strong className="text-sm font-medium">{title}</strong>
+                          {(desktopApplied || desktopBusy) && (
+                            <span role="status" className={`rounded-full px-2 py-0.5 text-xs ${statusTone(desktopResults[name])}`}>
+                              {statusLabel(desktopResults[name], t)}
+                            </span>
+                          )}
+                        </span>
+                        <span className="mt-1 block text-xs text-ink-2">{hint}</span>
+                      </span>
+                    </label>
+                    {desktopApplied && canRetry(desktopResults[name]) && (
+                      <button
+                        onClick={() => void retryDesktopPreference(name)}
+                        disabled={desktopBusy}
+                        className="ml-7 mt-2 text-xs font-medium text-primary hover:underline disabled:opacity-50"
+                      >
+                        {retry}
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>
-
-              <p className="mt-5 border-l-2 border-primary pl-4 text-xs leading-5 text-ink-3 sm:text-sm">
-                <strong className="font-semibold text-ink">{t('auth.firstRun.principles.quoteLine1')}</strong><br />
-                {t('auth.firstRun.principles.quoteLine2')}
+              <p className="mt-4 flex items-start gap-2 text-xs text-ink-2">
+                <ShieldCheck size={15} className="mt-0.5 shrink-0" aria-hidden="true" />
+                {desktopApplied ? t('auth.firstRun.desktop.reviewHint') : t('auth.firstRun.desktop.safetyNote')}
               </p>
-            </section>
-
-            <section className="flex bg-code-bg px-6 py-9 text-code-ink sm:px-10 sm:py-9 lg:items-center lg:px-10 lg:py-6">
-              <div className="w-full">
-                <p className="text-xs font-semibold text-white/80">{t('auth.firstRun.principles.flowEyebrow')}</p>
-                <h2 className="mt-1.5 text-xl leading-snug font-semibold sm:text-2xl">{t('auth.firstRun.principles.flowTitle')}</h2>
-                <div className="mt-3 flex flex-wrap gap-2">
-                  {[t('auth.firstRun.principles.sourceMessages'), t('auth.firstRun.principles.sourceMentions'), t('auth.firstRun.principles.sourceWorkItems'), t('auth.firstRun.principles.sourceCalendar')].map((source) => (
-                    <span key={source} className="rounded-full border border-white/10 bg-white/[0.07] px-2.5 py-1.5 text-xs text-white/60">{source}</span>
-                  ))}
-                </div>
-
-                <div className="mt-2 space-y-1.5">
-                  {[
-                    [t('auth.firstRun.principles.gtd1Mark'), t('auth.firstRun.principles.gtd1Title'), t('auth.firstRun.principles.gtd1Desc'), 'Capture'],
-                    [t('auth.firstRun.principles.gtd2Mark'), t('auth.firstRun.principles.gtd2Title'), t('auth.firstRun.principles.gtd2Desc'), 'Clarify'],
-                    [t('auth.firstRun.principles.gtd3Mark'), t('auth.firstRun.principles.gtd3Title'), t('auth.firstRun.principles.gtd3Desc'), 'Organize'],
-                    [t('auth.firstRun.principles.gtd4Mark'), t('auth.firstRun.principles.gtd4Title'), t('auth.firstRun.principles.gtd4Desc'), 'Engage'],
-                  ].map(([mark, title, description, label], index) => (
-                    <div key={mark} className={`relative grid grid-cols-[36px_1fr_auto] items-center gap-3 rounded-xl border px-3.5 py-2.5 ${index === 3 ? 'border-primary bg-primary/15' : 'border-white/10 bg-white/[0.05]'}`}>
-                      <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-white/[0.07] text-xs font-semibold text-white/80">{mark}</span>
-                      <div className="min-w-0">
-                        <strong className="block text-sm font-medium">{title}</strong>
-                        <span className="block text-xs leading-4 text-white/50">{description}</span>
-                      </div>
-                      <span className="hidden text-xs text-white/80 sm:block">{label}</span>
-                    </div>
-                  ))}
-                </div>
-
-                <div className="mt-2 grid gap-2 sm:grid-cols-2">
-                  <div className="rounded-xl bg-white/[0.07] px-3.5 py-2.5">
-                    <strong className="text-xs font-medium">{t('auth.firstRun.principles.boxWorkbenchTitle')}</strong>
-                    <p className="mt-1 text-xs leading-5 text-white/50">{t('auth.firstRun.principles.boxWorkbenchDesc')}</p>
-                  </div>
-                  <div className="rounded-xl bg-white/[0.07] px-3.5 py-2.5">
-                    <strong className="text-xs font-medium">{t('auth.firstRun.principles.boxButlerTitle')}</strong>
-                    <p className="mt-1 text-xs leading-5 text-white/50">{t('auth.firstRun.principles.boxButlerDesc')}</p>
-                  </div>
-                </div>
-
-                <div className="mt-2.5 rounded-xl bg-primary/20 px-4 py-2.5 text-xs leading-5 text-white/80">
-                  {t('auth.firstRun.principles.butlerNote')}
-                </div>
-                <button
-                  onClick={() => openDesktopStep('setup')}
-                  className="mt-3 flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-primary text-sm font-semibold text-white hover:bg-primary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
-                >
-                  {showDesktopStep ? t('auth.firstRun.principles.continueDesktop') : t('auth.firstRun.principles.continueSetup')} <ArrowRight size={15} />
-                </button>
-                <div className="mt-1.5 flex items-center justify-center gap-4">
-                  <button type="button" onClick={() => openDesktopStep('local')} className="h-8 text-xs font-medium text-white/80 hover:text-white">
-                    {t('auth.firstRun.useLocally')}
-                  </button>
-                  <span className="text-white/25">·</span>
-                  <button type="button" onClick={() => openDesktopStep('personal')} className="h-8 text-xs text-white/50 hover:text-white/75">
-                    {t('auth.firstRun.principles.manualLogin')}
-                  </button>
-                </div>
-                <button type="button" hidden tabIndex={-1}>
-                  {t('auth.firstRun.principles.laterPersonal')}
-                </button>
-              </div>
-            </section>
-          </div>
-        ) : step === 'desktop' ? (
-          <div className="grid lg:min-h-[calc(100vh-8.25rem)] lg:grid-cols-[0.92fr_1.08fr]">
-            <section className="flex flex-col justify-between bg-code-bg px-6 py-9 text-code-ink sm:px-10 lg:px-12 lg:py-12">
-              <div>
-                <p className="text-xs font-semibold text-white/80">{t('auth.firstRun.desktop.eyebrow')}</p>
-                <h1 className="mt-4 text-3xl leading-tight font-semibold tracking-tight">
-                  {t('auth.firstRun.desktop.headlineLine1')}<br />{t('auth.firstRun.desktop.headlineLine2')}
-                </h1>
-                <p className="mt-4 max-w-md text-sm leading-6 text-white/60">
-                  {t('auth.firstRun.desktop.lead')}
-                </p>
-
-                <div className="mt-8 space-y-3">
-                  <div className="rounded-xl border border-white/10 bg-white/[0.05] px-4 py-3.5">
-                    <strong className="text-sm font-medium">{t('auth.firstRun.desktop.cardNotifyTitle')}</strong>
-                    <p className="mt-1 text-xs leading-5 text-white/50">
-                      {t('auth.firstRun.desktop.cardNotifyDesc')}
-                    </p>
-                  </div>
-                  <div className="rounded-xl border border-white/10 bg-white/[0.05] px-4 py-3.5">
-                    <strong className="text-sm font-medium">{t('auth.firstRun.desktop.cardAutostartTitle')}</strong>
-                    <p className="mt-1 text-xs leading-5 text-white/50">
-                      {t('auth.firstRun.desktop.cardAutostartDesc')}
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              <div className="mt-8 border-t border-white/10 pt-5">
-                <div className="flex items-center gap-2 text-xs text-white/50">
-                  <ShieldCheck size={15} className="text-white/80" /> {t('auth.firstRun.desktop.safetyNote')}
-                </div>
-                <button onClick={() => setStep('principles')} className="mt-4 text-xs text-white/50 hover:text-white/75">{t('auth.firstRun.backToPrinciples')}</button>
-              </div>
-            </section>
-
-            <section className="flex flex-col justify-center px-6 py-9 sm:px-10 lg:px-12 lg:py-12">
-              <div className="mb-7 flex items-center gap-2 text-xs text-ink-3">
-                <span className="font-medium text-primary">{t('auth.firstRun.desktop.step1')}</span>
-                <span>·</span>
-                <span>{t('auth.firstRun.desktop.step2')}</span>
-                <span>·</span>
-                <span>{t('auth.firstRun.desktop.step3')}</span>
-              </div>
-
-              <BellRing size={28} className="text-primary" />
-              <h2 className="mt-4 text-xl font-semibold text-ink">{t('auth.firstRun.desktop.title')}</h2>
-              <p className="mt-2 max-w-xl text-sm leading-6 text-ink-3">
-                {t('auth.firstRun.desktop.subtitle')}
-              </p>
-
-              <div className="mt-6 space-y-3">
-                <label className="flex items-start gap-3 rounded-xl border border-line px-4 py-3.5">
-                  <input
-                    type="checkbox"
-                    checked={notifyChecked}
-                    disabled={desktopApplied || desktopBusy}
-                    onChange={(event) => setNotifyChecked(event.target.checked)}
-                    className="mt-0.5 h-4 w-4 rounded border-line text-primary focus:ring-primary-light disabled:cursor-not-allowed"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <strong className="text-sm font-medium text-ink">{t('auth.firstRun.desktop.enableNotify')}</strong>
-                      {(desktopApplied || desktopBusy) && (
-                        <span className={`rounded-full px-2 py-0.5 text-xs ${statusTone(desktopResults.notifications)}`}>
-                          {statusLabel(desktopResults.notifications, t)}
-                        </span>
-                      )}
-                    </div>
-                    <p className="mt-1 text-xs leading-5 text-ink-3">
-                      {t('auth.firstRun.desktop.enableNotifyDesc')}
-                    </p>
-                    {desktopApplied && canRetry(desktopResults.notifications) && (
-                      <button
-                        onClick={(event) => {
-                          event.preventDefault();
-                          void retryDesktopPreference('notifications');
-                        }}
-                        disabled={desktopBusy}
-                        className="mt-2 text-xs font-medium text-primary hover:underline disabled:cursor-not-allowed disabled:no-underline disabled:opacity-50"
-                      >
-                        {t('auth.firstRun.desktop.retryNotify')}
-                      </button>
-                    )}
-                  </div>
-                </label>
-
-                <label className="flex items-start gap-3 rounded-xl border border-line px-4 py-3.5">
-                  <input
-                    type="checkbox"
-                    checked={autostartChecked}
-                    disabled={desktopApplied || desktopBusy}
-                    onChange={(event) => setAutostartChecked(event.target.checked)}
-                    className="mt-0.5 h-4 w-4 rounded border-line text-primary focus:ring-primary-light disabled:cursor-not-allowed"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <strong className="text-sm font-medium text-ink">{t('auth.firstRun.desktop.enableAutostart')}</strong>
-                      {(desktopApplied || desktopBusy) && (
-                        <span className={`rounded-full px-2 py-0.5 text-xs ${statusTone(desktopResults.autostart)}`}>
-                          {statusLabel(desktopResults.autostart, t)}
-                        </span>
-                      )}
-                    </div>
-                    <p className="mt-1 text-xs leading-5 text-ink-3">
-                      {t('auth.firstRun.desktop.enableAutostartDesc')}
-                    </p>
-                    {desktopApplied && canRetry(desktopResults.autostart) && (
-                      <button
-                        onClick={(event) => {
-                          event.preventDefault();
-                          void retryDesktopPreference('autostart');
-                        }}
-                        disabled={desktopBusy}
-                        className="mt-2 text-xs font-medium text-primary hover:underline disabled:cursor-not-allowed disabled:no-underline disabled:opacity-50"
-                      >
-                        {t('auth.firstRun.desktop.retryAutostart')}
-                      </button>
-                    )}
-                  </div>
-                </label>
-              </div>
-
-              <div className="mt-6 rounded-xl bg-fill-1 px-4 py-3 text-xs leading-5 text-ink-3">
-                {t('auth.firstRun.desktop.reviewHint')}
-              </div>
-
               {desktopSaveFailed && (
-                <div role="alert" className="mt-3 rounded-xl bg-danger/10 px-4 py-3 text-xs leading-5 text-danger">
+                <div role="alert" className="mt-3 text-xs text-danger">
                   {t('auth.firstRun.desktop.saveFailed')}
                   <button onClick={retryDesktopResultSave} className="ml-1 font-medium underline">{t('auth.firstRun.desktop.retrySave')}</button>
                 </div>
               )}
-
               {!desktopApplied ? (
-                <button
-                  onClick={() => void applyDesktopPreferences()}
-                  disabled={desktopBusy}
-                  className="mt-6 flex h-10 w-full items-center justify-center gap-2 rounded-md bg-primary text-sm font-medium text-white hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {desktopBusy ? <Loader2 size={14} className="animate-spin" /> : <Rocket size={14} />}
+                <button onClick={() => void applyDesktopPreferences()} disabled={desktopBusy} className="rx-connect-action mt-5">
+                  {desktopBusy && <Loader2 size={15} className="animate-spin" aria-hidden="true" />}
                   {desktopBusy ? t('auth.firstRun.desktop.applying') : t('auth.firstRun.desktop.applyAndContinue')}
                 </button>
               ) : (
@@ -559,100 +462,68 @@ export default function FirstRunPage({
                     else continuePersonal();
                   }}
                   disabled={desktopBusy}
-                  className="mt-6 flex h-10 w-full items-center justify-center gap-2 rounded-md bg-primary text-sm font-medium text-white hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
+                  className="rx-connect-action mt-5"
                 >
                   {desktopExitTarget === 'setup' ? t('auth.firstRun.desktop.nextSetup') : desktopExitTarget === 'local' ? t('auth.firstRun.desktop.nextLocal') : t('auth.firstRun.desktop.nextPersonal')}
-                  <ArrowRight size={14} />
+                  <ArrowRight size={16} aria-hidden="true" />
                 </button>
               )}
             </section>
-          </div>
+          </>
         ) : (
-          <div className="grid lg:min-h-[calc(100vh-8.25rem)] lg:grid-cols-[0.88fr_1.12fr]">
-            <section className="flex flex-col justify-between bg-code-bg px-6 py-9 text-code-ink sm:px-10 lg:px-12 lg:py-12">
-              <div>
-                <p className="text-xs font-semibold text-white/80">{t('auth.firstRun.setup.eyebrow')}</p>
-                <h1 className="mt-4 text-3xl leading-tight font-semibold tracking-tight">
-                  {t('auth.firstRun.setup.headlineLine1')}<br />{t('auth.firstRun.setup.headlineLine2')}<br />{t('auth.firstRun.setup.headlineLine3')}
-                </h1>
-                <p className="mt-4 max-w-md text-sm leading-6 text-white/60">
-                  {t('auth.firstRun.setup.lead')}
-                </p>
-
-                <div className="mt-8 space-y-3">
-                  <div className="flex gap-3 rounded-xl border border-white/10 bg-white/[0.05] px-4 py-3.5">
-                    <MessageSquareText className="mt-0.5 shrink-0 text-white/80" size={18} />
-                    <div><strong className="text-sm font-medium">{t('auth.firstRun.setup.roleMessagesTitle')}</strong><p className="mt-1 text-xs leading-5 text-white/50">{t('auth.firstRun.setup.roleMessagesDesc')}</p></div>
-                  </div>
-                  <div className="flex gap-3 rounded-xl border border-white/10 bg-white/[0.05] px-4 py-3.5">
-                    <ListChecks className="mt-0.5 shrink-0 text-white/80" size={18} />
-                    <div><strong className="text-sm font-medium">{t('auth.firstRun.setup.roleWorkbenchTitle')}</strong><p className="mt-1 text-xs leading-5 text-white/50">{t('auth.firstRun.setup.roleWorkbenchDesc')}</p></div>
-                  </div>
-                  <div className="flex gap-3 rounded-xl border border-primary/60 bg-primary/15 px-4 py-3.5">
-                    <Sparkles className="mt-0.5 shrink-0 text-white/80" size={18} />
-                    <div><strong className="text-sm font-medium">{t('auth.firstRun.setup.roleButlerTitle')}</strong><p className="mt-1 text-xs leading-5 text-white/50">{t('auth.firstRun.setup.roleButlerDesc')}</p></div>
-                  </div>
-                </div>
+          <>
+            <section>
+              <h1>
+                {t('auth.firstRun.setup.headlineLine1')}<br />{t('auth.firstRun.setup.headlineLine2')}<br />{t('auth.firstRun.setup.headlineLine3')}
+              </h1>
+              <div className="mt-7 space-y-5">
+                <SetupItem icon={MessageSquareText} title={t('auth.firstRun.setup.roleMessagesTitle')} detail={t('auth.firstRun.setup.roleMessagesDesc')} />
+                <SetupItem icon={ListChecks} title={t('auth.firstRun.setup.roleWorkbenchTitle')} detail={t('auth.firstRun.setup.roleWorkbenchDesc')} />
+                <SetupItem icon={Sparkles} title={t('auth.firstRun.setup.roleButlerTitle')} detail={t('auth.firstRun.setup.roleButlerDesc')} />
               </div>
-
-              <div className="mt-8 border-t border-white/10 pt-5">
-                <div className="flex items-center gap-2 text-xs text-white/50">
-                  <ShieldCheck size={15} className="text-white/80" /> {t('auth.firstRun.setup.safetyNote')}
-                </div>
-                <button onClick={() => setStep(showDesktopStep ? 'desktop' : 'principles')} className="mt-4 text-xs text-white/50 hover:text-white/75">
-                  {showDesktopStep ? t('auth.firstRun.setup.backToDesktop') : t('auth.firstRun.backToPrinciples')}
-                </button>
-              </div>
+              <button
+                disabled={busy}
+                onClick={() => setStep(showDesktopStep ? 'desktop' : 'principles')}
+                className="rx-connect-link mt-5 -ml-3"
+              >
+                {showDesktopStep ? t('auth.firstRun.setup.backToDesktop') : t('auth.firstRun.backToPrinciples')}
+              </button>
             </section>
-
-            <section className="flex flex-col justify-center px-6 py-9 sm:px-10 lg:px-12 lg:py-12">
-              <div className="mb-7 flex items-center gap-2 text-xs text-ink-3">
-                <span className="font-medium text-primary">{t('auth.firstRun.setup.step1')}</span>
-                <span>·</span>
-                <span>{t('auth.firstRun.setup.step2')}</span>
-                <span>·</span>
-                <span>{t('auth.firstRun.setup.step3')}</span>
-              </div>
-
+            <section>
               {!config ? (
                 <>
-                  <GitBranch size={28} className="text-primary" />
-                  <h2 className="mt-4 text-xl font-semibold text-ink">{t('auth.firstRun.setup.joinTeamTitle')}</h2>
-                  <p className="mt-2 max-w-xl text-sm leading-6 text-ink-3">
-                    {t('auth.firstRun.setup.joinTeamDesc')}
-                    {null}
-                  </p>
+                  <h2>{t('auth.firstRun.setup.joinTeamTitle')}</h2>
+                  <p className="mt-2 text-sm leading-relaxed text-ink-2">{t('auth.firstRun.setup.joinTeamDesc')}</p>
+                  <form onSubmit={(event) => { event.preventDefault(); void loadUrl(); }}>
+                    <label className="mt-5 block">
+                      <span className="rx-connect-label">
+                        <GitBranch size={14} className="mr-1 inline" aria-hidden="true" />
+                        {t('auth.firstRun.setup.configUrlLabel')}
+                      </span>
+                      <input
+                        value={url}
+                        disabled={busy}
+                        onChange={(event) => {
+                          setUrl(event.target.value);
+                          setError(null);
+                        }}
+                        placeholder="https://git.example.com/team/config/raw/rcx.workspace.json"
+                        autoFocus
+                        spellCheck={false}
+                        autoCapitalize="none"
+                        className="rx-connect-input"
+                      />
+                    </label>
+                    {error && <p role="alert" className="mt-3 text-sm text-danger">{error}</p>}
+                    <button type="submit" disabled={!url.trim() || busy} className="rx-connect-action mt-4">
+                      {busy ? t('auth.firstRun.setup.loadingConfig') : t('auth.firstRun.setup.loadConfig')}
+                      {busy ? <Loader2 size={15} className="animate-spin" /> : <ArrowRight size={16} />}
+                    </button>
+                  </form>
 
-                  <label className="mt-6 block">
-                    <span className="mb-1.5 block text-sm text-ink-2">{t('auth.firstRun.setup.configUrlLabel')}</span>
-                    <input
-                      value={url}
-                      onChange={(event) => {
-                        setUrl(event.target.value);
-                        setError(null);
-                      }}
-                      placeholder="https://git.example.com/team/config/raw/rcx.workspace.json"
-                      autoFocus
-                      className="h-10 w-full rounded-md border border-line px-3 text-sm outline-none transition focus:border-primary focus:ring-2 focus:ring-primary-light"
-                    />
-                  </label>
-
-                  {error && <div className="mt-3 rounded-lg bg-danger/10 px-3 py-2.5 text-sm leading-5 text-danger">{error}</div>}
-
-                  <button
-                    onClick={() => void loadUrl()}
-                    disabled={!url.trim() || busy}
-                    className="mt-5 flex h-10 w-full items-center justify-center gap-2 rounded-md bg-primary text-sm font-medium text-white hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {busy ? <Loader2 size={14} className="animate-spin" /> : <ArrowRight size={14} />}
-                    {busy ? t('auth.firstRun.setup.loadingConfig') : t('auth.firstRun.setup.loadConfig')}
-                  </button>
-
-                  <button
-                    onClick={() => fileRef.current?.click()}
-                    className="mt-2 flex h-9 w-full items-center justify-center gap-2 text-sm text-ink-3 hover:text-primary"
-                  >
-                    <FileUp size={14} /> {t('auth.firstRun.setup.pickLocalFile')}
+                  <button disabled={busy} onClick={() => fileRef.current?.click()} className="rx-connect-link mt-2 w-full">
+                    <FileUp size={15} aria-hidden="true" />
+                    {t('auth.firstRun.setup.pickLocalFile')}
                   </button>
                   <input
                     ref={fileRef}
@@ -664,58 +535,46 @@ export default function FirstRunPage({
                       event.target.value = '';
                     }}
                   />
-
-                  <div className="mt-7 border-t border-line pt-5 text-center text-xs text-ink-3">
-                    {t('auth.firstRun.setup.noConfig')}{' '}
-                    <button type="button" onClick={continuePersonal} className="text-primary hover:underline">{t('auth.firstRun.setup.manualConnect')}</button>
-                    {' · '}
-                    <button type="button" onClick={continueLocal} className="font-medium text-primary hover:underline">{t('auth.firstRun.useLocally')}</button>
+                  <div className="mt-4 border-t border-line pt-4 text-center text-xs text-ink-2">
+                    <p>{t('auth.firstRun.setup.noConfig')}</p>
+                    <button type="button" disabled={busy} onClick={continuePersonal} className="rx-connect-link">{t('auth.firstRun.setup.manualConnect')}</button>
+                    <button type="button" disabled={busy} onClick={continueLocal} className="rx-connect-link">{t('auth.firstRun.useLocally')}</button>
                   </div>
                 </>
               ) : (
                 <>
-                  <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-success/15 text-success">
-                    <Check size={22} />
-                  </div>
-                  <h2 className="mt-4 text-xl font-semibold text-ink">{t('auth.firstRun.setup.joinNamedWorkspace', { name: config.name || t('auth.workspace.defaultTitle') })}</h2>
-                  <p className="mt-2 max-w-xl text-sm leading-6 text-ink-3">
-                    {t('auth.firstRun.setup.applyHint')}
-                    {null}
-                  </p>
-
-                  <div className="mt-5 divide-y divide-line rounded-lg border border-line">
+                  <h2>{t('auth.firstRun.setup.joinNamedWorkspace', { name: config.name || t('auth.workspace.defaultTitle') })}</h2>
+                  <p className="mt-2 text-sm leading-relaxed text-ink-2">{t('auth.firstRun.setup.applyHint')}</p>
+                  <dl className="mt-4 divide-y divide-line border-y border-line">
                     {summary.map((item) => (
-                      <div key={item.label} className="flex gap-3 px-3 py-2.5 text-xs">
-                        <Check size={14} className="mt-0.5 shrink-0 text-success" />
-                        <span className="w-20 shrink-0 text-ink-3">{item.label}</span>
-                        <span className="min-w-0 flex-1 truncate text-ink-2" title={item.value}>{item.value}</span>
+                      <div key={item.label} className="flex gap-3 py-3 text-xs">
+                        <dt className="flex w-28 shrink-0 items-start gap-2 text-ink-2">
+                          <Check size={14} className="mt-0.5 shrink-0 text-success" aria-hidden="true" />
+                          {item.label}
+                        </dt>
+                        <dd className="min-w-0 flex-1 select-text">{item.value}</dd>
                       </div>
                     ))}
-                  </div>
-
-                  {error && <div className="mt-3 rounded-lg bg-danger/10 px-3 py-2.5 text-sm leading-5 text-danger">{error}</div>}
-
-                  <button
-                    onClick={() => void joinTeam()}
-                    disabled={busy}
-                    className="mt-6 flex h-10 w-full items-center justify-center gap-2 rounded-md bg-primary text-sm font-medium text-white hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {busy ? <Loader2 size={14} className="animate-spin" /> : <ArrowRight size={14} />}
+                  </dl>
+                  {error && <p role="alert" className="mt-3 text-sm text-danger">{error}</p>}
+                  <button onClick={() => void joinTeam()} disabled={busy} className="rx-connect-action mt-5">
                     {busy ? t('auth.firstRun.setup.verifyingRocketChat') : t('auth.firstRun.setup.confirmAndContinue')}
+                    {busy ? <Loader2 size={15} className="animate-spin" /> : <ArrowRight size={16} />}
                   </button>
                   <button
+                    disabled={busy}
                     onClick={() => {
                       setConfig(null);
                       setError(null);
                     }}
-                    className="mt-2 h-9 text-sm text-ink-3 hover:text-primary"
+                    className="rx-connect-link mt-2 w-full"
                   >
                     {t('auth.firstRun.setup.changeUrl')}
                   </button>
                 </>
               )}
             </section>
-          </div>
+          </>
         )}
       </div>
     </main>

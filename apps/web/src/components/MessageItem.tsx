@@ -1105,6 +1105,7 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
   // 悬浮操作栏延迟出现：鼠标停留一段时间才显示，避免划过消息就闪一排按钮
   // （issue #18.4，默认 3 秒，设置里可调）。离开立即收起。
   const hoverDelayMs = useUiPrefs((s) => s.hoverDelayMs);
+  const [keyboardActions, setKeyboardActions] = useState(false);
   const [hoverActions, setHoverActions] = useState(false);
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const onBarEnter = () => {
@@ -1460,13 +1461,28 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
     setMenu({ x: e.clientX, y: e.clientY });
   };
 
-  const hoverBtn =
-    'flex h-7 w-7 items-center justify-center rounded text-ink-2 transition hover:bg-fill-hover hover:text-ink';
+  const hoverBtn = 'chat-icon-btn';
+  const canOpenActions = !selectMode && !editing && !message.pending && !message.failed;
 
   return (
     <div
       ref={rootRef}
       data-message-id={message._id}
+      data-chat-message={canOpenActions && !inThread ? '' : undefined}
+      tabIndex={canOpenActions && !inThread ? -1 : undefined}
+      onFocus={(event) => {
+        if (event.target === event.currentTarget && event.target.matches(':focus-visible')) setKeyboardActions(true);
+      }}
+      onBlur={(event) => {
+        if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setKeyboardActions(false);
+      }}
+      onKeyDown={(event) => {
+        if (event.target !== event.currentTarget || !canOpenActions || event.nativeEvent.isComposing) return;
+        if (event.key !== 'Enter' && event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
+        event.preventDefault();
+        const bounds = event.currentTarget.getBoundingClientRect();
+        setMenu({ x: visuallyMine ? bounds.right - 180 : bounds.left + 8, y: bounds.top + 22 });
+      }}
       onContextMenu={onContextMenu}
       onMouseEnter={onBarEnter}
       onMouseLeave={onBarLeave}
@@ -1499,7 +1515,7 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
       )}
       {/* 头像列：分组消息用占位保持对齐；点击弹个人卡片。多选态下整条只响应「选中」 */}
       {showAvatars && (
-        <div className={`w-9 shrink-0 ${selectMode ? 'pointer-events-none' : ''}`}>
+        <div className={`w-8 shrink-0 ${selectMode ? 'pointer-events-none' : ''}`}>
           {!visuallyGrouped && (
             hostedAgentAnswer ? (
               <span
@@ -1525,7 +1541,7 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
                 <Avatar
                   name={displayName}
                   username={message.u.username}
-                  size={36}
+                  size={30}
                   status={mine ? undefined : senderStatus}
                 />
               </button>
@@ -1538,7 +1554,7 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
         className={`flex min-w-0 flex-col ${
           hostedAgentAnswer
             ? 'rocketx-agent-answer flex-1 items-stretch'
-            : `${richMarkdown ? 'w-full' : 'max-w-[68%]'} ${visuallyMine ? 'items-end' : 'items-start'}`
+            : `${richMarkdown || !visuallyMine ? 'w-full' : 'max-w-[76%]'} ${visuallyMine ? 'items-end' : 'items-start'}`
         } ${
           selectMode ? 'pointer-events-none' : ''
         }`}
@@ -1553,34 +1569,34 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
                 )}
               </>
             ) : (
-              <span className="text-xs text-ink-2">{mine ? '' : displayName}</span>
+              <span className="text-xs font-medium text-ink">{mine ? '' : displayName}</span>
             )}
             <span className="text-xs text-ink-3">{time}</span>
           </div>
         )}
 
-        <div className={`relative flex items-end gap-2 ${hostedAgentAnswer || richMarkdown ? 'w-full' : ''} ${
+        <div className={`relative flex min-w-0 max-w-full items-end gap-2 ${hostedAgentAnswer || richMarkdown ? 'w-full' : ''} ${
           visuallyMine ? 'flex-row-reverse' : ''
         }`}>
           {/* 悬浮操作栏：整体浮在气泡上方（bottom-full = 底边贴气泡顶边），不再盖住本条
               第一行文字（issue #6）。停留 HOVER_DELAY_MS 才出现（issue #18.4）；
               表情面板/菜单打开时保持显示，免得选到一半栏没了。 */}
-          {!selectMode &&
-            !editing &&
-            !message.pending &&
-            !message.failed &&
-            (hoverActions || !!picker || !!menu) && (
+          {canOpenActions && (hoverActions || keyboardActions || !!picker || !!menu) && (
             <div
               className={`absolute bottom-full z-10 mb-0.5 flex ${
                 visuallyMine ? 'right-0' : 'left-0'
               }`}
             >
-              <div className="relative flex items-center gap-0.5 rounded-lg bg-surface-4 shadow-raise p-0.5 shadow-[0_2px_8px_rgba(31,35,41,0.1)]">
+              <div
+                role="group"
+                aria-label={t('chat.message.actions')}
+                className="chat-message-actions relative flex items-center rounded-xl border border-line bg-panel p-1 shadow-card"
+              >
                 {QUICK_EMOJIS.map((e) => (
                   <button
                     key={e.code}
                     title={`:${e.code}:`}
-                    className="flex h-7 w-7 items-center justify-center rounded text-base transition hover:bg-fill-hover"
+                    className="chat-icon-btn text-base"
                     onClick={() => void toggleReaction(message._id, `:${e.code}:`)}
                   >
                     {e.char}
@@ -1656,9 +1672,11 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
                 <button
                   title={t('chat.area.more')}
                   className={hoverBtn}
+                  aria-expanded={!!menu}
+                  onMouseDown={(event) => { if (menu) event.stopPropagation(); }}
                   onClick={(e) => {
-                    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-                    setMenu({ x: rect.left, y: rect.bottom + 4 });
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    setMenu(menu ? null : { x: rect.left, y: rect.bottom + 4 });
                   }}
                 >
                   {copied ? <Check size={14} className="text-success" /> : <MoreHorizontal size={14} />}
@@ -1674,10 +1692,10 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
             className={`min-w-0 text-sm leading-relaxed break-words ${
               hostedAgentAnswer
                 ? 'rocketx-agent-answer-body w-full'
-                  : `whitespace-pre-wrap ${richMarkdown ? 'w-full px-3 py-2 text-ink' : ''} ${
+                  : `whitespace-pre-wrap ${richMarkdown ? 'w-full text-ink' : ''} ${
                     bareMedia || rocketXSticker || richMarkdown
                       ? ''
-                      : `rounded-lg px-3 py-2 ${mine ? 'bg-bubble-mine text-ink' : 'bg-bubble-other text-ink'}`
+                      : mine ? 'rounded-[18px] bg-bubble-mine px-3.5 py-2 text-ink' : 'text-ink'
                   }`
             }`}
           >
@@ -1829,7 +1847,7 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
             )}
           </div>
           {visuallyGrouped && (
-            <span className="pb-0.5 text-xs text-ink-3 opacity-0 transition group-hover:opacity-100">
+            <span className="pb-0.5 text-xs text-ink-3 opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100">
               {time}
             </span>
           )}
@@ -1922,8 +1940,6 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
         {pollInfo ? null : <Reactions message={message} />}
       </div>
 
-      {/* 右侧留白，让长消息不顶满 */}
-      <div className="w-10 shrink-0" />
 
       {picker && (
         <EmojiPicker

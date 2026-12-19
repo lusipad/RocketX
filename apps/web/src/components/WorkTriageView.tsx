@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Clock,
@@ -8,6 +8,7 @@ import {
   GitPullRequest,
   History,
   Inbox,
+  LoaderCircle,
   Plus,
   RefreshCw,
   Sparkles,
@@ -32,6 +33,7 @@ import type { RemoteRadarSummary } from '../lib/workRemoteRadar';
 import type { NativeWorkCard, NativeWorkSessionRecord } from '../platform/desktopCommands';
 import { useButlerMemory } from '../stores/butlerMemory';
 import { toast } from '../stores/toast';
+import { WorkFilterTrack } from './WorkBoardToolbar';
 
 export type TriageFilterKey = 'pending' | 'merge' | 'actionable' | 'ignore';
 
@@ -57,6 +59,7 @@ export default function WorkTriageView({
   onPreviewSession,
 }: WorkTriageViewProps) {
   const { t } = useI18n();
+  const results = useRef<HTMLDivElement>(null);
   const [filter, setFilter] = useState<TriageFilterKey>('pending');
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const butlerMemories = useButlerMemory((s) => s.memories);
@@ -158,11 +161,11 @@ export default function WorkTriageView({
   return (
     <section
       aria-label={t('agent.workPanel.triage.regionAria')}
-      className="flex min-h-0 flex-1 flex-col overflow-hidden"
+      className="work-triage flex min-h-0 flex-1 flex-col overflow-hidden"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-surface-2/60 px-5 py-2.5 text-xs lg:px-6">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-line-soft bg-surface-3 px-2.5 py-0.5 text-2xs font-medium text-ink-2">
+      <div className="work-triage-connections flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+          <span className="inline-flex items-center gap-1.5 py-1 text-xs text-ink-2">
             <span
               className={`h-1.5 w-1.5 rounded-full ${
                 remoteSummary.adoConnected ? 'bg-emerald-500' : 'bg-ink-4'
@@ -172,7 +175,7 @@ export default function WorkTriageView({
               ? t('agent.workPanel.remote.adoConnected')
               : t('agent.workPanel.remote.adoUnconfigured')}
           </span>
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-line-soft bg-surface-3 px-2.5 py-0.5 text-2xs font-medium text-ink-2">
+          <span className="inline-flex items-center gap-1.5 py-1 text-xs text-ink-2">
             <span
               className={`h-1.5 w-1.5 rounded-full ${
                 remoteSummary.githubConnected ? 'bg-emerald-500' : 'bg-ink-4'
@@ -224,7 +227,7 @@ export default function WorkTriageView({
             <button
               type="button"
               onClick={handleBulkClearIgnored}
-              className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-surface-3 px-2.5 text-xs text-ink-2 transition hover:bg-fill-hover hover:text-ink"
+              className="work-first-secondary-button"
             >
               <Trash2 size={12} aria-hidden="true" />
               <span>{t('agent.workPanel.triage.clearSuggestedBtn', { count: counts.ignore })}</span>
@@ -234,7 +237,7 @@ export default function WorkTriageView({
             type="button"
             disabled={busy}
             onClick={onRefresh}
-            className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-surface-3 px-2.5 text-xs text-ink-2 transition hover:bg-fill-hover hover:text-ink disabled:opacity-50"
+            className="work-first-secondary-button disabled:opacity-50"
           >
             <RefreshCw size={12} className={busy ? 'animate-spin' : ''} aria-hidden="true" />
             <span>{t('agent.workPanel.syncNowBtn')}</span>
@@ -243,44 +246,22 @@ export default function WorkTriageView({
       </div>
 
       <div className="work-first-toolbar">
-        <nav
-          aria-label={t('agent.workPanel.triage.filterAria')}
-          className="work-first-filter-track flex flex-wrap items-center gap-0.5"
-        >
-          {(
-            [
-              { key: 'pending', label: t('agent.workPanel.triage.filterAll'), count: counts.pending },
-              { key: 'merge', label: t('agent.workPanel.triage.filterMerge'), count: counts.merge },
-              {
-                key: 'actionable',
-                label: t('agent.workPanel.triage.filterActionable'),
-                count: counts.actionable,
-              },
-              {
-                key: 'ignore',
-                label: t('agent.workPanel.triage.filterIgnore'),
-                count: counts.ignore,
-              },
-            ] as const
-          ).map((tab) => (
-            <button
-              key={tab.key}
-              type="button"
-              aria-pressed={filter === tab.key}
-              onClick={() => setFilter(tab.key)}
-              className="work-first-filter"
-            >
-              {tab.label}
-              {tab.count > 0 ? <span className="work-first-filter-count">{tab.count}</span> : null}
-            </button>
-          ))}
-        </nav>
-        <p className="hidden text-xs text-ink-3 md:block">
+        <WorkFilterTrack<TriageFilterKey>
+          label={t('agent.workPanel.triage.filterAria')} selected={filter}
+          onSelect={value => { setFilter(value); if (results.current) results.current.scrollTop = 0; }}
+          items={[
+            { key: 'pending', label: t('agent.workPanel.triage.filterAll'), count: counts.pending },
+            { key: 'merge', label: t('agent.workPanel.triage.filterMerge'), count: counts.merge },
+            { key: 'actionable', label: t('agent.workPanel.triage.filterActionable'), count: counts.actionable },
+            { key: 'ignore', label: t('agent.workPanel.triage.filterIgnore'), count: counts.ignore },
+          ]}
+        />
+        <p className="work-triage-hint text-xs text-ink-3">
           {t('agent.workPanel.triage.subtitleHint')}
         </p>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-6 lg:px-6">
+      <div ref={results} className="work-triage-items min-h-0 flex-1 overflow-y-auto pb-6">
         {visibleItems.length === 0 ? (
           <div className="work-first-empty py-14">
             <Inbox size={28} className="text-ink-3" aria-hidden="true" />
@@ -295,11 +276,11 @@ export default function WorkTriageView({
               {t('agent.workPanel.triage.emptyDesc')}
             </p>
             {filter === 'pending' && counts.ignore > 0 && (
-              <div className="mt-2 flex items-center gap-2">
+              <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
                 <button
                   type="button"
                   onClick={handleBulkClearIgnored}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-3 text-xs font-medium text-white transition hover:bg-primary-hover"
+                  className="work-first-secondary-button"
                 >
                   <Trash2 size={13} aria-hidden="true" />
                   <span>{t('agent.workPanel.triage.clearSuggestedBtn', { count: counts.ignore })}</span>
@@ -307,7 +288,7 @@ export default function WorkTriageView({
                 <button
                   type="button"
                   onClick={() => setFilter('ignore')}
-                  className="inline-flex h-8 items-center rounded-lg border border-line bg-surface-3 px-3 text-xs text-ink-2 hover:bg-fill-hover hover:text-ink"
+                  className="work-first-primary-button"
                 >
                   {t('agent.workPanel.triage.filterIgnore')}
                 </button>
@@ -315,7 +296,7 @@ export default function WorkTriageView({
             )}
           </div>
         ) : (
-          <div role="list" className="space-y-2.5">
+          <div role="list">
             {visibleItems.map((item) => {
               const rowBusy = busyKey === item.key;
               const isIgnore = item.recommendation === 'ignore_resolved';
@@ -341,14 +322,14 @@ export default function WorkTriageView({
                   key={item.key}
                   role="listitem"
                   data-triage-key={item.key}
-                  className={`rounded-xl border border-line bg-surface-2 p-3.5 transition ${
-                    isIgnore ? 'opacity-80' : ''
-                  }`}
+                  aria-busy={rowBusy}
+                  className="work-triage-row"
                 >
-                  <div className="flex flex-col gap-2.5 xl:flex-row xl:items-center xl:justify-between">
+                  <div className="work-triage-content">
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                        <span className="rounded-full bg-surface-4 px-2 py-0.5 text-2xs font-semibold text-ink-2">
+                        {rowBusy && <LoaderCircle size={14} aria-label={t('common.loading')} className="animate-spin motion-reduce:animate-none" />}
+                        <span className="font-medium text-ink-2">
                           {item.sourceBadge}
                         </span>
                         {item.displayRef && (
@@ -372,11 +353,13 @@ export default function WorkTriageView({
                         {item.webUrl && (
                           <a
                             href={item.webUrl}
+                            aria-label={t('agent.bots.upNext.openLinkAria', { title: item.title })}
+                            title={t('agent.artifact.openInBrowser')}
                             target="_blank"
                             rel="noreferrer"
-                            className="inline-flex items-center gap-0.5 text-primary hover:underline"
+                            className="inline-flex h-6 w-6 items-center justify-center rounded-md text-ink-3 hover:bg-fill-active hover:text-ink"
                           >
-                            <ExternalLink size={11} aria-hidden="true" />
+                            <ExternalLink size={14} aria-hidden="true" />
                           </a>
                         )}
                       </div>
@@ -393,25 +376,26 @@ export default function WorkTriageView({
                       ))}
                     </div>
 
-                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    <div className="work-triage-actions flex flex-wrap items-center gap-1.5">
                       {isIgnore ? (
                         <>
                           <button
                             type="button"
+                            disabled={rowBusy}
                             onClick={() => handleDecline(item)}
                             aria-label={t('agent.workPanel.triage.declineAria', {
                               title: item.title,
                             })}
-                            className="inline-flex h-7 items-center gap-1 rounded-lg bg-surface-4 px-2.5 text-xs font-medium text-ink transition hover:bg-fill-hover"
+                            className="work-first-view-button"
                           >
                             <X size={12} aria-hidden="true" />
                             <span>{t('agent.workPanel.triage.confirmIgnoreBtn')}</span>
                           </button>
                           <button
                             type="button"
-                            disabled={rowBusy}
+                            disabled={busyKey !== null}
                             onClick={() => void handleAccept(item)}
-                            className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-surface-3 px-2.5 text-xs text-ink-2 transition hover:bg-fill-hover hover:text-ink disabled:opacity-50"
+                            className="work-first-secondary-button disabled:opacity-50"
                           >
                             <CheckCircle2 size={12} aria-hidden="true" />
                             <span>{t('agent.workPanel.triage.acceptBtn')}</span>
@@ -421,9 +405,9 @@ export default function WorkTriageView({
                         <>
                           <button
                             type="button"
-                            disabled={rowBusy}
+                            disabled={busyKey !== null}
                             onClick={() => void handleMerge(item, item.suggestedCardId!)}
-                            className="inline-flex h-7 items-center gap-1 rounded-lg bg-primary px-2.5 text-xs font-medium text-white transition hover:bg-primary-hover disabled:opacity-50"
+                            className="work-first-primary-button"
                           >
                             <GitMerge size={12} aria-hidden="true" />
                             <span className="max-w-[200px] truncate">
@@ -434,9 +418,9 @@ export default function WorkTriageView({
                           </button>
                           <button
                             type="button"
-                            disabled={rowBusy}
+                            disabled={busyKey !== null}
                             onClick={() => void handleAccept(item)}
-                            className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-surface-3 px-2.5 text-xs text-ink-2 transition hover:bg-fill-hover hover:text-ink disabled:opacity-50"
+                            className="work-first-secondary-button disabled:opacity-50"
                           >
                             <Plus size={12} aria-hidden="true" />
                             <span>{t('agent.workPanel.triage.acceptSeparateBtn')}</span>
@@ -446,9 +430,9 @@ export default function WorkTriageView({
                         <>
                           <button
                             type="button"
-                            disabled={rowBusy}
+                            disabled={busyKey !== null}
                             onClick={() => void handleAccept(item)}
-                            className="inline-flex h-7 items-center gap-1 rounded-lg bg-primary px-2.5 text-xs font-medium text-white transition hover:bg-primary-hover disabled:opacity-50"
+                            className="work-first-primary-button"
                           >
                             <CheckCircle2 size={12} aria-hidden="true" />
                             <span>{t('agent.workPanel.triage.acceptBtn')}</span>
@@ -459,11 +443,11 @@ export default function WorkTriageView({
                                 title: item.title,
                               })}
                               value=""
-                              disabled={rowBusy}
+                              disabled={busyKey !== null}
                               onChange={(e) => {
                                 if (e.target.value) void handleMerge(item, e.target.value);
                               }}
-                              className="h-7 max-w-[140px] rounded-lg border border-line bg-surface-3 px-2 text-xs text-ink-2 outline-none hover:border-line-strong"
+                              className="h-8 max-w-[140px] rounded-lg border border-line bg-surface-3 px-2 text-xs text-ink-2 outline-none hover:border-line-strong"
                             >
                               <option value="">{t('agent.workPanel.triage.mergeIntoPlaceholder')}</option>
                               {openCards.map((c) => (
@@ -479,9 +463,9 @@ export default function WorkTriageView({
                       {item.remoteCandidate && !isIgnore && (
                         <button
                           type="button"
-                          disabled={rowBusy}
+                          disabled={busyKey !== null}
                           onClick={() => void handleAnalyzeRemote(item)}
-                          className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-surface-3 px-2.5 text-xs text-ink-2 transition hover:bg-fill-hover hover:text-ink disabled:opacity-50"
+                          className="work-first-secondary-button disabled:opacity-50"
                         >
                           <GitPullRequest size={12} aria-hidden="true" />
                           <span>{item.remoteCandidate.provider === 'github' && item.remoteCandidate.kind === 'pr' && item.anomaly === 'ci_failed'
@@ -494,7 +478,7 @@ export default function WorkTriageView({
                         <button
                           type="button"
                           onClick={() => onPreviewSession(item.session!)}
-                          className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-surface-3 px-2.5 text-xs text-ink-2 transition hover:bg-fill-hover hover:text-ink"
+                          className="work-first-secondary-button"
                         >
                           <History size={12} aria-hidden="true" />
                           <span>{t('agent.workPanel.triage.previewSessionBtn')}</span>
@@ -505,9 +489,10 @@ export default function WorkTriageView({
                         <>
                           <button
                             type="button"
+                            disabled={rowBusy}
                             onClick={() => handleSnooze(item)}
                             title={t('agent.workPanel.triage.snoozeBtn')}
-                            className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-surface-3 px-2 text-xs text-ink-3 transition hover:bg-fill-hover hover:text-ink"
+                            className="work-first-view-button"
                           >
                             <Clock size={12} aria-hidden="true" />
                             <span>{t('agent.workPanel.triage.snoozeBtn')}</span>
@@ -515,11 +500,12 @@ export default function WorkTriageView({
 
                           <button
                             type="button"
+                            disabled={rowBusy}
                             onClick={() => handleDecline(item)}
                             aria-label={t('agent.workPanel.triage.declineAria', {
                               title: item.title,
                             })}
-                            className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-xs text-ink-3 transition hover:bg-fill-hover hover:text-ink"
+                            className="work-first-view-button"
                           >
                             <X size={12} aria-hidden="true" />
                             <span>{t('agent.workPanel.triage.declineBtn')}</span>

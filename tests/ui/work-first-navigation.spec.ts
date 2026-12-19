@@ -46,6 +46,9 @@ async function mountConversation(page: Page, options: { history?: boolean; view?
 test('默认导航突出管家与我的工作，管理按需展开且没有空分组', async ({ page }) => {
   const surface = await mountConversation(page);
   const nav = surface.getByRole('navigation', { name: 'AI 协作', exact: true });
+  await expect(surface.getByRole('button', { name: '新管家对话', exact: true })).toHaveText('新对话');
+  await expect(surface.getByRole('button', { name: '搜索对话', exact: true })).toBeVisible();
+  await expect(surface.getByText('已固定', { exact: true })).toHaveCount(0);
   const primaryLabels = (await nav.getByRole('button').allTextContents()).map((text) => text.trim());
   expect(primaryLabels).toHaveLength(3);
   expect(primaryLabels[0]).toMatch(/^简报(?:\d+|99\+)?$/);
@@ -71,10 +74,51 @@ test('直接进入管理页时展开对应入口，并保留真实当前历史',
   await expect(surface.locator('.work-first-composer-target')).toContainText('总管家·整理发布说明');
 });
 
+test('固定和取消固定同一对话，原项目和草稿保持不变', async ({ page }) => {
+  const surface = await mountConversation(page, { history: true });
+  const input = surface.getByRole('textbox', { name: '给管家的要求' });
+  const original = surface.locator('.codex-history-nav:not([data-pins])');
+  const pinned = surface.locator('.codex-history-nav[data-pins]');
+  const menu = '更多对话操作：整理发布说明';
+  await input.fill('先保留这份草稿');
+  await original.locator('.codex-native-thread-main').hover();
+  await original.getByRole('button', { name: menu }).click();
+  await original.getByRole('menuitem', { name: '固定到侧栏', exact: true }).click();
+  await expect(surface.getByText('已固定', { exact: true })).toBeVisible();
+  await expect(pinned.locator('.codex-native-thread-main')).toHaveAttribute('aria-current', 'page');
+  await expect(original.locator('.codex-native-thread-main')).toBeVisible();
+  await expect(input).toHaveValue('先保留这份草稿');
+  await pinned.locator('.codex-native-thread-main').hover();
+  await pinned.getByRole('button', { name: menu }).click();
+  await pinned.getByRole('menuitem', { name: '取消固定', exact: true }).click();
+  await expect(pinned).toHaveCount(0);
+  await expect(surface.getByText('已固定', { exact: true })).toHaveCount(0);
+  await expect(original.locator('.codex-native-thread-main')).toHaveAttribute('aria-current', 'page');
+  await expect(input).toHaveValue('先保留这份草稿');
+});
+
+test('输入框工具和工作区菜单支持键盘操作，退出后保留草稿', async ({ page }) => {
+  const surface = await mountConversation(page);
+  const input = surface.getByRole('textbox', { name: '给管家的要求' });
+  await input.fill('检查桌面工作区');
+  const insert = surface.locator('.conversation-insert > summary');
+  await insert.press('ArrowDown');
+  await expect(surface.locator('.conversation-insert button').first()).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(insert).toBeFocused();
+  const project = surface.locator('.conversation-context summary');
+  await project.click();
+  await expect(surface.locator('.conversation-context button[aria-current="true"]')).toContainText('D:/work-first-test/butler');
+  await project.press('Escape');
+  await expect(project).toBeFocused();
+  await expect(input).toHaveValue('检查桌面工作区');
+  expect(await page.evaluate(() => (window as any).__navigationSends)).toEqual([]);
+});
+
 test('示例只补入草稿并聚焦，发送前保留用户已写的内容', async ({ page }) => {
   const surface = await mountConversation(page);
   const input = surface.getByRole('textbox', { name: '给管家的要求' });
-  const suggestion = surface.getByRole('button', { name: '检查项目改动 看清改了什么、哪里有问题' });
+  const suggestion = surface.getByRole('button', { name: '检查项目里的最新改动' });
   await expect(suggestion).toBeEnabled();
   await input.fill('请先不要改文件。');
   await suggestion.click();
@@ -145,4 +189,24 @@ test('窄屏导航展开更多或搜索时不关闭，完成导航或Escape后�
   await drawer.getByRole('button', { name: '我的工作', exact: true }).click();
   await expect(drawer).toBeHidden();
   expect(await page.evaluate(() => (window as any).__readNavigationView())).toBe('kanban');
+});
+
+test('管家历史搜索可用方向键定位；清空和收起搜索后还原对话列表', async ({ page }) => {
+  const surface = await mountConversation(page, { history: true });
+  const searchButton = surface.getByRole('button', { name: '搜索对话', exact: true });
+  await searchButton.click();
+  const input = surface.getByRole('searchbox', { name: '搜索对话' });
+  await input.fill('不匹配');
+  await expect(surface.getByText('未找到匹配结果')).toBeVisible();
+  await input.press('Escape');
+  await expect(input).toHaveValue('');
+  await input.fill('发布');
+  await input.press('ArrowDown');
+  await expect(surface.locator('.codex-native-thread-main')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(input).toBeFocused();
+  await surface.getByRole('button', { name: '关闭对话搜索' }).click();
+  await expect(searchButton).toBeFocused();
+  await expect(surface.locator('.codex-native-thread-main')).toBeVisible();
+  expect(await page.evaluate(() => (window as any).__navigationSends)).toEqual([]);
 });

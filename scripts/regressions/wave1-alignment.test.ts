@@ -392,7 +392,7 @@ test('Wave 1 Item 3: Claude pointer wrappers, rate_limit_headers allowlist, PTY 
   // Re-verify ui-visual-harmony guardrails stay intact on ButlerConversationHistory
   assert.doesNotMatch(historyUi, /\b(today|memory|paper|manage)\b/i);
   assert.match(historyUi, /h-\[52px\]\s+min-h-\[52px\]/);
-  assert.match(historyUi, /<span className="text-white">\{t\('butler\.history\.newConversation'\)\}<\/span>/);
+  assert.match(historyUi, /className="rx-compose-new" aria-label=\{t\('butler\.history\.newConversation'\)\}[\s\S]*?<span>\{t\('nav\.workspace\.new'\)\}<\/span>/);
 });
 
 test('Wave 1 Item 4: SleepingSessionsBar full useT() wiring, event-based desktop exit guard, and AppCloseSurvivalBridge in ButlerPage', async () => {

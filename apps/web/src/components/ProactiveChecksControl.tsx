@@ -76,7 +76,7 @@ function Toggle({ checked, label, disabled, onChange }: {
     <button type="button" role="switch" aria-checked={checked} aria-label={label} title={label}
       disabled={disabled} onClick={() => onChange(!checked)}
       className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition disabled:opacity-50 ${
-        checked ? 'bg-primary' : 'border border-line bg-fill-2'
+        checked ? 'bg-primary' : 'bg-ink-4/50'
       }`}>
       <span className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform ${
         checked ? 'translate-x-4.5' : 'translate-x-0.5'
@@ -177,7 +177,7 @@ export default function ProactiveChecksControl({ accountScope }: { accountScope:
   return (
     <section aria-label={t('agent.proactive.title')} data-testid="proactive-checks"
       data-enabled={enabled ? 'true' : 'false'}
-      className="mx-3 mb-2 rounded-xl border border-line bg-surface-4 text-xs shadow-raise">
+      className={`mx-2.5 mb-1.5 shrink-0 rounded-xl text-xs transition-colors ${open ? 'bg-surface-4 ring-1 ring-line' : 'hover:bg-fill-hover'}`}>
       <div className="flex items-center gap-2 px-2.5 py-2">
         <button type="button" aria-expanded={open} aria-controls="proactive-checks-detail"
           onClick={() => setOpen((value) => !value)}
@@ -188,7 +188,7 @@ export default function ProactiveChecksControl({ accountScope }: { accountScope:
           </span>
           <span className="min-w-0 flex-1">
             <span className="block font-medium text-ink">{t('agent.proactive.title')}</span>
-            <span data-testid="proactive-checks-summary" className="block truncate text-xs text-ink-3">{summary}</span>
+            <span data-testid="proactive-checks-summary" title={summary} className="block text-xs leading-snug text-ink-3">{summary}</span>
           </span>
           <ChevronDown size={14} aria-hidden="true" className={`shrink-0 text-ink-3 transition-transform ${open ? 'rotate-180' : ''}`} />
         </button>

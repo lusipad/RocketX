@@ -490,3 +490,54 @@ for (const changedScope of ['account', 'runtime'] as const) {
     expect(await page.evaluate(async () => (await new Function('return import("/src/stores/ui.ts")')()).useUI.getState().butlerView)).toBe('kanban');
   });
 }
+
+test('工作列表键盘导航不会自动触发分拣，折叠、筛选、查找与草稿收起均保留操作位置', async ({ page }) => {
+  await page.setViewportSize({ width: 1360, height: 850 });
+  const board = await mountWorkList(page);
+  const main = board.getByRole('tab', { name: '我的工作' });
+  await main.press('ArrowRight');
+  await expect(board.getByRole('tab', { name: /待分拣/ })).toBeFocused();
+  await expect(main).toHaveAttribute('aria-selected', 'true');
+
+  await board.getByRole('button', { name: '列表', exact: true }).click();
+  const attention = board.getByRole('region', { name: '需要你', exact: true });
+  const toggle = attention.getByRole('button', { name: '需要你', exact: true });
+  const first = attention.locator('button[data-work-id]').first();
+  await first.press('ArrowDown');
+  await expect(attention.locator('button[data-work-id]').nth(1)).toBeFocused();
+  await toggle.press('Enter');
+  await expect(first).toBeHidden();
+
+  const filters = board.getByRole('navigation', { name: '工作状态筛选' });
+  const all = filters.getByRole('button', { name: /^全部/ });
+  await all.press('ArrowRight');
+  await expect(filters.getByRole('button', { name: /^需我处理/ })).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(first).toBeVisible();
+  await all.click();
+  await expect(first).toBeHidden();
+  await toggle.click();
+  await expect(first).toBeVisible();
+
+  const search = board.getByRole('button', { name: '查找', exact: true });
+  await search.click();
+  const input = board.getByRole('searchbox');
+  await input.fill('接收群组');
+  await input.press('ArrowDown');
+  await expect(board.getByRole('list', { name: '检索结果' }).getByRole('button').first()).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(search).toBeFocused();
+  await search.press('Enter');
+  await expect(input).toHaveValue('接收群组');
+  await input.press('Escape');
+
+  const create = board.getByRole('button', { name: '新建工作', exact: true });
+  await create.click();
+  const goal = board.getByLabel('要完成什么');
+  await expect(goal).toBeFocused();
+  await goal.fill('仅保存为草稿');
+  await goal.press('Escape');
+  await expect(create).toBeFocused();
+  await create.press('Enter');
+  await expect(goal).toHaveValue('仅保存为草稿');
+});

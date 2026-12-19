@@ -10,7 +10,7 @@ const SHORTCUTS: readonly [string, MessageKey][] = [
   ['Ctrl + ↑ / ↓', 'nav.shortcuts.cmdArrows'],
   ['Ctrl + Shift + ↓', 'nav.shortcuts.cmdShiftDown'],
   ['Alt + ↑ / ↓', 'nav.shortcuts.altArrows'],
-  ['Alt + 1…6', 'nav.shortcuts.altNumbers'],
+  ['Alt + 1…9', 'nav.shortcuts.altNumbers'],
   ['Ctrl + /', 'nav.shortcuts.cmdSlash'],
   ['Ctrl + J', 'nav.shortcuts.butlerTerminal'],
   ['Ctrl + D', 'nav.shortcuts.butlerDiff'],

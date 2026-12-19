@@ -25,49 +25,42 @@ const STATUS_OPTIONS: Array<{
   key: WorkQuickStatusKey;
   labelKey: MessageKey;
   dotClass: string;
-  pillClass: string;
   icon: typeof Check;
 }> = [
   {
     key: 'triage',
     labelKey: 'agent.workPanel.status.triage',
     dotClass: 'bg-purple-500',
-    pillClass: 'border-purple-500/25 bg-purple-500/10 text-purple-700 dark:text-purple-300',
     icon: Inbox,
   },
   {
     key: 'ready',
     labelKey: 'agent.workPanel.status.ready',
     dotClass: 'bg-slate-400 dark:bg-slate-400',
-    pillClass: 'border-line bg-surface-3 text-ink-2',
     icon: Clock,
   },
   {
     key: 'in_progress',
     labelKey: 'agent.workPanel.status.inProgress',
     dotClass: 'bg-sky-500',
-    pillClass: 'border-sky-500/30 bg-sky-500/12 text-sky-700 dark:text-sky-300',
     icon: PlayCircle,
   },
   {
     key: 'verifying',
     labelKey: 'agent.workPanel.status.verifying',
     dotClass: 'bg-teal-500',
-    pillClass: 'border-teal-500/30 bg-teal-500/12 text-teal-700 dark:text-teal-300',
     icon: Eye,
   },
   {
     key: 'paused',
     labelKey: 'agent.workPanel.status.paused',
     dotClass: 'bg-ink-4',
-    pillClass: 'border-line bg-fill-2 text-ink-3',
     icon: PauseCircle,
   },
   {
     key: 'done',
     labelKey: 'agent.workPanel.status.done',
     dotClass: 'bg-emerald-500',
-    pillClass: 'border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
     icon: CheckCircle2,
   },
 ];
@@ -208,11 +201,6 @@ export default function WorkStatusMenu({
     }
   };
 
-  const pillToneClass =
-    hasAttention && !isDone
-      ? 'border-warning/40 bg-warning/12 text-warning'
-      : activeOption.pillClass;
-
   const pillLabel =
     hasAttention && !isDone
       ? t('agent.workPanel.status.needsAttention')
@@ -220,7 +208,7 @@ export default function WorkStatusMenu({
 
   return (
     <div
-      className="work-status-menu inline-flex shrink-0 items-center gap-1.5"
+      className="work-status-menu inline-flex items-center gap-0.5"
       onClick={(e) => e.stopPropagation()}
     >
       {showDoneCheckbox && !onReviewBeforeDone && (
@@ -237,7 +225,7 @@ export default function WorkStatusMenu({
           className="inline-flex min-h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 text-xs text-ink-3 transition hover:bg-fill-hover hover:text-ink disabled:opacity-50"
         >
           {isDone ? <RotateCcw size={13} aria-hidden="true" /> : <Check size={13} aria-hidden="true" />}
-          {t(isDone ? 'agent.workPanel.row.reopen' : 'agent.workPanel.row.complete')}
+          <span className={compact ? 'sr-only' : undefined}>{t(isDone ? 'agent.workPanel.row.reopen' : 'agent.workPanel.row.complete')}</span>
         </button>
       )}
 
@@ -263,9 +251,7 @@ export default function WorkStatusMenu({
           openAtEnd.current = event.key === 'ArrowUp';
           setOpen(true);
         }}
-        className={`inline-flex min-h-7 items-center gap-1.5 rounded-lg border text-xs font-medium transition hover:brightness-95 disabled:opacity-50 ${
-          compact ? 'px-2' : 'px-2.5'
-        } ${pillToneClass}`}
+        className="inline-flex min-h-8 items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-ink-2 transition hover:bg-fill-hover hover:text-ink aria-expanded:bg-fill-active aria-expanded:text-ink disabled:opacity-50"
       >
         <span
           aria-hidden="true"
@@ -277,7 +263,7 @@ export default function WorkStatusMenu({
         />
         <span className="whitespace-nowrap">{pillLabel}</span>
         {isManualLocked && <Lock size={10} className="opacity-70" aria-hidden="true" />}
-        <ChevronDown size={11} className="opacity-70" aria-hidden="true" />
+        <ChevronDown size={12} className={`opacity-70 transition-transform ${open ? 'rotate-180' : ''}`} aria-hidden="true" />
       </button>
 
       {open && createPortal(
@@ -357,7 +343,7 @@ export default function WorkStatusMenu({
             type="button"
             role="menuitem"
             onClick={() => void handleSelectStatus('archive_remove')}
-            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-ink-3 transition hover:bg-danger/10 hover:text-danger"
+            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-danger transition hover:bg-danger/10"
           >
             <Trash2 size={12} aria-hidden="true" />
             <span>{t('agent.workPanel.removeFromMyWork')}</span>

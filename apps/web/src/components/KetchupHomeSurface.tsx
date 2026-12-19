@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight, CheckCircle2, ChevronDown, Clock, ExternalLink, History, Keyboard, Reply,
-  Loader2, MessageSquareText, PanelLeft, RefreshCw, RotateCcw, ShieldAlert, Sparkles, X, Zap,
+  Loader2, MessageSquareText, PanelLeft, Settings2, RefreshCw, RotateCcw, ShieldAlert, X, Zap,
 } from 'lucide-react';
 import { DEFAULT_PROACTIVE_QUIET_HOURS, runBotLookAround } from '../agent/botLookAroundRuntime';
 import {
@@ -58,9 +58,11 @@ const EMPTY_RUNNING: Record<string, boolean> = {};
 const PILL_BASE = 'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-2xs font-semibold';
 const ROSE_TONE = 'bg-rose-500/12 text-rose-600 dark:text-rose-400';
 const WARN_TONE = 'bg-warning/15 text-warning';
-const PRIMARY_TONE = 'bg-primary/12 text-primary';
+const PRIMARY_TONE = 'bg-fill-2 text-ink-2';
 const GREEN_TONE = 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400';
-const GHOST_SM = 'inline-flex h-6 items-center gap-1 rounded-md px-2 text-xs font-medium text-ink-2 transition hover:bg-fill-hover hover:text-ink';
+const GHOST_SM = 'inline-flex min-h-7 items-center gap-1 rounded-lg px-2 text-xs font-medium text-ink-2 transition-colors hover:bg-fill-hover hover:text-ink disabled:opacity-50';
+const PRIMARY_ACTION = 'bg-(--action-bg) text-(color:--action-fg) hover:opacity-85 active:scale-[0.98]';
+const SECTION_TOGGLE = 'flex min-h-9 cursor-pointer list-none items-center justify-between gap-2 rounded-lg px-2 font-medium transition-colors hover:bg-fill-hover hover:text-ink [&::-webkit-details-marker]:hidden';
 
 const REC_KEYS: Record<DecisionRecommendationCode, MessageKey> = {
   approve_execute: 'agent.ketchup.rec.approve_execute', run_now: 'agent.ketchup.rec.run_now',
@@ -217,8 +219,8 @@ function DecisionCard({
   return (
     <article ref={cardRef} data-testid="ketchup-decision-card" data-decision-id={item.id} data-focused={isFocused}
       onClick={onFocus} onFocus={onFocus}
-      className={`flex min-w-0 flex-col gap-2.5 rounded-2xl border bg-surface-4 p-4 shadow-raise transition-colors ${highlighted
-        ? 'border-primary ring-1 ring-primary/20' : 'border-line hover:border-line-strong'}`}>
+      className={`flex min-w-0 scroll-my-3 flex-col gap-2.5 rounded-2xl border bg-surface-4 px-4 py-3.5 transition-colors @min-[580px]/brief:px-5 ${highlighted
+        ? 'border-ink-3 ring-1 ring-ink/5' : 'border-line hover:border-line-strong'}`}>
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-ink-2">
         {partner ? <PartnerAvatar {...partner} size={22} /> : <span aria-hidden="true">{item.botEmoji}</span>}
         <span className="max-w-[40%] truncate font-medium" title={t(BOT_ACTION_MODES[item.botTrustBadge].hint)}>{partner?.name ?? item.botName}</span>
@@ -235,8 +237,8 @@ function DecisionCard({
         {item.isIrreversible && (hasCountdown || item.vetoStatus === 'ready_to_execute') && (
           <span className={`${PILL_BASE} ${ROSE_TONE}`}>{t('agent.ketchup.badgeIrreversible')}</span>
         )}
-        <button type="button" aria-expanded={evidenceOpen} onClick={onToggleEvidence} className={`${GHOST_SM} -my-1 -mr-1 ml-auto`}>
-          {detailsLabel}<ChevronDown size={13} aria-hidden="true" className={evidenceOpen ? 'rotate-180' : ''} />
+        <button type="button" aria-expanded={evidenceOpen} aria-keyshortcuts={isFocused ? 'D' : undefined} onClick={onToggleEvidence} className={`${GHOST_SM} -my-1 -mr-1 ml-auto`}>
+          {detailsLabel}<ChevronDown size={13} aria-hidden="true" className={`transition-transform ${evidenceOpen ? 'rotate-180' : ''}`} />
         </button>
       </div>
 
@@ -260,7 +262,7 @@ function DecisionCard({
           <div className="flex flex-wrap items-center justify-end gap-2">
             <span className="mr-auto text-xs text-ink-2 @max-[420px]/brief:w-full">{t(item.sourceKind === 'away_decision' ? 'agent.ketchup.risk.quickReply' : 'agent.ketchup.replyHint')}</span>
             <button type="button" className={GHOST_SM} disabled={isBusy} onClick={onPrimary}>{t('common.cancel')}</button>
-            <button type="submit" disabled={!reply.trim() || isBusy} className="h-8 rounded-lg bg-primary px-3 text-xs font-semibold text-white hover:bg-primary-hover disabled:opacity-50">
+            <button type="submit" disabled={!reply.trim() || isBusy} className={`h-8 rounded-lg px-3 text-xs font-medium transition disabled:opacity-50 ${PRIMARY_ACTION}`}>
               {t(item.sourceKind === 'away_decision' ? 'agent.ketchup.recordAnswer' : 'agent.ketchup.sendAnswer')}
             </button>
           </div>
@@ -269,7 +271,7 @@ function DecisionCard({
         <div className="flex flex-wrap gap-2">
           {item.quickOptions.map(choice => (
             <button key={choice} type="button" disabled={isBusy} onClick={() => onQuickChoice(choice)}
-              className="min-h-8 max-w-full rounded-lg border border-primary/30 bg-primary-light px-3 py-1.5 text-left text-sm font-medium text-primary [overflow-wrap:anywhere] hover:border-primary disabled:opacity-50">
+              className="min-h-8 max-w-full rounded-lg border border-line-strong px-3 py-1.5 text-left text-sm font-medium text-ink [overflow-wrap:anywhere] hover:bg-fill-hover disabled:opacity-50">
               {choice}
             </button>
           ))}
@@ -277,9 +279,9 @@ function DecisionCard({
       ) : null}
 
       {!replyOpen && <div className="flex flex-wrap items-center gap-1.5 @max-[420px]/brief:gap-1">
-        <button type="button" disabled={isBusy} onClick={onPrimary}
+        <button type="button" disabled={isBusy} onClick={onPrimary} aria-keyshortcuts={isFocused ? 'Enter' : undefined}
           className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold transition disabled:opacity-60 @max-[420px]/brief:px-2 ${item.quickOptions?.length
-            ? 'border border-line text-ink-2 hover:bg-fill-hover' : 'bg-primary text-white hover:bg-primary-hover'}`}>
+            ? 'border border-line text-ink-2 hover:bg-fill-hover' : PRIMARY_ACTION}`}>
           {isBusy ? <Loader2 size={14} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
             : action === 'discuss' ? <MessageSquareText size={14} aria-hidden="true" />
             : action === 'reply' ? <Reply className="@max-[420px]/brief:hidden" size={14} aria-hidden="true" />
@@ -307,7 +309,7 @@ function DecisionCard({
           <span className="@min-[420px]/brief:hidden">{t('agent.ketchup.skipShort')}</span>
         </button>}
         {!vetoDisabled && !canSkip && (
-          <button type="button" disabled={isBusy} aria-expanded={vetoOpen} onClick={onToggleVeto}
+          <button type="button" disabled={isBusy} aria-expanded={vetoOpen} aria-keyshortcuts={isFocused ? 'V' : undefined} onClick={onToggleVeto}
             className="inline-flex h-8 items-center gap-1 rounded-lg border border-rose-500/30 px-2.5 text-xs font-medium text-rose-600 hover:bg-rose-500/10 disabled:opacity-50 dark:text-rose-400">
             <X size={13} aria-hidden="true" />{t(item.sourceKind === 'veto' ? 'agent.ketchup.btnCancelPending' : 'agent.ketchup.btnVetoTeach')}
           </button>
@@ -356,7 +358,7 @@ function DecisionCard({
                 {t('agent.ketchup.btnOpenOrigin')}<ArrowUpRight size={12} aria-hidden="true" />
               </button>
             )}
-            {canSkip && <button type="button" disabled={isBusy} aria-expanded={vetoOpen} onClick={onToggleVeto}
+            {canSkip && <button type="button" disabled={isBusy} aria-expanded={vetoOpen} aria-keyshortcuts={isFocused ? 'V' : undefined} onClick={onToggleVeto}
               className="ml-auto rounded-md px-2 py-1 font-medium text-ink-2 hover:bg-fill-hover hover:text-ink">
               {t('agent.ketchup.btnFeedback')}
             </button>}
@@ -406,7 +408,7 @@ function RunningRow({ item, chief, onInspect }: { item: RunningPredicateItem; ch
   const t = useT();
   return (
     <button type="button" data-testid="ketchup-running-row" onClick={onInspect}
-      className="flex w-full items-center gap-3 rounded-xl border border-line bg-surface-4 px-4 py-3 text-left hover:border-line-strong hover:bg-surface-3">
+      className="group flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left transition-colors hover:bg-fill-hover">
       {item.botId === BUILTIN_BUTLER_BOT_ID ? <PartnerAvatar {...chief} size={28} /> : <span aria-hidden="true">{item.botEmoji}</span>}
       <span className="min-w-0 flex-1">
         <span className="block truncate text-sm font-medium text-ink">{item.title}</span>
@@ -414,7 +416,7 @@ function RunningRow({ item, chief, onInspect }: { item: RunningPredicateItem; ch
           <span className="mt-0.5 block truncate text-xs text-ink-2">{item.predicateText}</span>}
       </span>
       <span className="inline-flex items-center gap-1 text-xs text-ink-2">
-        {t('agent.ketchup.btnInspectRun')}<ArrowUpRight size={13} aria-hidden="true" />
+        {t('agent.ketchup.btnInspectRun')}<ArrowUpRight size={14} aria-hidden="true" className="transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
       </span>
     </button>
   );
@@ -431,7 +433,7 @@ function ShippedCard({ item, chief, busy, onRollback, onView }: {
     ? t('agent.ketchup.receiptExternal') : item.vetoKind === 'handover_workspace'
     ? t('agent.ketchup.receiptTransfer') : t('agent.ketchup.receiptTask');
   return (
-    <article data-testid="ketchup-shipped-card" className="flex flex-col gap-2 rounded-xl border border-line bg-surface-4 p-3.5 shadow-raise">
+    <article data-testid="ketchup-shipped-card" className="flex min-w-0 flex-col gap-2 border-b border-line-soft px-2 py-4 wrap-anywhere last:border-0">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className={`${PILL_BASE} ${handedOff ? PRIMARY_TONE : GREEN_TONE}`}>
           {handedOff ? <ArrowUpRight size={12} aria-hidden="true" /> : <CheckCircle2 size={12} aria-hidden="true" />}
@@ -464,7 +466,7 @@ function ShippedCard({ item, chief, busy, onRollback, onView }: {
             {t('agent.ketchup.reviewedBy', { reviewer: item.reviewerLabel })}
           </span>
         ) : <span />}
-        <div className="flex items-center gap-1">
+        <div className="flex flex-wrap items-center gap-1">
           {item.linkUrl && <a href={item.linkUrl} target="_blank" rel="noopener noreferrer" className={GHOST_SM}>
             {t('agent.ketchup.btnOpenLink')}<ExternalLink size={12} aria-hidden="true" />
           </a>}
@@ -904,37 +906,49 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
         feed.counts.vetos && t('agent.ketchup.heroCountdowns', { count: feed.counts.vetos }),
       ].filter(Boolean).join(' · ');
 
+  const empty = !banner && !feed.decisions.length && !feed.updates.length
+    && !feed.deferred.length && !feed.running.length && !feed.shipped.length;
+  const status = [heartbeat, inQuietHours && t('agent.ketchup.statusQuietNote')].filter(Boolean).join(' · ');
+
   return (
-    <section data-testid="ketchup-home-surface" aria-label={t('agent.ketchup.regionAria')} className="@container/brief flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-surface-2">
-      <header className="rcx-glass-header flex h-[52px] min-h-[52px] shrink-0 items-center justify-between gap-3 border-b border-line bg-surface-3 px-5 max-lg:pl-32 max-sm:pr-2 max-sm:pl-14 @max-[420px]/brief:justify-end">
-        <div className="flex min-w-0 items-center gap-2.5 @max-[420px]/brief:hidden">
+    <section data-testid="ketchup-home-surface" aria-label={t('agent.ketchup.regionAria')} className={`launch-home @container/brief flex h-full min-h-0 flex-1 flex-col bg-surface-3 text-ink ${empty ? 'overflow-y-auto' : 'overflow-hidden'}`}>
+      <header className="launch-header sticky top-0 z-10 flex h-[46px] shrink-0 items-center justify-between gap-2 px-4 max-lg:pl-14 max-sm:pr-2">
+        <div className="flex min-w-0 items-center gap-2.5">
           {sidebarCollapsed ? (
-            <button type="button" onClick={toggleSidebar} title={t('butler.sidebar.expandTitle')} aria-label={t('butler.sidebar.expandAria')} className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-ink-3 transition-colors hover:bg-fill-hover hover:text-ink">
+            <button type="button" onClick={toggleSidebar} title={t('butler.sidebar.expandTitle')} aria-label={t('butler.sidebar.expandAria')} className="hidden size-8 shrink-0 items-center justify-center rounded-lg text-ink-2 transition-colors hover:bg-fill-hover hover:text-ink lg:flex">
               <PanelLeft size={16} aria-hidden="true" />
             </button>
           ) : null}
-          <Sparkles size={15} className="shrink-0 text-primary" aria-hidden="true" />
-          <span className="shrink-0 text-sm font-semibold text-ink">{t('agent.ketchup.topTitle')}</span>
-          <span className="hidden truncate text-xs text-ink-3 sm:inline">
-            {heartbeat}
-            {inQuietHours ? <span className="hidden md:inline">{heartbeat && ' · '}{t('agent.ketchup.statusQuietNote')}</span> : null}
-          </span>
+          <span className="truncate text-sm font-medium">{t(empty ? 'agent.ketchup.launch.new' : 'agent.ketchup.topTitle')}</span>
+          {(!empty || isLooking || lastCheckFailed) && <span role="status" title={status} className="truncate text-xs text-ink-3">{status}</span>}
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="launch-actions flex shrink-0 items-center gap-1">
           <PartnerChooser scope={normalizedScope} />
-          <button type="button" data-testid="ketchup-look-now-btn" title={t('agent.ketchup.lookNowBtn')} disabled={isLooking} onClick={() => void handleLookNow()} className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-line bg-surface-4 px-2.5 text-xs font-medium text-ink transition hover:border-line-hover hover:bg-surface-2 disabled:opacity-60">
-            <RefreshCw size={12} className={isLooking ? 'animate-spin motion-reduce:animate-none' : undefined} aria-hidden="true" />
-            <span className="@max-[328px]/brief:sr-only">{t('agent.ketchup.lookNowBtn')}</span>
+          <button type="button" data-testid="ketchup-look-now-btn" title={[t('agent.ketchup.lookNowBtn'), status].filter(Boolean).join(' · ')} aria-busy={isLooking} disabled={isLooking} onClick={() => void handleLookNow()} className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-ink-2 transition-colors hover:bg-fill-hover hover:text-ink disabled:opacity-60">
+            <RefreshCw size={16} className={isLooking ? 'animate-spin motion-reduce:animate-none' : undefined} aria-hidden="true" />
+            <span className="sr-only">{t('agent.ketchup.lookNowBtn')}</span>
           </button>
-          <button type="button" title={t('agent.ketchup.shortcutsHintTitle')} aria-label={t('agent.ketchup.shortcutsHintTitle')} onClick={() => toast.info(t('agent.ketchup.shortcutsHintTitle'))} className="hidden h-7 items-center gap-1 rounded-lg px-2 text-xs text-ink-3 transition hover:bg-fill-hover hover:text-ink lg:inline-flex">
+          <button type="button" title={t('butler.roomPanel.aiSettings')} aria-label={t('butler.roomPanel.aiSettings')}
+            onClick={() => useUI.getState().setModule('settings', 'ai')}>
+            <Settings2 size={17} aria-hidden="true" />
+          </button>
+          {feed.decisions.length > 0 && <button type="button" title={t('agent.ketchup.shortcutsHintTitle')} aria-label={t('agent.ketchup.shortcutsHintTitle')} onClick={() => toast.info(t('agent.ketchup.shortcutsHintTitle'))} className="hidden h-7 items-center gap-1 rounded-lg px-2 text-xs text-ink-3 transition hover:bg-fill-hover hover:text-ink lg:inline-flex">
             <Keyboard size={16} aria-hidden="true" />
-          </button>
+          </button>}
         </div>
       </header>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-10 pt-6 sm:px-7">
-        <div className="mx-auto flex w-full max-w-[820px] flex-col gap-5">
-          <h1 className="text-lg font-semibold leading-snug tracking-tight text-ink sm:text-xl">{heroHeadline}</h1>
+      {/* Keep the editor mounted as updates arrive so an in-progress draft survives. */}
+      <div className={`px-4 @min-[680px]/brief:px-7 ${empty ? 'launch-heading mt-auto shrink-0 text-center' : 'min-h-0 flex-1 overflow-y-auto py-7'}`}>
+        <div className="mx-auto flex w-full max-w-[760px] flex-col gap-5">
+          {empty ? (
+            <h1>{t('agent.ketchup.launch.title')}</h1>
+          ) : (
+            <div>
+              <h1 className="text-xl font-semibold tracking-tight text-balance @min-[480px]/brief:text-2xl">{heroHeadline}</h1>
+              {status && <p role="status" className="mt-1 text-xs text-ink-2 @min-[420px]/brief:hidden">{status}</p>}
+            </div>
+          )}
 
           {banner ? (
             <div data-testid="ketchup-escalation-banner" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs">
@@ -942,8 +956,8 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
                 {t('agent.ketchup.toastEscalationReady', { reason: t(REASON_KEYS[banner.reasonTag]), count: banner.count })}
               </span>
               <div className="flex items-center gap-1.5">
-                <button type="button" onClick={() => useUI.getState().openButlerHarness()} className="inline-flex h-6 items-center gap-1 rounded-md bg-primary px-2.5 text-xs font-semibold text-white transition hover:bg-primary-hover">
-                  <span className="text-white">{t('agent.ketchup.goToHarnessBtn')}</span>
+                <button type="button" onClick={() => useUI.getState().openButlerHarness()} className={`inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-xs font-medium transition ${PRIMARY_ACTION}`}>
+                  {t('agent.ketchup.goToHarnessBtn')}
                   <ArrowUpRight size={11} aria-hidden="true" />
                 </button>
                 <button type="button" aria-label={t('agent.ketchup.irreversibleCancelBtn')} onClick={() => setBanner(null)} className="inline-flex h-6 w-6 items-center justify-center rounded-md text-ink-3 transition hover:bg-fill-hover hover:text-ink">
@@ -984,8 +998,11 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
           )}
 
           {feed.deferred.length > 0 && (
-            <details className="text-xs text-ink-2">
-              <summary className="cursor-pointer font-semibold">{t('agent.ketchup.sectionLater')} · {feed.deferred.length}</summary>
+            <details className="group text-xs text-ink-2">
+              <summary className={SECTION_TOGGLE}>
+                <span>{t('agent.ketchup.sectionLater')} · {feed.deferred.length}</span>
+                <ChevronDown size={15} aria-hidden="true" className="transition-transform group-open:rotate-180" />
+              </summary>
               {feed.deferred.map(item => (
                 <div key={item.id} className="flex items-center justify-between gap-2 border-b border-line-soft py-2">
                   <span className="min-w-0 break-words">{item.title}</span>
@@ -999,8 +1016,11 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
           )}
 
           {feed.updates.length > 0 && (
-            <details data-testid="ketchup-updates" className="text-xs text-ink-2">
-              <summary className="cursor-pointer font-semibold">{t('agent.ketchup.sectionUpdates')} · {feed.updates.length}</summary>
+            <details data-testid="ketchup-updates" className="group text-xs text-ink-2">
+              <summary className={SECTION_TOGGLE}>
+                <span>{t('agent.ketchup.sectionUpdates')} · {feed.updates.length}</span>
+                <ChevronDown size={15} aria-hidden="true" className="transition-transform group-open:rotate-180" />
+              </summary>
               {feed.updates.map(item => (
                 <article key={item.id} className="flex flex-col gap-1.5 border-b border-line-soft py-3">
                   <h3 className={`break-words font-medium ${item.riskLevel === 'high' ? 'text-warning' : 'text-ink'}`}>{item.title}</h3>
@@ -1034,7 +1054,7 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
                 <span>{t('agent.ketchup.secRunningHeading')}</span>
                 <span className={`${PILL_BASE} ${PRIMARY_TONE} tabular-nums`}>{feed.running.length}</span>
               </h2>
-              <div className="flex flex-col gap-2">
+              <div className="flex flex-col gap-0.5">
                 {feed.running.map((item) => (
                   <RunningRow key={item.id} item={item} chief={chief} onInspect={() => { void openRunningItemContext({ accountScope: normalizedScope, item }).catch(() => undefined); }} />
                 ))}
@@ -1049,7 +1069,7 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
                 <span>{t('agent.ketchup.secShippedHeading')}</span>
                 <span className="tabular-nums text-ink-3">{feed.shipped.length}</span>
               </h2>
-              <div className="grid grid-cols-1 gap-2.5 @min-[620px]/brief:grid-cols-2 [&>*:only-child]:col-span-full">
+              <div className="flex flex-col">
                 {feed.shipped.map((item) => (
                   <ShippedCard key={item.id} item={item} chief={chief} busy={busyRollbackId === item.id} onRollback={() => void handleRollback(item)}
                     onView={() => void runDecisionTask(item.id, accountScope => openDecisionOrigin({ accountScope, item }))} />
@@ -1060,7 +1080,8 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
         </div>
       </div>
 
-      <KetchupGoalBar key={normalizedScope} accountScope={normalizedScope} visibleBots={visibleBots} activeBotId={effectiveBotId} onSelectBot={selectBot} />
+      <KetchupGoalBar key={normalizedScope} empty={empty} accountScope={normalizedScope} visibleBots={visibleBots}
+        activeBotId={effectiveBotId} onSelectBot={selectBot} />
     </section>
   );
 }

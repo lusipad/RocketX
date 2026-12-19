@@ -1,20 +1,18 @@
 import { useEffect, useState } from 'react';
 import {
   ArrowRight,
-  BookOpen,
-  Check,
+  ChevronDown,
   Clock,
   Inbox,
   MessageSquare,
   PanelLeft,
   Settings,
   ShieldCheck,
-  Sparkles,
-  ZapOff,
 } from 'lucide-react';
 import { useT } from '../i18n';
 import {
   DEFAULT_LOOK_AROUND_WINDOW,
+  lookAroundSchedule,
   normalizeLookAroundSetting,
 } from '../lib/botLookAround';
 import { BUILTIN_BUTLER_BOT_ID } from '../lib/botProfiles';
@@ -26,6 +24,7 @@ import {
   type ButlerGuideProactiveMode,
 } from '../stores/butlerGuide';
 import { resolveButlerAccountScope } from '../stores/butlerMemory';
+import { usePartnerShelf } from '../stores/partners';
 import {
   DEFAULT_PROACTIVE_CHECKS,
   DEFAULT_RADAR_INTERVAL_MINUTES,
@@ -54,6 +53,21 @@ export interface ButlerGuideLowFreqOptions {
 const DEFAULT_LOCAL_SCOPE = 'local-user@local';
 const DEFAULT_LOW_FREQ_START_MINUTE = 9 * 60;
 
+// Keep the preview and the saved time window identical, including late starts.
+function guideCadence(options: ButlerGuideLowFreqOptions) {
+  const intervalMinutes = options.intervalMinutes === 240 ? 240 : 1440;
+  const startMinute =
+    typeof options.startMinute === 'number' && Number.isInteger(options.startMinute)
+      && options.startMinute >= 0 && options.startMinute < 23 * 60
+      ? options.startMinute
+      : DEFAULT_LOW_FREQ_START_MINUTE;
+  const endMinute = Math.min(
+    23 * 60 + 30,
+    Math.max(DEFAULT_LOOK_AROUND_WINDOW.end, startMinute + 60),
+  );
+  return { intervalMinutes, windowStartMinutes: startMinute, windowEndMinutes: endMinute };
+}
+
 /**
  * Applies the user's chosen proactive check preset from the Butler guide page
  * and persists guide completion for the account scope.
@@ -70,16 +84,7 @@ export function applyButlerGuideSelection(
     return;
   }
 
-  const intervalMinutes = options.intervalMinutes === 240 ? 240 : 1440;
-  const startMinute =
-    typeof options.startMinute === 'number' && Number.isInteger(options.startMinute)
-      && options.startMinute >= 0 && options.startMinute < 23 * 60
-      ? options.startMinute
-      : DEFAULT_LOW_FREQ_START_MINUTE;
-  const endMinute = Math.min(
-    23 * 60 + 30,
-    Math.max(DEFAULT_LOOK_AROUND_WINDOW.end, startMinute + 60),
-  );
+  const cadence = guideCadence(options);
   const weekdaysOnly = options.weekdaysOnly ?? true;
   const radarIntervalMinutes = options.radarIntervalMinutes ?? DEFAULT_RADAR_INTERVAL_MINUTES;
 
@@ -91,9 +96,7 @@ export function applyButlerGuideSelection(
   useBotLookAround.getState().hydrate(scope);
   useBotLookAround.getState().updateSetting(scope, BUILTIN_BUTLER_BOT_ID, {
     on: true,
-    intervalMinutes,
-    windowStartMinutes: startMinute,
-    windowEndMinutes: endMinute,
+    ...cadence,
     weekdaysOnly,
     autoVetoEnabled: false,
   });
@@ -108,13 +111,43 @@ export function applyButlerGuideSelection(
 }
 
 const selectClass =
-  'h-8 rounded-lg border border-line bg-surface-2 px-2.5 text-xs text-ink outline-none transition focus:border-primary';
+  'h-9 min-w-0 rounded-lg border border-line-strong bg-surface-4 px-2.5 text-xs text-ink transition-colors hover:border-ink-3 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary';
+
+function GuideMark() {
+  return (
+    <svg aria-hidden="true" viewBox="0 0 64 64" fill="none" className="group size-16 text-ink">
+      <g transform="rotate(-7 31 34)" stroke="currentColor" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M38 14H22C12 14 7 19 7 29v9c0 8 4 13 12 14v6l10-6h9c10 0 15-5 15-15v-7" />
+        <g className="transition-transform duration-200 group-hover:translate-x-0.5">
+          <path d="M22 30v6m15-6v6" strokeWidth="5" />
+        </g>
+      </g>
+      <path
+        className="origin-[51px_13px] fill-primary transition-transform duration-300 group-hover:rotate-45"
+        d="M51 1c1.6 8 4 10.4 12 12-8 1.6-10.4 4-12 12-1.6-8-4-10.4-12-12C47 11.4 49.4 9 51 1Z"
+      />
+    </svg>
+  );
+}
+
+const features = [
+  { icon: MessageSquare, title: 'agent.guide.featureChatTitle', description: 'agent.guide.featureChatDesc' },
+  { icon: Inbox, title: 'agent.guide.featureBriefingTitle', description: 'agent.guide.featureBriefingDesc' },
+  { icon: ShieldCheck, title: 'agent.guide.featureGuardrailsTitle', description: 'agent.guide.featureGuardrailsDesc' },
+] as const;
+
+const modes = [
+  { value: 'off', title: 'agent.guide.modeOffTitle', description: 'agent.guide.modeOffDesc' },
+  { value: 'low', title: 'agent.guide.modeLowTitle', description: 'agent.guide.modeLowDesc' },
+] as const;
 
 export function ButlerGuideSurface({ accountScope }: ButlerGuideSurfaceProps) {
   const t = useT();
   const authScope = useAuth(() => resolveButlerAccountScope());
   const scope = (accountScope ?? authScope).trim() || DEFAULT_LOCAL_SCOPE;
   const chief = useChiefIdentity(scope);
+  const { selected } = usePartnerShelf(scope);
+  const showGuideMark = !selected && chief.avatar === 'robot' && chief.variant === 'clay';
 
   const sidebarCollapsed = useUI((s) => s.butlerSidebarCollapsed);
   const toggleSidebar = useUI((s) => s.toggleButlerSidebarCollapsed);
@@ -148,7 +181,9 @@ export function ButlerGuideSurface({ accountScope }: ButlerGuideSurfaceProps) {
     currentCadence.intervalMinutes === 240 ? 240 : 1440,
   );
   const [startMinute, setStartMinute] = useState<number>(() =>
-    currentLook.intervalMinutes !== undefined ? currentCadence.start : DEFAULT_LOW_FREQ_START_MINUTE,
+    currentLook.intervalMinutes !== undefined && currentCadence.start < 23 * 60
+      ? currentCadence.start
+      : DEFAULT_LOW_FREQ_START_MINUTE,
   );
   const [weekdaysOnly, setWeekdaysOnly] = useState<boolean>(() => currentLook.weekdaysOnly);
   const [radarInterval, setRadarInterval] = useState<15 | 30 | 60>(() => {
@@ -162,13 +197,10 @@ export function ButlerGuideSurface({ accountScope }: ButlerGuideSurfaceProps) {
     setMode(currentEnabled ? 'low' : 'off');
   }, [currentEnabled, scope]);
 
+  const options = { intervalMinutes: lowInterval, startMinute, weekdaysOnly, radarIntervalMinutes: radarInterval };
+  const schedule = lookAroundSchedule({ ...currentLook, ...guideCadence(options), weekdaysOnly });
   const finishAndGo = (target: 'ketchup' | 'conversation') => {
-    applyButlerGuideSelection(scope, mode, {
-      intervalMinutes: lowInterval,
-      startMinute,
-      weekdaysOnly,
-      radarIntervalMinutes: radarInterval,
-    });
+    applyButlerGuideSelection(scope, mode, options);
     useUI.getState().setButlerView(target);
   };
 
@@ -184,204 +216,108 @@ export function ButlerGuideSurface({ accountScope }: ButlerGuideSurfaceProps) {
     <section
       data-testid="butler-guide-surface"
       aria-label={t('agent.guide.regionAria')}
-      className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-surface-2"
+      className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-surface-3 text-ink"
     >
-      <header className="rcx-glass-header flex h-[52px] min-h-[52px] shrink-0 items-center justify-between gap-3 border-b border-line bg-surface-3 px-5 max-lg:pl-32 max-sm:pr-2 max-sm:pl-14">
-        <div className="flex min-w-0 items-center gap-2.5">
-          {sidebarCollapsed ? (
-            <button
-              type="button"
-              onClick={toggleSidebar}
-              title={t('butler.sidebar.expandTitle')}
-              aria-label={t('butler.sidebar.expandAria')}
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-ink-3 transition-colors hover:bg-fill-hover hover:text-ink"
-            >
-              <PanelLeft size={16} aria-hidden="true" />
-            </button>
-          ) : null}
-          <BookOpen size={15} className="shrink-0 text-primary" aria-hidden="true" />
-          <span className="truncate text-sm font-semibold text-ink">{t('agent.guide.topTitle')}</span>
-        </div>
+      <header className="flex h-[52px] min-h-[52px] items-center gap-2 px-5 max-lg:pl-32 max-sm:pr-2">
+        {sidebarCollapsed ? (
+          <button
+            type="button"
+            onClick={toggleSidebar}
+            title={t('butler.sidebar.expandTitle')}
+            aria-label={t('butler.sidebar.expandAria')}
+            className="hidden size-8 shrink-0 items-center justify-center rounded-lg text-ink-2 transition-colors hover:bg-fill-hover hover:text-ink lg:flex"
+          >
+            <PanelLeft size={16} aria-hidden="true" />
+          </button>
+        ) : null}
+        <span className="truncate text-sm font-medium max-sm:sr-only">{t('agent.guide.topTitle')}</span>
         <button
           type="button"
           data-testid="butler-guide-skip-btn"
           onClick={skipAndKeepCurrent}
-          className="inline-flex h-7 shrink-0 items-center rounded-lg px-2.5 text-xs font-medium text-ink-2 transition hover:bg-fill-hover hover:text-ink"
+          className="ml-auto h-8 shrink-0 rounded-lg px-3 text-xs text-ink-2 transition-colors hover:bg-fill-hover hover:text-ink"
         >
           {t('agent.guide.skipBtn')}
         </button>
       </header>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-7 sm:py-8">
-        <div className="mx-auto flex w-full max-w-[820px] flex-col gap-6">
-          {/* Hero */}
-          <div className="rounded-2xl border border-line bg-surface-4 p-5 shadow-raise sm:p-6">
-            <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
-              <div className="shrink-0">
-                <PartnerAvatar {...chief} size={56} />
-              </div>
-              <div className="min-w-0 flex-1 space-y-1.5">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h1 className="text-lg font-semibold tracking-tight text-ink sm:text-xl">
-                    {t('agent.guide.heroTitle', { name: chief.name })}
-                  </h1>
-                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-2xs font-semibold text-emerald-600 dark:text-emerald-400">
-                    <ZapOff size={11} aria-hidden="true" />
-                    {t('agent.guide.zeroTokenBadge')}
-                  </span>
-                </div>
-                <p className="text-sm leading-relaxed text-ink-2">
-                  {t('agent.guide.heroSubtitle')}
-                </p>
-              </div>
-            </div>
-
-            {!engineReady && !aiRuntimeProbing ? (
-              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warning/35 bg-warning/10 px-3.5 py-2.5 text-xs">
-                <span className="text-ink-2">{t('agent.guide.engineNotReadyHint')}</span>
-                <button
-                  type="button"
-                  onClick={() => useUI.getState().setModule('settings', 'ai')}
-                  className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-line bg-surface-4 px-2.5 font-medium text-ink transition hover:bg-fill-hover"
-                >
-                  <Settings size={13} aria-hidden="true" />
-                  {t('agent.guide.configureEngineBtn')}
-                </button>
-              </div>
-            ) : null}
+      <div className="min-h-0 flex-1 overflow-y-auto px-5 pt-[clamp(1.5rem,calc(30dvh-10rem),11rem)] pb-10">
+        <div className="@container mx-auto max-w-[536px]">
+          <div className="flex flex-col items-center text-center">
+            {showGuideMark ? <GuideMark /> : <PartnerAvatar {...chief} size={64} />}
+            <h1 className="mt-4 max-w-full text-2xl font-semibold tracking-tight text-balance wrap-anywhere @sm:text-3xl">
+              {t('agent.guide.heroTitle', { name: chief.name })}
+            </h1>
+            <p className="mt-2 text-sm text-balance text-ink-2">{t('agent.guide.heroSubtitle')}</p>
+            <details className="group mt-1.5 w-full">
+              <summary className="mx-auto flex min-h-8 w-fit cursor-pointer list-none items-center gap-1 rounded-lg px-2.5 text-xs text-ink-2 transition-colors hover:bg-fill-hover hover:text-ink [&::-webkit-details-marker]:hidden">
+                {t('agent.guide.featuresHeading')}
+                <ChevronDown size={14} className="transition-transform group-open:rotate-180" aria-hidden="true" />
+              </summary>
+              <ul className="mt-2 space-y-3 rounded-xl bg-surface-2 p-4 text-left text-xs">
+                {features.map(({ icon: Icon, title, description }) => (
+                  <li key={title} className="flex gap-3">
+                    <Icon size={16} aria-hidden="true" className="mt-0.5 shrink-0 text-ink-2" />
+                    <div>
+                      <h2 className="font-medium">{t(title)}</h2>
+                      <p className="text-ink-2">{t(description)}</p>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </details>
           </div>
 
-          {/* Capabilities overview */}
-          <section aria-labelledby="butler-guide-features-heading" className="space-y-3">
-            <h2 id="butler-guide-features-heading" className="text-xs font-semibold text-ink-2">
-              {t('agent.guide.featuresHeading')}
-            </h2>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <div className="rounded-2xl border border-line bg-surface-4 p-4 shadow-raise">
-                <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-primary-light text-primary">
-                  <MessageSquare size={16} aria-hidden="true" />
-                </div>
-                <h3 className="mt-3 text-sm font-semibold text-ink">
-                  {t('agent.guide.featureChatTitle')}
-                </h3>
-                <p className="mt-1 text-xs leading-relaxed text-ink-3">
-                  {t('agent.guide.featureChatDesc')}
-                </p>
-              </div>
-
-              <div className="rounded-2xl border border-line bg-surface-4 p-4 shadow-raise">
-                <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-primary-light text-primary">
-                  <Inbox size={16} aria-hidden="true" />
-                </div>
-                <h3 className="mt-3 text-sm font-semibold text-ink">
-                  {t('agent.guide.featureBriefingTitle')}
-                </h3>
-                <p className="mt-1 text-xs leading-relaxed text-ink-3">
-                  {t('agent.guide.featureBriefingDesc')}
-                </p>
-              </div>
-
-              <div className="rounded-2xl border border-line bg-surface-4 p-4 shadow-raise">
-                <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-primary-light text-primary">
-                  <ShieldCheck size={16} aria-hidden="true" />
-                </div>
-                <h3 className="mt-3 text-sm font-semibold text-ink">
-                  {t('agent.guide.featureGuardrailsTitle')}
-                </h3>
-                <p className="mt-1 text-xs leading-relaxed text-ink-3">
-                  {t('agent.guide.featureGuardrailsDesc')}
-                </p>
-              </div>
-            </div>
-          </section>
-
-          {/* Proactive check & token budget selector */}
-          <section
-            aria-labelledby="butler-guide-proactive-heading"
-            className="space-y-3 rounded-2xl border border-line bg-surface-4 p-5 shadow-raise"
-          >
-            <div className="space-y-1">
-              <div className="flex items-center gap-2">
-                <Sparkles size={15} className="text-primary" aria-hidden="true" />
-                <h2 id="butler-guide-proactive-heading" className="text-sm font-semibold text-ink">
-                  {t('agent.guide.proactiveHeading')}
-                </h2>
-              </div>
-              <p className="text-xs leading-relaxed text-ink-3">
-                {t('agent.guide.proactiveDesc')}
-              </p>
-            </div>
-
-            <div role="radiogroup" aria-labelledby="butler-guide-proactive-heading" className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              {/* Option 1: Off (default) */}
+          {!engineReady && !aiRuntimeProbing ? (
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-center text-xs text-ink-2">
+              <span>{t('agent.guide.engineNotReadyHint')}</span>
               <button
                 type="button"
-                role="radio"
-                aria-checked={mode === 'off'}
-                data-testid="butler-guide-mode-off"
-                onClick={() => setMode('off')}
-                className={`flex flex-col items-start gap-2 rounded-xl border p-4 text-left transition ${
-                  mode === 'off'
-                    ? 'border-primary bg-primary-light/55 ring-1 ring-primary/25'
-                    : 'border-line bg-surface-2/70 hover:border-line-strong'
-                }`}
+                onClick={() => useUI.getState().setModule('settings', 'ai')}
+                className="inline-flex min-h-7 items-center gap-1.5 rounded-lg px-2 font-medium text-ink underline decoration-ink-4 underline-offset-4 transition hover:bg-fill-hover hover:decoration-ink"
               >
-                <div className="flex w-full items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-ink">
-                    <ZapOff size={15} className={mode === 'off' ? 'text-primary' : 'text-ink-3'} aria-hidden="true" />
-                    {t('agent.guide.modeOffTitle')}
-                  </span>
-                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-2xs font-semibold text-emerald-600 dark:text-emerald-400">
-                    {t('agent.guide.modeOffBadge')}
-                  </span>
-                </div>
-                <p className="text-xs leading-relaxed text-ink-2">
-                  {t('agent.guide.modeOffDesc')}
-                </p>
-                <span className="mt-auto inline-flex items-center gap-1 pt-1 text-xs font-medium text-ink-3">
-                  {mode === 'off' ? <Check size={12} className="text-primary" aria-hidden="true" /> : null}
-                  {t('agent.guide.modeOffCost')}
-                </span>
+                <Settings size={14} aria-hidden="true" />
+                {t('agent.guide.configureEngineBtn')}
               </button>
+            </div>
+          ) : null}
 
-              {/* Option 2: Low-frequency */}
-              <button
-                type="button"
-                role="radio"
-                aria-checked={mode === 'low'}
-                data-testid="butler-guide-mode-low"
-                onClick={() => setMode('low')}
-                className={`flex flex-col items-start gap-2 rounded-xl border p-4 text-left transition ${
-                  mode === 'low'
-                    ? 'border-primary bg-primary-light/55 ring-1 ring-primary/25'
-                    : 'border-line bg-surface-2/70 hover:border-line-strong'
-                }`}
-              >
-                <div className="flex w-full items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-ink">
-                    <Clock size={15} className={mode === 'low' ? 'text-primary' : 'text-ink-3'} aria-hidden="true" />
-                    {t('agent.guide.modeLowTitle')}
+          <fieldset className="mt-7 min-w-0">
+            <legend className="mb-2 text-sm font-medium">{t('agent.guide.proactiveHeading')}</legend>
+            <div className="divide-y divide-line rounded-2xl border border-line-strong">
+              {modes.map(({ value, title, description }) => (
+                <label
+                  key={value}
+                  className="flex cursor-pointer items-start gap-3 px-4 py-3.5 transition-colors first:rounded-t-2xl last:rounded-b-2xl hover:bg-fill-hover has-checked:bg-surface-2 has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-primary"
+                >
+                  <input
+                    type="radio"
+                    name="butler-guide-mode"
+                    value={value}
+                    checked={mode === value}
+                    aria-checked={mode === value}
+                    data-testid={`butler-guide-mode-${value}`}
+                    onChange={() => setMode(value)}
+                    className="mt-1 size-4 shrink-0 cursor-pointer accent-ink focus-visible:outline-none"
+                  />
+                  <span className="min-w-0">
+                    <span className="flex flex-wrap items-center gap-x-2 text-sm font-medium">
+                      {t(title)}
+                      {value === 'off' && (
+                        <span className="rounded-full bg-fill-active px-2 text-2xs font-normal text-ink-2">
+                          {t('agent.guide.modeOffBadge')}
+                        </span>
+                      )}
+                    </span>
+                    <span className="mt-0.5 block text-xs text-ink-2">{t(description)}</span>
                   </span>
-                  <span className="inline-flex items-center gap-1 rounded-full bg-primary/12 px-2 py-0.5 text-2xs font-semibold text-primary">
-                    {t('agent.guide.modeLowBadge')}
-                  </span>
-                </div>
-                <p className="text-xs leading-relaxed text-ink-2">
-                  {t('agent.guide.modeLowDesc')}
-                </p>
-                <span className="mt-auto inline-flex items-center gap-1 pt-1 text-xs font-medium text-ink-3">
-                  {mode === 'low' ? <Check size={12} className="text-primary" aria-hidden="true" /> : null}
-                  {t('agent.guide.modeLowCost')}
-                </span>
-              </button>
+                </label>
+              ))}
             </div>
 
             {mode === 'low' ? (
-              <div
-                data-testid="butler-guide-low-options"
-                className="space-y-3 rounded-xl border border-line-soft bg-surface-2/80 p-3.5 text-xs"
-              >
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div data-testid="butler-guide-low-options" className="mt-4 space-y-3 text-xs">
+                <div className="grid grid-cols-1 gap-3 @md:grid-cols-3">
                   <label className="flex flex-col gap-1">
                     <span className="text-xs font-medium text-ink-2">{t('agent.guide.lowCadenceLabel')}</span>
                     <select
@@ -400,6 +336,7 @@ export function ButlerGuideSurface({ accountScope }: ButlerGuideSurfaceProps) {
                     <input
                       type="time"
                       step={1800}
+                      max="22:59"
                       aria-label={t('agent.guide.lowTimeLabel')}
                       value={formatMinuteOfDay(startMinute)}
                       onChange={(e) => {
@@ -427,48 +364,49 @@ export function ButlerGuideSurface({ accountScope }: ButlerGuideSurfaceProps) {
                     </select>
                   </label>
                 </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                  <label className="inline-flex items-center gap-2 text-xs text-ink-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="inline-flex min-h-7 cursor-pointer items-center gap-2 text-ink-2">
                     <input
                       type="checkbox"
+                      className="size-4 cursor-pointer accent-ink"
                       checked={weekdaysOnly}
                       onChange={(e) => setWeekdaysOnly(e.target.checked)}
                     />
                     {t('agent.bots.lookAround.weekdaysOnlyLabel')}
                   </label>
-                  <span className="text-xs text-ink-3">{t('agent.guide.lowExtraOffNote')}</span>
+                  <output className="inline-flex items-center gap-1.5 text-ink-2 tabular-nums">
+                    <Clock size={14} aria-hidden="true" />
+                    {t(weekdaysOnly ? 'agent.guide.weekdayPreview' : 'agent.guide.dailyPreview', {
+                      times: schedule.slotMinutes.map(formatMinuteOfDay).join(' · '),
+                    })}
+                  </output>
                 </div>
+                <p className="text-ink-3">{t('agent.guide.lowExtraOffNote')}</p>
               </div>
             ) : null}
+          </fieldset>
 
-            <p className="text-xs leading-relaxed text-ink-3">
-              {t('agent.guide.changeLaterNote')}
-            </p>
-          </section>
-
-          {/* Actions */}
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <div className="mt-7 flex flex-col items-stretch justify-center gap-2 @sm:flex-row">
             <button
               type="button"
               data-testid="butler-guide-chat-btn"
               onClick={() => finishAndGo('conversation')}
-              className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-line bg-surface-4 px-4 text-xs font-medium text-ink transition hover:border-line-strong hover:bg-fill-hover"
+              className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-line-strong px-4 text-sm font-medium transition-colors hover:bg-fill-hover active:bg-fill-active"
             >
-              <MessageSquare size={14} aria-hidden="true" />
+              <MessageSquare size={16} aria-hidden="true" />
               {t('agent.guide.startChatBtn')}
             </button>
-
             <button
               type="button"
               data-testid="butler-guide-start-btn"
               onClick={() => finishAndGo('ketchup')}
-              className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-primary px-5 text-xs font-semibold text-white shadow-raise transition hover:bg-primary-hover"
+              className="group inline-flex min-h-10 items-center justify-center gap-2 rounded-xl bg-(--action-bg) px-5 text-sm font-medium text-(color:--action-fg) transition hover:opacity-90 active:scale-[0.98]"
             >
-              <span>{t(mode === 'off' ? 'agent.guide.confirmOffBtn' : 'agent.guide.confirmLowBtn')}</span>
-              <ArrowRight size={14} aria-hidden="true" />
+              {t(mode === 'off' ? 'agent.guide.confirmOffBtn' : 'agent.guide.confirmLowBtn')}
+              <ArrowRight size={16} aria-hidden="true" className="transition-transform group-hover:translate-x-0.5" />
             </button>
           </div>
+          <p className="mt-4 text-center text-xs text-balance text-ink-3">{t('agent.guide.changeLaterNote')}</p>
         </div>
       </div>
     </section>

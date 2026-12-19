@@ -58,10 +58,27 @@ async function mountShell(page: Page, initialView: 'conversation' | 'kanban' = '
     document.querySelector<HTMLElement>('#root')!.style.display = 'none';
     const host = document.createElement('div'); host.id = 'work-first-shell'; host.style.cssText = 'height:100vh;display:flex;min-width:0'; document.body.append(host);
     const React = react.default ?? react;
-    (dom.default ?? dom).createRoot(host).render(React.createElement(React.StrictMode, null,
-      React.createElement(rail.default, { onOpenShortcuts: () => {} }),
-      React.createElement('div', { style: { flex: 1, minWidth: 0 } }, React.createElement(shell.default)),
-    ));
+    // Follow MainPage's frame transitions without remounting the workspace or its drafts.
+    const mobile = window.matchMedia('(max-width: 1023px)');
+    function Frame() {
+      const collapsed = useUI((state: any) => state.butlerSidebarCollapsed);
+      const small = React.useSyncExternalStore((notify: () => void) => {
+        mobile.addEventListener('change', notify);
+        return () => mobile.removeEventListener('change', notify);
+      }, () => mobile.matches);
+      const frame = small ? 'mobile' : collapsed ? undefined : 'assistant';
+      return React.createElement('div', {
+        'data-frame': frame,
+        className: 'rx-shell main-page-butler relative flex h-full w-full min-h-0 min-w-0 overflow-hidden bg-surface-1',
+      },
+        React.createElement(rail.default, { frame, onOpenShortcuts: () => {} }),
+        React.createElement('div', {
+          'data-module': 'butler-view',
+          className: 'rcx-app-stage flex min-h-0 min-w-0 flex-1 overflow-hidden bg-surface-3',
+        }, React.createElement(shell.default)),
+      );
+    }
+    (dom.default ?? dom).createRoot(host).render(React.createElement(React.StrictMode, null, React.createElement(Frame)));
   }, initialView);
 }
 
@@ -81,8 +98,13 @@ test('管家直达当前工作与同版证据，切回保留输入和手动侧�
   await notices.getByRole('button', { name: /待补充.*确认发布范围/ }).click();
   await expect(host.getByRole('complementary', { name: '工作详情' })).toContainText('确认发布范围');
   await host.getByRole('button', { name: '返回我的工作', exact: true }).click();
-  await expect(host.locator('.butler-surface-layout > aside')).toHaveCSS('width', '248px');
-  await host.getByRole('button', { name: '收起会话列表', exact: true }).click();
+  const shell = host.locator('.rx-shell');
+  await expect(shell).toHaveAttribute('data-frame', 'assistant');
+  await expect(shell.locator('> .rx-rail')).toHaveAttribute('data-frame', 'assistant');
+  await expect.poll(async () => (await host.locator('.butler-surface-layout > aside').boundingBox())?.width)
+    .toBeCloseTo(Math.min(312, Math.max(248, 1280 * .215)), 1);
+  await shell.locator('.workspace-chrome').getByRole('button', { name: '收起会话列表', exact: true }).click();
+  await expect(shell).not.toHaveAttribute('data-frame', 'assistant');
   await host.getByRole('button', { name: '返回管家', exact: true }).click();
   await expect(input).toHaveValue('先保留这段草稿。');
   await expect(host.getByRole('button', { name: '展开会话列表', exact: true })).toBeVisible();
@@ -92,6 +114,8 @@ test('管家直达当前工作与同版证据，切回保留输入和手动侧�
   await expect(detail.getByText('三次重连都只发送了一条消息。', { exact: true })).toBeVisible();
   await host.getByRole('button', { name: '返回我的工作', exact: true }).click();
   await page.setViewportSize({ width: 390, height: 844 });
+  await expect(shell).toHaveAttribute('data-frame', 'mobile');
+  await expect(shell.locator('> .rx-rail')).toHaveAttribute('data-frame', 'mobile');
   const toggle = host.getByRole('button', { name: '打开任务列表', exact: true });
   await toggle.click();
   const drawer = host.getByRole('dialog', { name: '任务列表' });
@@ -112,6 +136,7 @@ test('管家直达当前工作与同版证据，切回保留输入和手动侧�
     return item.contains(hit) || { hit: hit?.outerHTML.slice(0, 180), header: el.previousElementSibling?.getBoundingClientRect().toJSON(), first: rect.toJSON() };
   })).toBe(true);
   expect(await host.evaluate(element => element.scrollWidth <= innerWidth)).toBe(true);
+  await expect(host.locator('.work-first-conversation-header')).toHaveCSS('height', '46px');
   await page.screenshot({ path: `${shots}/home-390.png`, animations: 'disabled' });
   await host.getByRole('button', { name: '工作看板', exact: true }).click();
   await expect(host.getByRole('region', { name: '工作看板' })).toBeVisible();
@@ -131,17 +156,37 @@ test('完整日常界面突出工作和下一步，桌面与窄窗均可操作',
   const back = host.getByRole('button', { name: /返回.*工作|关闭卡片工作面|返回列表/ }).first();
   await back.click();
   await page.setViewportSize({ width: 900, height: 900 });
+  await expect(host.locator('.rx-shell')).toHaveAttribute('data-frame', 'mobile');
   await host.locator('.work-first-groups').evaluate((element) => { element.scrollTop = 0; });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.screenshot({ path: `${output}/work-list-900.png`, fullPage: true });
   await page.setViewportSize({ width: 1440, height: 960 });
+  await expect(host.locator('.rx-shell')).toHaveAttribute('data-frame', 'assistant');
   await host.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^对话$/ }).click();
   await expect(host.getByRole('heading', { name: '有什么事交给我？', exact: true })).toBeVisible();
-  await page.screenshot({ path: `${output}/assistant-1440.png`, fullPage: true });
+  const composer = host.locator('.work-first-composer');
+  await expect(composer).toHaveCSS('width', '740px');
+  await expect(composer).toHaveCSS('border-radius', '19px');
+  await expect(host.locator('.conversation-context')).toHaveCSS('width', '740px');
+  await expect(host.locator('.work-first-suggestions button')).toHaveCount(3);
+  await page.screenshot({ path: `${output}/assistant-1440.png`, fullPage: true, animations: 'disabled' });
   await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
   await expect(host.locator('.work-first-suggestions button').first()).toHaveCSS('background-color', 'rgb(255, 255, 255)');
   await expect(host.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^对话$/ })).toHaveCSS('color', 'rgb(22, 25, 32)');
   await page.screenshot({ path: `${output}/assistant-light-1440.png`, fullPage: true, animations: 'disabled' });
+  const showTable = (columns: number) => page.evaluate(async (columns) => {
+    const { useCodexWorkspace } = await new Function('return import("/src/stores/codexWorkspace.ts")')();
+    const labels = Array.from({ length: columns }, (_, index) => String(index + 1));
+    const text = [labels, labels.map(() => '---'), labels].map(values => '| ' + values.join(' | ') + ' |').join('\n');
+    useCodexWorkspace.setState({ messages: [{ id: 'columns-' + columns, role: 'assistant', text }] });
+  }, columns);
+  await showTable(2);
+  await expect(host.getByRole('columnheader')).toHaveCount(2);
+  const transcript = host.locator('.codex-native-transcript-inner');
+  await expect(transcript).toHaveCSS('width', '740px');
+  await showTable(5);
+  await expect(host.getByRole('columnheader')).toHaveCount(5);
+  await expect.poll(async () => (await transcript.boundingBox())?.width).toBeGreaterThan(740);
 });
 
 test('管家按当前工作和已结束轮次只读一次原端结果，来源不匹配时保留可看的验证记录', async ({ page }) => {

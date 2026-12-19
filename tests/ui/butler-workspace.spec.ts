@@ -32,6 +32,7 @@ async function installWorkspaceRuntime(page: Page): Promise<void> {
     const testWindow = window as typeof window & {
       __codexMethods?: string[];
       __codexTurns?: Array<{ text: string; mode: string }>;
+      __onNextTurn?: (complete: () => void) => void;
       __codexControllerOptions?: Record<string, (...args: any[]) => any>;
       __codexCatalog?: any;
       __codexControllerCount?: number;
@@ -313,7 +314,7 @@ async function installWorkspaceRuntime(page: Page): Promise<void> {
             : `已处理：${text}`;
           testWindow.__codexTurns!.push({ text, mode: 'start' });
           const turnId = `turn-${testWindow.__codexTurns!.length}`;
-          setTimeout(() => {
+          const completeTurn = () => {
             options.onNotification?.('turn/started', { threadId, turn: { id: turnId } });
             options.onNotification?.('item/started', {
               threadId,
@@ -392,7 +393,11 @@ async function installWorkspaceRuntime(page: Page): Promise<void> {
               ],
             }]);
             options.onNotification?.('turn/completed', { threadId, turn: { id: turnId, status: 'completed' } });
-          }, 1_200);
+          };
+          const hold = testWindow.__onNextTurn;
+          delete testWindow.__onNextTurn;
+          if (hold) hold(completeTurn);
+          else setTimeout(completeTurn, 1_200);
           return turnId;
         },
         steerTurn: async (_threadId: string, _turnId: string, input: Array<{ text?: string }>) => {
@@ -1710,6 +1715,12 @@ test('运行中默认 Steer，也可切为 Queue，停止按钮独立可达', as
   await openWorkspace(page);
   await page.getByRole('navigation', { name: 'Codex 对话历史' }).getByRole('button', { name: /^候选版本准备/ }).click();
   const composer = page.getByLabel('给管家的要求');
+  // Keep the first mock turn running until both follow-up modes have been exercised.
+  type TurnControl = Window & { __onNextTurn?: (complete: () => void) => void; __finishTurn?: () => void };
+  await page.evaluate(() => {
+    const runtime = window as TurnControl;
+    runtime.__onNextTurn = complete => { runtime.__finishTurn = complete; };
+  });
   await composer.fill('先检查测试');
   await page.getByRole('button', { name: '发送', exact: true }).click();
   await expect(page.getByRole('button', { name: '停止任务' })).toBeVisible();
@@ -1730,7 +1741,13 @@ test('运行中默认 Steer，也可切为 Queue，停止按钮独立可达', as
   await composer.fill('然后检查发布门禁');
   await page.getByRole('button', { name: '发送后续消息' }).click();
   await expect(page.getByText('已排队 1 条')).toBeVisible();
+  await page.evaluate(() => {
+    const runtime = window as TurnControl;
+    runtime.__finishTurn!();
+    delete runtime.__finishTurn;
+  });
   await expect(page.getByText(/已处理：先检查测试/)).toBeVisible();
+  await expect(page.getByText(/已处理：然后检查发布门禁/)).toBeVisible();
 });
 
 test('对话列表可在原位重命名和归档原生 Thread', async ({ page }) => {

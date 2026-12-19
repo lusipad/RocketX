@@ -662,6 +662,11 @@ export const enChat = {
   'chat.newChat.privateGroup': 'Private group (invite-only)',
 
   // ConversationList
+  'chat.conv.actions': 'Manage chat · {name}',
+  'chat.conv.noMatch': 'No matching conversations',
+  'chat.conv.closeSearch': 'Close filter',
+  'chat.conv.searchPlaceholder': 'Name, alias or Pinyin',
+  'chat.conv.search': 'Filter this list',
   'chat.conv.editAlias': 'Edit alias',
   'chat.conv.setAlias': 'Set alias',
   'chat.conv.unfavorite': 'Remove from favorites',
@@ -694,13 +699,15 @@ export const enChat = {
   'chat.conv.emptyFiltered': 'No {filter} yet',
 
   // ChatArea
+  'chat.area.startConversation': 'New chat',
+  'chat.area.findConversation': 'Find a chat',
   'chat.area.autoHostingFailed': 'Failed to auto-start AI hosting',
   'chat.area.localModeTitle': 'Local Mode',
   'chat.area.localModeDesc': 'Not signed in to a Rocket.Chat server. AI Butler, unified board, isolated Git Worktree subagents, to-dos, and calendar are ready with all data stored locally.',
   'chat.area.openButler': 'Open AI Butler',
   'chat.area.openTodos': 'Open Board / To-Dos',
   'chat.area.connectRc': 'Connect to Rocket.Chat',
-  'chat.area.emptySelect': 'Select a conversation to start messaging',
+  'chat.area.emptySelect': 'Start a conversation',
   'chat.area.emptyTipPrefix': 'Tip:',
   'chat.area.emptyTipSuffix': 'to switch conversations',
   'chat.area.agent.running': 'Working',
@@ -719,6 +726,7 @@ export const enChat = {
   'chat.area.openAiControlAria': 'Open AI hosting panel',
   'chat.area.openAiControlTooltip': 'Open shared AI hosting · {status}{env} · Hosted by @{username}',
   'chat.area.typing': '{names} typing…',
+  'chat.area.backToList': 'Back to chats',
   'chat.area.backToParent': 'Back to parent room',
   'chat.area.fromParent': 'From {name}',
   'chat.area.parentFallback': 'parent room',
@@ -743,6 +751,10 @@ export const enChat = {
   'chat.area.dropFilesHint': 'Drop to send files',
 
   // Composer
+  'chat.composer.lineBreak': 'Alt + Enter for a new line',
+  'chat.composer.ctrlEnterSend': 'Ctrl + Enter to send',
+  'chat.composer.inputLabel': 'Type a message',
+  'chat.composer.tools': 'More messaging tools',
   'chat.composer.notifyAll': 'Notify everyone',
   'chat.composer.notifyHere': 'Notify online members',
   'chat.composer.stickerCollisionFallback': 'An emoji with the same name already exists on the server; sent as an image attachment instead.',
@@ -807,6 +819,7 @@ export const enChat = {
   'chat.messageList.batchDeleteTooltip': 'Delete your selected messages',
   'chat.messageList.loadingOlder': 'Loading older messages…',
   'chat.messageList.scrollForOlder': 'Scroll up to load older messages',
+  'chat.messageList.navigation': 'Chat history. Use the arrow keys to browse messages and Enter to open actions.',
   'chat.messageList.empty': 'No messages yet. Say something!',
   'chat.messageList.unreadDivider': 'New messages',
   'chat.messageList.backToLatest': 'Jump to latest',
@@ -814,6 +827,7 @@ export const enChat = {
   'chat.messageList.newMessagesOne': '{count} new message',
   'chat.messageList.newMessagesOther': '{count} new messages',
 
+  'chat.message.actions': 'Message actions',
   'chat.message.clickToLoad': 'Click to load',
   'chat.message.imageLoadFailed': '[Failed to load image: {name}]',
   'chat.message.downloadCanceled': 'Download canceled',

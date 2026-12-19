@@ -50,7 +50,7 @@ function ConversationReply({ candidate, scope, onOpen, children }: {
     void fetchReply().catch(() => {});
     return () => { active = false; };
   }, [key, scope, card.id, turnId, sessionId, nativeThreadId, sourceScope, executionProfileId]);
-  return reply ? <button type="button" onClick={() => onOpen({ id: card.id, target: 'reply', turnId, sessionId })}>
+  return reply ? <button type="button" title={reply.text.slice(0, 240)} onClick={() => onOpen({ id: card.id, target: 'reply', turnId, sessionId })}>
     <span>{reply.historical ? t('butler.brief.historicalReply') : t('butler.brief.executorReply')}</span><strong>{card.title}</strong><small>{reply.text}</small><ArrowUpRight size={14} />
   </button> : children;
 }
@@ -150,12 +150,12 @@ export default function ButlerConversationBrief({ onOpen }: { onOpen: (target: C
     } catch { /* Older records may lack their original source configuration. */ }
   }
   if (!waiting && !resultCard && !reply) return null;
-  const evidenceNotice = resultCard && <button type="button" onClick={() => onOpen({ id: resultCard.id, target: 'evidence' })}>
+  const evidenceNotice = resultCard && <button type="button" title={result.summary || result.title} onClick={() => onOpen({ id: resultCard.id, target: 'evidence' })}>
     <span>{result.kind === 'agent_report' ? t('butler.brief.executorReport') : t('butler.brief.latestRecord')}</span>
     <strong>{resultCard.title}</strong><small>{result.summary || result.title}</small><ArrowUpRight size={14} />
   </button>;
   return <nav aria-label={t('butler.brief.noticesAria')} className="butler-work-notices">
-    {waiting && <button type="button" onClick={() => onOpen({ id: waiting.card.id, sessionId: waiting.sessionId })}>
+    {waiting && <button type="button" title={waiting.detail || waiting.card.title} onClick={() => onOpen({ id: waiting.card.id, sessionId: waiting.sessionId })}>
       <span className="text-warning">{waiting.label}</span>
       <strong>{waiting.card.title}</strong>{waiting.detail && <small>{waiting.detail}</small>}<ArrowUpRight size={14} />
     </button>}
