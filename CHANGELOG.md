@@ -1,5 +1,21 @@
 # 更新日志
 
+## v0.62.0 - 2026-12-27
+
+### Multica 四空间工作台、统一执行运行时与多视图协作
+
+- 重构 RocketX 桌面壳层与四空间导航体系（`NavRail.tsx`、`SpaceSidebarShell.tsx`、`WorkPanelPage.tsx`、`TeamPage.tsx`、`AutopilotsPage.tsx`、`DocsPage.tsx`、`QuickSwitcher.tsx`、`FloatingChiefChat.tsx`）：收拢一级导航为「工作 / 消息 / 团队 / 自动化」并保持 Option 3 深海蓝侧栏与青白画布；新增可折叠/拖拽调宽的二级侧栏、跨空间全局命令面板（`Ctrl+K`）与可拖拽缩放的总管家浮窗（`Ctrl+Shift+J`），并在本地模式底栏直出「连接 Rocket.Chat」入口。
+- 落地统一 SQLite 工作账本与实时执行运行时（`butler_ledger.rs`、`butler_worktree.rs`、`bot_webhook.rs`、`pi.rs`、`workRunExecutor.ts`、`workRunQueue.ts`、`workWakeupScheduler.ts`、`BotWakeupBridge.tsx`）：新增 `work_runs`、`work_run_events`、`work_comments`、`work_squads`、`work_squad_handoffs`、`work_labels`、`work_notifications`、`work_wakeups`、`work_dependencies`（带 Rust DFS 成环校验）、`work_projects`、`work_views`、`work_docs` 及 `work_doc_revisions`（乐观并发与版本回滚）；支持每卡串行锁、同卡同员工消息合并（Coalesce）、真实 Token/Prompt Cache 统计、实时纠偏（Steer）、隔离 `.git` 沙箱 worktree、项目 `localDir` 自动绑定与启动孤儿运行回收。
+- 补齐 Multica 级工作与自动化体验（`WorkInboxView.tsx`、`WorkSpaceBoard.tsx`、`WorkAdvancedViews.tsx`、`WorkProjectDetail.tsx`、`WorkUnifiedTimelineView.tsx`、`SquadDetailDrawer.tsx`、`WebhookDeliveriesPanel.tsx`、`ButlerRoutines.tsx`、`ButlerPluginsPage.tsx`）：收件箱支持 `J/K/E/Shift+E/H/U/Z` 键盘流、暂缓/归档解耦与撤销栈、倒计时否决队列、员工主动发现建议及「一键转工作卡并开跑」；工作区提供列表/看板/表格/泳道/甘特多视图、批量操作、标签与自定义视图、子任务/依赖与条件唤醒、知识文档版本历史及小队主理人/直连双模式交接；例行任务新增连续 3 次失败自动熔断、静默跳过折叠与中断按钮，Webhook 支持 30 条投递日志与重放，本地技能扫描覆盖多 CLI 根目录。
+
+### 零 Token 主动雷达默认开启、管家直连派单与 Intelligent UI
+
+- 解耦纯 API 零 Token 雷达与后台 LLM 环顾（`workRemoteRadar.ts`、`botLookAroundRuntime.ts`、`AutopilotsPage.tsx`）：默认在「省 Token 模式（零后台 LLM）」下仍每 30 分钟纯 API 扫描 ADO/GitHub CI 失败、PR 待审与超期异常并推送到收件箱，零 LLM Token 消耗；定时 LLM 环顾与自动否决继续按需开启。
+- 升级管家工作进度洞察与一键派单能力（`codexHostTools.ts`、`workRunDispatchBridge.ts`、`ChiefQuickActionBar.tsx`、`FloatingChiefChat.tsx`、`ButlerPage.tsx`）：`list_work_cards` 完整透出最新 `WorkRun`、未答复决策问题、条件唤醒、项目目录与主动发现列表；新增 `dispatch_work_card` 宿主工具让管家在对话中直接派员工开跑；在总管家浮窗与全屏管家页增加「进度体检 / 查漏补缺 / 帮我分担」快捷指令条及浮窗「对话 / 进度速览」零 Token 实时看板。
+- 新增双层 Intelligent UI 与 Rocket.Chat 群聊 `rcx-ui` 零乱码附件通道（`lib/intelligentUi.ts`、`IntelligentUiView.tsx`、`IntelligentWidgetFrame.tsx`、`BotStructuredMessageCards.tsx`、`roomAiParticipantRuntime.ts`、`MessageItem.tsx`、`agent_bot.rs`、`packages/rc-client/src/types.ts`）：
+  - Tier 1 声明式可组合界面（`rocketx-ui`）：支持网格、标签页、折叠面板、指标卡、进度条、可搜索排序表格、柱状/条形/折线图、时间线、实时工作卡列表与可勾选批量派单清单；发往 Rocket.Chat 群聊时自动转为 `rcx-ui` 附件，RocketX 端呈现完整交互组件并将点击回流至原消息 Thread，官方 Rocket.Chat 客户端自动优雅降级为干净可读摘要卡片，无任何 JSON/HTML 泄露。
+  - Tier 2 内联沙箱动态画布（`rocketx-widget`）：仅限管家私聊与浮窗，严格 `iframe sandbox="allow-scripts"` 与 `connect-src 'none'` CSP 隔离，支持主题变量注入、自动高度适配与受限 `window.rocketx` 双向动作回调。
+
 ## v0.61.0 - 2026-12-13
 
 ### 管家引导页与默认关闭、低频省 Token 策略
