@@ -84,7 +84,7 @@ import { usePrefs } from '../stores/prefs';
 import { useUI } from '../stores/ui';
 import { useWorkLedger } from '../stores/workLedger';
 import { useWorkPanelView } from '../stores/workPanelView';
-import { proactiveChecksEnabled } from '../stores/proactiveChecks';
+import { proactiveChecksEnabled, readProactiveChecks } from '../stores/proactiveChecks';
 import type { CodexPermissionPreset } from './AppServerController';
 import { recordBotDecisionCheckpoint } from './botHarnessTrailRuntime';
 import {
@@ -2819,7 +2819,7 @@ export async function syncRemoteRadarToProactiveLoop(
   }
 
   await retireObsoleteCi(scope, summary, safeNow, () => isScopeFenceValid(scope, epoch, initialAuthScope));
-  if (!proactiveChecksEnabled(scope)) {
+  if (!readProactiveChecks(scope).radar) {
     return { observationsAdded: 0, suggestionsAdded: 0, vetosEnqueued: 0 };
   }
   const activeBotId = useBotProfiles.getState().activeBotId;

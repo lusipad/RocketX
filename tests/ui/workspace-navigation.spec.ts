@@ -5,11 +5,14 @@ test('主导航按可见顺序切换，弹出菜单独立处理按键并归还�
   const { pageErrors } = await bootAuthenticated(page);
   const rail = page.getByRole('navigation', { name: 'RocketX 主导航' });
   const modules = rail.locator('[data-module]');
-  await expect(modules.first()).toHaveAttribute('aria-current', 'page');
+  await expect(modules.nth(1)).toHaveAttribute('aria-current', 'page');
+  await modules.first().focus();
   await modules.first().press('ArrowDown');
   await expect(modules.nth(1)).toBeFocused();
+  await expect(modules.nth(1)).toHaveAttribute('aria-current', 'page');
+  await page.keyboard.press('Alt+1');
   await expect(modules.first()).toHaveAttribute('aria-current', 'page');
-  await page.keyboard.press('Alt+2');
+  await page.keyboard.press('Alt+ArrowDown');
   await expect(modules.nth(1)).toHaveAttribute('aria-current', 'page');
   await page.keyboard.press('Alt+ArrowUp');
   await expect(modules.first()).toHaveAttribute('aria-current', 'page');
@@ -28,8 +31,10 @@ test('主导航按可见顺序切换，弹出菜单独立处理按键并归还�
 
 test('全局搜索支持正反切换范围，清空后保持焦点，不误切换后台模块', async ({ page }) => {
   const { pageErrors } = await bootAuthenticated(page);
-  const trigger = page.getByTitle('搜索 (Ctrl+K)');
-  await trigger.click();
+  const rail = page.getByRole('navigation', { name: 'RocketX 主导航' });
+  const trigger = rail.locator('[data-module="messages"]').first();
+  await trigger.focus();
+  await page.keyboard.press('Control+k');
   const palette = page.getByRole('dialog', { name: '全局搜索' });
   const input = palette.getByRole('textbox').first();
   await expect(input).toBeFocused();
@@ -116,6 +121,6 @@ test('首次本地启动支持键盘选择，窄窗设置与返回主工作区�
   await rail.getByRole('button', { name: '设置', exact: true }).click();
   await expect(page.getByRole('searchbox', { name: '查找设置' })).toBeInViewport();
   await page.keyboard.press('Alt+1');
-  await expect(page.getByTestId('ketchup-home-surface')).toBeInViewport();
+  await expect(page.locator('.rcx-app-stage[data-module="work-panel"]')).toBeVisible();
   expect(pageErrors).toEqual([]);
 });

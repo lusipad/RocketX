@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { openButlerFromNav, openNavModule } from './support/rocket-chat-mock';
 
 const BACKUP_PAYLOAD = {
   schema: 'rcx-client-state-v1',
@@ -117,22 +118,18 @@ test('Issue #402: slow pi_runtime_probe never blocks Calendar/To-Dos and restore
   // Startup in restored remote account (no token -> needsReauth) lands cleanly inside MainPage with embedded LoginPage in Messages and active NavRail
   await expect(page.getByRole('button', { name: '连接并登录 Rocket.Chat' })).toBeVisible({ timeout: 8000 });
   const nav = page.getByRole('navigation', { name: 'RocketX 主导航' });
-  const calendarBtn = nav.getByRole('button', { name: /日历/ });
-  const butlerBtn = nav.getByRole('button', { name: /管家/ });
   const messagesBtn = nav.getByRole('button', { name: /消息/ });
-  await expect(calendarBtn).toBeVisible();
-  await expect(nav.getByRole('button', { name: /待办/ })).toBeVisible();
-  await expect(butlerBtn).toBeVisible();
   await expect(messagesBtn).toBeVisible();
+  await expect(nav.locator('[data-rail-more-tools]')).toBeVisible();
 
   // While pi_runtime_probe is still pending, Butler lands on Ketchup and conversation view shows non-blocking probing message
-  await butlerBtn.click();
+  await openButlerFromNav(page);
   await expect(page.getByTestId('ketchup-home-surface')).toBeVisible({ timeout: 5000 });
   await page.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^对话$/ }).click();
   await expect(page.getByText('正在准备本地 AI 运行时…')).toBeVisible({ timeout: 5000 });
 
   // Clicking 日历 immediately displays restored calendar event even before pi_runtime_probe finishes
-  await calendarBtn.click();
+  await openNavModule(page, 'calendar');
   await expect(page.getByText('架构评审例会').first()).toBeVisible({ timeout: 5000 });
 
   // Clicking 消息 returns to embedded Rocket.Chat re-auth without wiping account scope or leaving MainPage
@@ -153,7 +150,7 @@ test('Issue #402: slow pi_runtime_probe never blocks Calendar/To-Dos and restore
   await page.evaluate(() => {
     (window as unknown as { __finishPiProbe?: () => void }).__finishPiProbe?.();
   });
-  await nav.getByRole('button', { name: /管家/ }).click();
+  await openButlerFromNav(page);
   await expect(page.getByTestId('ketchup-home-surface')).toBeVisible({ timeout: 5000 });
   await page.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^对话$/ }).click();
   await expect(page.getByText('正在准备本地 AI 运行时…')).toHaveCount(0);

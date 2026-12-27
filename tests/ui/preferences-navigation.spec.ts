@@ -33,6 +33,35 @@ test('设置搜索只在确认后切换分区，定位选项并支持 Esc 与方
   expect(pageErrors).toEqual([]);
 });
 
+test('主题选择会保留，只有跟随系统时才响应系统配色变化', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'light' });
+  const { pageErrors } = await bootAuthenticated(page);
+  const root = page.locator('html');
+  const rail = page.getByRole('navigation', { name: 'RocketX 主导航' });
+  await rail.getByRole('button', { name: '设置', exact: true }).click();
+  const search = page.getByRole('searchbox', { name: '查找设置' });
+  await search.fill('主题');
+  await search.press('Enter');
+  await page.getByRole('button', { name: '深色', exact: true }).click();
+  await expect(root).toHaveCSS('color-scheme', 'dark');
+  await page.reload();
+  await expect(rail).toBeVisible();
+  await expect(root).toHaveAttribute('data-theme', 'dark');
+
+  await rail.getByRole('button', { name: '设置', exact: true }).click();
+  await search.fill('主题');
+  await search.press('Enter');
+  await page.getByRole('button', { name: '跟随系统', exact: true }).click();
+  await expect(root).toHaveCSS('color-scheme', 'light');
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await expect(root).toHaveCSS('color-scheme', 'dark');
+  await page.getByRole('button', { name: '浅色', exact: true }).click();
+  await page.emulateMedia({ colorScheme: 'light' });
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await expect(root).toHaveCSS('color-scheme', 'light');
+  expect(pageErrors).toEqual([]);
+});
+
 test('账号密码修改面板收起后清空未提交的敏感输入', async ({ page }) => {
   const { pageErrors } = await bootAuthenticated(page);
   await page.getByRole('navigation', { name: 'RocketX 主导航' })

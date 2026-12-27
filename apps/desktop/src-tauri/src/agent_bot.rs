@@ -41,10 +41,20 @@ fn server_matches(configured: &str, current: &str) -> bool {
     configured == current
 }
 
-fn chat_message_body(rid: String, tmid: Option<String>, text: String) -> Result<String, String> {
+fn chat_message_body(
+    rid: String,
+    tmid: Option<String>,
+    text: String,
+    attachments: Option<Vec<Value>>,
+) -> Result<String, String> {
     let mut message = json!({"rid": rid, "msg": text});
     if let Some(tmid) = tmid {
         message["tmid"] = json!(tmid);
+    }
+    if let Some(attachments) = attachments {
+        if !attachments.is_empty() {
+            message["attachments"] = Value::Array(attachments);
+        }
     }
     serde_json::to_string(&json!({ "message": message }))
         .map_err(|error| format!("failed to encode Agent bot message: {error}"))
@@ -128,6 +138,7 @@ pub async fn agent_bot_send(
     rid: String,
     tmid: Option<String>,
     text: String,
+    attachments: Option<Vec<Value>>,
 ) -> Result<Option<Value>, String> {
     let server_url = server_url.trim().trim_end_matches('/').to_string();
     if !(server_url.starts_with("http://") || server_url.starts_with("https://"))
@@ -148,7 +159,7 @@ pub async fn agent_bot_send(
         if !server_matches(&config.server_url, &server_url) {
             return Err("Agent bot is configured for a different Rocket.Chat server".to_string());
         }
-        let body = chat_message_body(rid, tmid, text)?;
+        let body = chat_message_body(rid, tmid, text, attachments)?;
         let response = winauth::blocking_token_request(
             &format!("{}/api/v1/chat.sendMessage", config.server_url),
             "POST",
@@ -185,9 +196,20 @@ mod tests {
 
     #[test]
     fn bot_can_send_to_a_room_or_a_message_thread() {
-        let room = chat_message_body("room".into(), None, "hello".into()).unwrap();
-        let thread = chat_message_body("room".into(), Some("root".into()), "hello".into()).unwrap();
+        let room = chat_message_body("room".into(), None, "hello".into(), None).unwrap();
+        let thread =
+            chat_message_body("room".into(), Some("root".into()), "hello".into(), None).unwrap();
+        let with_att = chat_message_body(
+            "room".into(),
+            None,
+            "summary".into(),
+            Some(vec![
+                serde_json::json!({ "type": "rcx-ui", "text": "fallback" }),
+            ]),
+        )
+        .unwrap();
         assert!(!room.contains("tmid"));
         assert!(thread.contains("\"tmid\":\"root\""));
+        assert!(with_att.contains("\"type\":\"rcx-ui\""));
     }
 }

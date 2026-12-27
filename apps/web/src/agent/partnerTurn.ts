@@ -1,8 +1,36 @@
 import { buildUiLanguageInstruction, t } from '../i18n';
 import { BUILTIN_BUTLER_BOT_ID, buildButlerPstackPolicy, wrapButlerPolicy, type BotEngineKind, type BotProfileRecord, type ButlerPstackEntry } from '../lib/botProfiles';
+import {
+  appendTurnContextDelta,
+  buildPerTurnContextDelta,
+  type SessionContextSnapshot,
+  type TurnDynamicContextInput,
+} from '../lib/promptContextDelta';
 import { resolveButlerAccountScope } from '../stores/butlerMemory';
 import { getActivePartner } from '../stores/partners';
 import { canUsePreferences, partnerChatPreferences, partnerPolicy, partnerRevision } from './partnerPrompt';
+
+const sessionContextSnapshots = new Map<string, SessionContextSnapshot>();
+
+/**
+ * Appends only changed dynamic metadata (branch, work card, initiator, connected apps)
+ * to the tail of a user turn message so the cached prompt prefix stays intact.
+ */
+export function applyTurnContextDelta(
+  sessionKey: string,
+  userText: string,
+  context: TurnDynamicContextInput,
+  reset = false,
+): string {
+  const prior = reset ? null : (sessionContextSnapshots.get(sessionKey) ?? null);
+  const { deltaBlock, nextSnapshot } = buildPerTurnContextDelta(context, prior);
+  sessionContextSnapshots.set(sessionKey, nextSnapshot);
+  return appendTurnContextDelta(userText, deltaBlock);
+}
+
+export function clearTurnContextSnapshot(sessionKey: string): void {
+  sessionContextSnapshots.delete(sessionKey);
+}
 
 export function partnerBotName(scope: string, bot: BotProfileRecord): string {
   return bot.id === BUILTIN_BUTLER_BOT_ID && scope === resolveButlerAccountScope()

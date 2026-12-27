@@ -172,8 +172,8 @@ export function StartDMDialog({
       hint={t('chat.newChat.dmHint')}
       onClose={onClose}
       footer={
-        <>
-          <span className="mr-auto text-xs text-ink-3">
+        <div className="flex w-full flex-wrap items-center justify-end gap-2">
+          <span className="flex-1 text-xs text-ink-3 max-sm:basis-full">
             {count === 0
               ? t('chat.newChat.dmFooterZero')
               : count === 1
@@ -197,7 +197,7 @@ export function StartDMDialog({
                 ? t('chat.newChat.startGroupChatCount', { count })
                 : t('chat.newChat.startChatBtn')}
           </button>
-        </>
+        </div>
       }
     >
       <div className="space-y-2.5 px-5 pb-2">

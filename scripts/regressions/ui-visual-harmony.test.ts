@@ -29,7 +29,7 @@ test('全局样式遵守 Tailwind v4 @layer 级联规范且移除双层内嵌圆
 test('左侧 NavRail 折叠态图标槽位统一，无嵌套双色块或杂乱边框', () => {
   const navRail = readFileSync('apps/web/src/components/NavRail.tsx', 'utf8');
 
-  assert.match(navRail, /w-\[56px\]/);
+  assert.match(navRail, /w-\[52px\]/);
   assert.match(navRail, /h-9 w-9/);
   assert.doesNotMatch(navRail, /shadow-raise/);
 });

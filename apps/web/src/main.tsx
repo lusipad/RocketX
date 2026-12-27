@@ -4,6 +4,7 @@ import App from './App';
 import ErrorBoundary from './components/ErrorBoundary';
 import './agent/acpButlerWiring';
 import './agent/codexHostTools';
+import './agent/workRunExecutor';
 import { initializeStartupAiRuntimeProvider } from './lib/aiRuntimeBootstrap';
 import { getServerBase, installContextMenuGuard, installLinkInterceptor, setServerBase } from './lib/client';
 import {

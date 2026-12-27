@@ -48,7 +48,7 @@ export { AUTONOMY_MODE_LABELS, SESSION_CONTROL_BADGES, WAIT_STATE_LABELS, WORK_K
 
 type WorkEntry = { id: string; target?: 'evidence' | 'reply'; turnId?: string; sessionId?: string };
 
-export default function WorkKanbanBoard({ initialWork, standalone = false, defaultViewMode = 'kanban' }: { initialWork?: WorkEntry | null; standalone?: boolean; defaultViewMode?: WorkPanelViewMode } = {}) {
+export default function WorkKanbanBoard({ initialWork, standalone = false, defaultViewMode = 'kanban', externalProjectFilter }: { initialWork?: WorkEntry | null; standalone?: boolean; defaultViewMode?: WorkPanelViewMode; externalProjectFilter?: string } = {}) {
   const { t, locale } = useI18n();
   const cards = useWorkLedger((state) => state.cards);
   const sessions = useWorkLedger((state) => state.sessions);
@@ -92,7 +92,8 @@ export default function WorkKanbanBoard({ initialWork, standalone = false, defau
   const butlerMemories = useButlerMemory((state) => state.memories);
   const memoryPaused = useButlerMemory((state) => state.memoryPaused);
 
-  const [projectFilter, setProjectFilter] = useState('');
+  const [projectFilter, setProjectFilter] = useState(externalProjectFilter ?? '');
+  useEffect(() => { if (externalProjectFilter !== undefined) setProjectFilter(externalProjectFilter); }, [externalProjectFilter]);
   const [waitFilter, setWaitFilter] = useState<WorkFilter>('all');
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
   const [multiSelectedIds, setMultiSelectedIds] = useState<string[]>([]);

@@ -1,8 +1,8 @@
 import { expect, test, type Page } from '@playwright/test';
-import { bootAuthenticated } from './support/rocket-chat-mock';
+import { bootAuthenticated, openButlerFromNav } from './support/rocket-chat-mock';
 
 async function openBrief(page: Page) {
-  await page.getByRole('navigation', { name: 'RocketX 主导航' }).getByRole('button', { name: /^管家$/ }).click();
+  await openButlerFromNav(page);
   await expect(page.getByTestId('partner-chooser')).toBeVisible();
 }
 

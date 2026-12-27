@@ -1,6 +1,6 @@
 import { lazy, Suspense, type ComponentType } from 'react';
 import type { RcMessage } from '@rcx/rc-client';
-import { Bell, Blocks, Download, SquareKanban } from 'lucide-react';
+import { Bell, Blocks, Download, SquareKanban, Users, Zap } from 'lucide-react';
 import { getServerBase } from '../lib/serverEndpoint';
 import { httpFetch, isTauri } from '../lib/http';
 import { registerUserRuntimeShutdownHook } from '../lib/runtimeLifecycle';
@@ -58,6 +58,8 @@ function lazyComponent(
 
 const ButlerPage = lazyComponent(() => import('../pages/ButlerPage'));
 const WorkPanelPage = lazyComponent(() => import('../pages/WorkPanelPage'));
+const TeamPage = lazyComponent(() => import('../pages/TeamPage'));
+const AutopilotsPage = lazyComponent(() => import('../pages/AutopilotsPage'));
 const ContactsPage = lazyComponent(() => import('../pages/ContactsPage'));
 const TodosPage = lazyComponent(() => import('../pages/TodosPage'));
 const CalendarPage = lazyComponent(() => import('../pages/CalendarPage'));
@@ -455,15 +457,17 @@ function WorkbenchModule() {
 
 function registerCoreNavModules(features: ReturnType<typeof runtimeFeatures>): void {
   const modules = [
+    ['work-panel', t('settings.kernel.module.workPanel'), WorkPanelPage, SquareKanban],
+    ['team', '团队', TeamPage, Users],
+    ['autopilots', '自动化', AutopilotsPage, Zap],
     ['workbench', t('settings.kernel.module.workbench'), WorkbenchModule, undefined],
     ['butler-view', t('settings.kernel.module.butler'), ButlerPage, Bell],
-    ['work-panel', t('settings.kernel.module.workPanel'), WorkPanelPage, SquareKanban],
     ['todos', t('settings.kernel.module.todos'), TodosPage, undefined],
     ['calendar', t('settings.kernel.module.calendar'), CalendarPage, undefined],
     ['contacts', t('settings.kernel.module.contacts'), ContactsPage, undefined],
   ] as const;
   for (const [id, label, render, icon] of modules) {
-    if ((id === 'butler-view' || id === 'work-panel') && !features.butler) continue;
+    if ((id === 'butler-view' || id === 'work-panel' || id === 'team' || id === 'autopilots') && !features.butler) continue;
     if (kernelRegistry.get('nav.module').some((candidate) => candidate.id === id)) continue;
     kernelRegistry.register('core', 'nav.module', { id, label, render, ...(icon ? { icon } : {}) });
     if (id === 'calendar' && isTauri && !kernelRegistry.get('nav.module').some((candidate) => candidate.id === 'downloads')) {

@@ -711,13 +711,32 @@ let extraSkillRoots = [];
 function listSkillsForCwds(cwds) {
   const disabled = loadDisabledSkills();
   const targetCwds = Array.isArray(cwds) && cwds.length > 0 ? cwds : [cliOptions.workspaceRoot];
+  const homeDir = os.homedir();
+  const multiCliUserRoots = homeDir
+    ? [
+        { dir: path.join(homeDir, '.agents', 'skills'), scope: 'user' },
+        { dir: path.join(homeDir, '.claude', 'skills'), scope: 'user' },
+        { dir: path.join(homeDir, '.codex', 'skills'), scope: 'user' },
+        { dir: path.join(homeDir, '.cursor', 'skills'), scope: 'user' },
+        { dir: path.join(homeDir, '.gemini', 'antigravity-cli', 'skills'), scope: 'user' },
+        { dir: path.join(homeDir, '.config', 'opencode', 'skills'), scope: 'user' },
+        { dir: path.join(homeDir, '.dsh', 'skills'), scope: 'user' },
+      ]
+    : [];
+  const userRootSet = new Set(multiCliUserRoots.map((entry) => normalizeFsPath(entry.dir)));
   return targetCwds.map((cwd) => {
     const seenPaths = new Set();
     const skills = [];
     const scanDirs = [
-      ...extraSkillRoots.map((dir) => ({ dir, scope: 'system' })),
+      ...extraSkillRoots.map((dir) => ({
+        dir,
+        scope: userRootSet.has(normalizeFsPath(dir)) ? 'user' : 'system',
+      })),
+      ...multiCliUserRoots,
       { dir: path.join(cwd, '.pi', 'skills'), scope: 'repo' },
       { dir: path.join(cwd, '.agents', 'skills'), scope: 'repo' },
+      { dir: path.join(cwd, '.claude', 'skills'), scope: 'repo' },
+      { dir: path.join(cwd, '.codex', 'skills'), scope: 'repo' },
     ];
     for (const { dir, scope } of scanDirs) {
       if (!dir || !fs.existsSync(dir)) continue;

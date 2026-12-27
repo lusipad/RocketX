@@ -154,9 +154,10 @@ export async function pollRemoteWorkSources(
   if (!guard.isCurrent()) return;
   const now = Date.now();
   const lastAt = lastRemotePolledAtByScope.get(guard.scope) ?? 0;
-  // Explicit refreshes always run; background polling follows the user's switch and cadence.
+  // Explicit refreshes always run; background zero-token radar (pure GitHub/ADO REST APIs,
+  // zero LLM cost) follows `proactive.radar` and `radarIntervalMinutes` directly.
   const proactive = readProactiveChecks(guard.scope);
-  if (!force && (!proactive.enabled || !proactive.radar)) return;
+  if (!force && !proactive.radar) return;
   const throttleMs = Math.max(REMOTE_RADAR_THROTTLE_MS, proactive.radarIntervalMinutes * 60_000);
   if (!force && now - lastAt < throttleMs) {
     return;

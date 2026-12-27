@@ -118,7 +118,8 @@ test('已安排工作面使用 Codex 式主从结构，定义与多次运行分�
   assert.match(routines, /t\('butler\.routines\.tabHistory'\)/);
   assert.match(zhCN['butler.routines.tabHistory'], /运行历史记录/);
   assert.ok(enUS['butler.routines.tabHistory'].trim());
-  assert.match(routines, /selected\.runs\.filter\(\(run\) => !run\.archived\)\.map/);
+  assert.match(routines, /const unarchived = selected\.runs\.filter\(\(run\) => !run\.archived\)/);
+  assert.match(routines, /displayedRuns\.map/);
   assert.match(routines, /<ButlerRoutineCreateDialog key=\{draft\?\.templateId \?\? 'manual'\} draft=\{draft\} embedded/);
   assert.match(routines, /<ButlerRoutineCreateDialog key=\{selected\.id\} routine=\{selected\} embedded/);
   assert.match(routines, /hydrateNative/);

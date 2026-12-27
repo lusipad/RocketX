@@ -228,6 +228,44 @@ const SCHEMA_LEDGER_TABLES: &str = "
         updated_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_dispatch_actions_todo ON dispatch_actions(todo_id, state);
+
+    CREATE TABLE IF NOT EXISTS work_runs (
+        id TEXT PRIMARY KEY,
+        todo_id TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+        agent_id TEXT NOT NULL,
+        agent_name TEXT NOT NULL,
+        runtime_label TEXT,
+        trigger_source TEXT NOT NULL DEFAULT 'manual'
+            CHECK (trigger_source IN ('assign', 'status', 'mention', 'steer', 'workflow', 'autopilot', 'manual')),
+        status TEXT NOT NULL DEFAULT 'queued'
+            CHECK (status IN ('queued', 'running', 'verifying', 'completed', 'failed', 'blocked', 'canceled')),
+        summary TEXT,
+        steps_json TEXT NOT NULL DEFAULT '[]',
+        token_count INTEGER NOT NULL DEFAULT 0,
+        cache_hit_pct INTEGER,
+        started_at INTEGER NOT NULL,
+        ended_at INTEGER,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_work_runs_todo ON work_runs(todo_id, started_at);
+
+    CREATE TABLE IF NOT EXISTS work_comments (
+        id TEXT PRIMARY KEY,
+        todo_id TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+        author_kind TEXT NOT NULL DEFAULT 'human'
+            CHECK (author_kind IN ('human', 'agent', 'system')),
+        author_id TEXT,
+        author_name TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'comment'
+            CHECK (kind IN ('comment', 'note', 'steer', 'question', 'answer')),
+        body TEXT NOT NULL,
+        question_json TEXT,
+        answered_by TEXT,
+        answered_at INTEGER,
+        answer_json TEXT,
+        created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_work_comments_todo ON work_comments(todo_id, created_at);
 ";
 
 pub(crate) fn migrate_ledger(connection: &Connection) -> Result<(), String> {
@@ -238,6 +276,219 @@ pub(crate) fn migrate_ledger(connection: &Connection) -> Result<(), String> {
     migrate_session_identity(connection)?;
     migrate_session_host_ownership(connection)?;
     migrate_native_dispatch_kinds(connection)?;
+    migrate_unified_runtime_v1(connection)?;
+    Ok(())
+}
+
+fn migrate_unified_runtime_v1(connection: &Connection) -> Result<(), String> {
+    let alter_cols: &[(&str, &str, &str)] = &[
+        (
+            "work_card_states",
+            "assignee_type",
+            "TEXT NOT NULL DEFAULT 'human'",
+        ),
+        ("work_card_states", "assignee_id", "TEXT"),
+        ("work_card_states", "parent_todo_id", "TEXT"),
+        (
+            "work_card_states",
+            "subtask_phase",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "work_card_states",
+            "labels_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        ),
+        ("work_card_states", "start_date", "TEXT"),
+        ("work_card_states", "position", "INTEGER NOT NULL DEFAULT 0"),
+        ("work_runs", "session_id", "TEXT"),
+        ("work_runs", "work_dir", "TEXT"),
+        ("work_runs", "branch_name", "TEXT"),
+        ("work_runs", "input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("work_runs", "output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        (
+            "work_runs",
+            "cache_read_tokens",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "work_runs",
+            "cache_write_tokens",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "work_runs",
+            "coalesced_comment_ids_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        ),
+        ("work_runs", "cancel_requested_at", "INTEGER"),
+        ("work_runs", "heartbeat_at", "INTEGER"),
+        ("work_runs", "error_code", "TEXT"),
+        ("work_sessions", "context_snapshot_json", "TEXT"),
+    ];
+    for (table, column, sql_type) in alter_cols {
+        if !table_has_column(connection, table, column)? {
+            connection
+                .execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN {column} {sql_type};"
+                ))
+                .map_err(|error| format!("无法迁移 {table}.{column}：{error}"))?;
+        }
+    }
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS work_run_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL REFERENCES work_runs(id) ON DELETE CASCADE,
+                seq INTEGER NOT NULL,
+                event_type TEXT NOT NULL CHECK (event_type IN ('status','thinking','tool_call','tool_result','assistant_delta','usage','error')),
+                tool_name TEXT,
+                title TEXT,
+                input_json TEXT,
+                output_text TEXT,
+                created_at INTEGER NOT NULL,
+                UNIQUE(run_id, seq)
+            );
+            CREATE INDEX IF NOT EXISTS idx_work_run_events_run ON work_run_events(run_id, seq);
+
+            CREATE TABLE IF NOT EXISTS work_squads (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                mode TEXT NOT NULL CHECK (mode IN ('leader', 'direct')),
+                leader_bot_id TEXT NOT NULL,
+                member_bot_ids_json TEXT NOT NULL DEFAULT '[]',
+                workflow_stage TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS work_squad_handoffs (
+                id TEXT PRIMARY KEY,
+                todo_id TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+                squad_id TEXT NOT NULL,
+                from_bot_id TEXT NOT NULL,
+                to_bot_id TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_work_squad_handoffs_lookup
+                ON work_squad_handoffs(todo_id, squad_id, created_at);
+
+            CREATE TABLE IF NOT EXISTS work_labels (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                color TEXT NOT NULL DEFAULT '#3b82f6',
+                description TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS work_notifications (
+                id TEXT PRIMARY KEY,
+                todo_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL DEFAULT '',
+                actor_name TEXT NOT NULL DEFAULT '',
+                read_at INTEGER,
+                archived_at INTEGER,
+                snoozed_until INTEGER,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_work_notifications_state
+                ON work_notifications(archived_at, snoozed_until, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_work_notifications_todo
+                ON work_notifications(todo_id, kind);
+
+            CREATE TABLE IF NOT EXISTS work_wakeups (
+                id TEXT PRIMARY KEY,
+                todo_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                cron_expr TEXT,
+                fire_at INTEGER,
+                condition_json TEXT,
+                instruction TEXT NOT NULL DEFAULT '',
+                target_agent_id TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                max_fires INTEGER NOT NULL DEFAULT 0,
+                fire_count INTEGER NOT NULL DEFAULT 0,
+                next_fire_at INTEGER,
+                last_fired_at INTEGER,
+                last_outcome TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_work_wakeups_todo
+                ON work_wakeups(todo_id, enabled, next_fire_at);
+
+            CREATE TABLE IF NOT EXISTS work_dependencies (
+                todo_id TEXT NOT NULL,
+                depends_on_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (todo_id, depends_on_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_work_dependencies_reverse
+                ON work_dependencies(depends_on_id);
+
+            CREATE TABLE IF NOT EXISTS work_projects (
+                id TEXT PRIMARY KEY,
+                project_key TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'active',
+                priority INTEGER NOT NULL DEFAULT 3,
+                lead_agent_id TEXT,
+                repo_url TEXT,
+                local_dir TEXT,
+                execution_mode TEXT NOT NULL DEFAULT 'worktree',
+                checkin_enabled INTEGER NOT NULL DEFAULT 0,
+                checkin_interval_sec INTEGER NOT NULL DEFAULT 3600,
+                checkin_last_at INTEGER,
+                checkin_last_hash TEXT,
+                checkin_idle_paused INTEGER NOT NULL DEFAULT 0,
+                archived_at INTEGER,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS work_views (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                filters_json TEXT NOT NULL DEFAULT '{}',
+                view_mode TEXT NOT NULL DEFAULT 'list',
+                pinned INTEGER NOT NULL DEFAULT 0,
+                position INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS work_docs (
+                id TEXT PRIMARY KEY,
+                project_key TEXT,
+                parent_id TEXT,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL DEFAULT '',
+                revision INTEGER NOT NULL DEFAULT 1,
+                updated_by TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_work_docs_project
+                ON work_docs(project_key, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS work_doc_revisions (
+                id TEXT PRIMARY KEY,
+                doc_id TEXT NOT NULL REFERENCES work_docs(id) ON DELETE CASCADE,
+                revision INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_work_doc_revisions_doc
+                ON work_doc_revisions(doc_id, revision DESC);",
+        )
+        .map_err(|error| format!("无法初始化统一执行扩展表：{error}"))?;
     Ok(())
 }
 
@@ -500,6 +751,13 @@ pub struct WorkCardState {
     pub wait_reason: Option<String>,
     pub goal: Option<String>,
     pub owner_kind: String,
+    pub assignee_type: String,
+    pub assignee_id: Option<String>,
+    pub parent_todo_id: Option<String>,
+    pub subtask_phase: i32,
+    pub labels: Vec<String>,
+    pub start_date: Option<String>,
+    pub position: i32,
     pub project_key: Option<String>,
     pub environment_id: Option<String>,
     pub acceptance: Vec<String>,
@@ -541,6 +799,13 @@ pub struct CreateWorkCardInput {
     pub goal: Option<String>,
     pub next_step: Option<String>,
     pub owner_kind: Option<String>,
+    pub assignee_type: Option<String>,
+    pub assignee_id: Option<String>,
+    pub parent_todo_id: Option<String>,
+    pub subtask_phase: Option<i32>,
+    pub labels: Option<Vec<String>>,
+    pub start_date: Option<String>,
+    pub position: Option<i32>,
     pub autonomy_mode: Option<String>,
     pub visibility: Option<String>,
     pub acceptance: Option<Vec<String>>,
@@ -610,6 +875,13 @@ pub(crate) fn create_work_card(
                     goal: Some(input.goal),
                     next_step: Some(input.next_step),
                     owner_kind: input.owner_kind,
+                    assignee_type: input.assignee_type,
+                    assignee_id: input.assignee_id.map(Some),
+                    parent_todo_id: input.parent_todo_id.map(Some),
+                    subtask_phase: input.subtask_phase,
+                    labels: input.labels,
+                    start_date: input.start_date.map(Some),
+                    position: input.position,
                     autonomy_mode: input.autonomy_mode,
                     visibility: input.visibility,
                     enroll: Some(input.enroll.unwrap_or_else(|| {
@@ -674,6 +946,16 @@ pub struct WorkCardPatch {
     #[serde(default, deserialize_with = "deserialize_optional_nullable")]
     pub goal: Option<Option<String>>,
     pub owner_kind: Option<String>,
+    pub assignee_type: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    pub assignee_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    pub parent_todo_id: Option<Option<String>>,
+    pub subtask_phase: Option<i32>,
+    pub labels: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    pub start_date: Option<Option<String>>,
+    pub position: Option<i32>,
     #[serde(default, deserialize_with = "deserialize_optional_nullable")]
     pub project_key: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_optional_nullable")]
@@ -934,6 +1216,188 @@ pub struct TransitionDispatchActionInput {
     pub expected_state: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkRunRecord {
+    pub id: String,
+    pub todo_id: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub runtime_label: Option<String>,
+    pub trigger_source: String,
+    pub status: String,
+    pub summary: Option<String>,
+    pub steps: Vec<String>,
+    pub token_count: i64,
+    pub cache_hit_pct: Option<i64>,
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+    pub updated_at: i64,
+    pub session_id: Option<String>,
+    pub work_dir: Option<String>,
+    pub branch_name: Option<String>,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub coalesced_comment_ids: Vec<String>,
+    pub cancel_requested_at: Option<i64>,
+    pub heartbeat_at: Option<i64>,
+    pub error_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateWorkRunInput {
+    pub todo_id: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub runtime_label: Option<String>,
+    pub trigger_source: Option<String>,
+    pub status: Option<String>,
+    pub summary: Option<String>,
+    pub steps: Option<Vec<String>>,
+    pub token_count: Option<i64>,
+    pub cache_hit_pct: Option<i64>,
+    pub session_id: Option<String>,
+    pub work_dir: Option<String>,
+    pub branch_name: Option<String>,
+    pub coalesced_comment_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateWorkRunInput {
+    pub status: Option<String>,
+    pub summary: Option<Option<String>>,
+    pub steps: Option<Vec<String>>,
+    pub token_count: Option<i64>,
+    pub cache_hit_pct: Option<Option<i64>>,
+    pub ended_at: Option<Option<i64>>,
+    pub session_id: Option<Option<String>>,
+    pub work_dir: Option<Option<String>>,
+    pub branch_name: Option<Option<String>>,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub cache_read_tokens: Option<i64>,
+    pub cache_write_tokens: Option<i64>,
+    pub coalesced_comment_ids: Option<Vec<String>>,
+    pub cancel_requested_at: Option<Option<i64>>,
+    pub heartbeat_at: Option<Option<i64>>,
+    pub error_code: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkRunEventRecord {
+    pub id: i64,
+    pub run_id: String,
+    pub seq: i64,
+    pub event_type: String,
+    pub tool_name: Option<String>,
+    pub title: Option<String>,
+    pub input_json: Option<String>,
+    pub output_text: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppendWorkRunEventInput {
+    pub run_id: String,
+    pub seq: i64,
+    pub event_type: String,
+    pub tool_name: Option<String>,
+    pub title: Option<String>,
+    pub input_json: Option<String>,
+    pub output_text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkSquadRecord {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub mode: String,
+    pub leader_bot_id: String,
+    pub member_bot_ids: Vec<String>,
+    pub workflow_stage: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertWorkSquadInput {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub mode: String,
+    pub leader_bot_id: String,
+    pub member_bot_ids: Vec<String>,
+    pub workflow_stage: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkSquadHandoffRecord {
+    pub id: String,
+    pub todo_id: String,
+    pub squad_id: String,
+    pub from_bot_id: String,
+    pub to_bot_id: String,
+    pub reason: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordWorkSquadHandoffInput {
+    pub todo_id: String,
+    pub squad_id: String,
+    pub from_bot_id: String,
+    pub to_bot_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkCommentRecord {
+    pub id: String,
+    pub todo_id: String,
+    pub author_kind: String,
+    pub author_id: Option<String>,
+    pub author_name: String,
+    pub kind: String,
+    pub body: String,
+    pub question_json: Option<String>,
+    pub answered_by: Option<String>,
+    pub answered_at: Option<i64>,
+    pub answer_json: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewWorkCommentInput {
+    pub todo_id: String,
+    pub author_kind: Option<String>,
+    pub author_id: Option<String>,
+    pub author_name: String,
+    pub kind: Option<String>,
+    pub body: String,
+    pub question_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnswerWorkCommentInput {
+    pub id: String,
+    pub answered_by: String,
+    pub answer_json: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkLedgerSnapshot {
@@ -943,6 +1407,9 @@ pub struct WorkLedgerSnapshot {
     pub evidences: Vec<WorkEvidence>,
     pub events: Vec<ExternalEventRecord>,
     pub actions: Vec<DispatchActionRecord>,
+    pub runs: Vec<WorkRunRecord>,
+    pub comments: Vec<WorkCommentRecord>,
+    pub squads: Vec<WorkSquadRecord>,
 }
 
 fn parse_string_vec(raw: &str) -> Vec<String> {
@@ -987,6 +1454,13 @@ fn default_card_state_for_todo(todo: &Todo) -> WorkCardState {
         wait_reason,
         goal: None,
         owner_kind: "human".to_string(),
+        assignee_type: "human".to_string(),
+        assignee_id: None,
+        parent_todo_id: None,
+        subtask_phase: 0,
+        labels: Vec::new(),
+        start_date: None,
+        position: 0,
         project_key: todo.ado_project.clone(),
         environment_id: None,
         acceptance: Vec::new(),
@@ -1008,6 +1482,7 @@ fn row_to_card_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkCardState>
     let acceptance_raw: String = row.get(9)?;
     let boundaries_raw: String = row.get(10)?;
     let depends_raw: String = row.get(11)?;
+    let labels_raw: String = row.get(28)?;
     Ok(WorkCardState {
         todo_id: row.get(0)?,
         visibility: row.get(1)?,
@@ -1033,6 +1508,13 @@ fn row_to_card_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkCardState>
         requirements_version: row.get(21)?,
         content_version: row.get(22)?,
         deadline_at: row.get(23)?,
+        assignee_type: row.get(24)?,
+        assignee_id: row.get(25)?,
+        parent_todo_id: row.get(26)?,
+        subtask_phase: row.get(27)?,
+        labels: parse_string_vec(&labels_raw),
+        start_date: row.get(29)?,
+        position: row.get(30)?,
     })
 }
 
@@ -1047,7 +1529,10 @@ fn get_work_card_state(
                 owner_kind, project_key, environment_id, acceptance_json,
                 boundaries_json, depends_on_json, next_step, next_check_at,
                 last_verified_at, autonomy_mode, max_auto_turns,
-                auto_turns_used, consecutive_failures, revoked_at, updated_at, requirements_version, content_version, deadline_at
+                auto_turns_used, consecutive_failures, revoked_at, updated_at,
+                requirements_version, content_version, deadline_at,
+                assignee_type, assignee_id, parent_todo_id, subtask_phase,
+                labels_json, start_date, position
              FROM work_card_states
              WHERE todo_id = ?1",
             params![todo_id],
@@ -1269,6 +1754,30 @@ fn update_work_card_inner(
         validate_owner_kind(&value)?;
         state.owner_kind = value;
     }
+    if let Some(value) = patch.assignee_type {
+        if !matches!(value.as_str(), "human" | "agent" | "squad") {
+            return Err("指派类型必须是 human、agent 或 squad".to_string());
+        }
+        state.assignee_type = value;
+    }
+    if let Some(value) = patch.assignee_id {
+        state.assignee_id = value.filter(|v| !v.trim().is_empty());
+    }
+    if let Some(value) = patch.parent_todo_id {
+        state.parent_todo_id = value.filter(|v| !v.trim().is_empty() && v != todo_id);
+    }
+    if let Some(value) = patch.subtask_phase {
+        state.subtask_phase = value.max(0);
+    }
+    if let Some(value) = patch.labels {
+        state.labels = value;
+    }
+    if let Some(value) = patch.start_date {
+        state.start_date = value.filter(|v| !v.trim().is_empty());
+    }
+    if let Some(value) = patch.position {
+        state.position = value;
+    }
     if let Some(value) = patch.project_key {
         state.project_key = value;
     }
@@ -1326,10 +1835,12 @@ fn update_work_card_inner(
         state.revoked_at = Some(now_millis());
     }
 
-    let followed = state.requirements_version > 0
-        || patch.enroll == Some(true)
-        || !state.acceptance.is_empty()
-        || state.owner_kind != "human";
+    let canceling = state.wait_state == "canceled";
+    let followed = !canceling
+        && (state.requirements_version > 0
+            || patch.enroll == Some(true)
+            || !state.acceptance.is_empty()
+            || state.owner_kind != "human");
     if followed {
         if state.goal.as_deref().unwrap_or("").trim().is_empty()
             || state.acceptance.is_empty()
@@ -1418,7 +1929,14 @@ fn update_work_card_inner(
                 updated_at = ?21,
                 requirements_version = ?22,
                 content_version = ?23,
-                deadline_at = ?24
+                deadline_at = ?24,
+                assignee_type = ?25,
+                assignee_id = ?26,
+                parent_todo_id = ?27,
+                subtask_phase = ?28,
+                labels_json = ?29,
+                start_date = ?30,
+                position = ?31
              WHERE todo_id = ?1",
             params![
                 todo_id,
@@ -1445,6 +1963,13 @@ fn update_work_card_inner(
                 state.requirements_version,
                 state.content_version,
                 state.deadline_at,
+                state.assignee_type,
+                state.assignee_id,
+                state.parent_todo_id,
+                state.subtask_phase,
+                encode_string_vec(&state.labels),
+                state.start_date,
+                state.position,
             ],
         )
         .map_err(|error| format!("无法更新工作卡片状态：{error}"))?;
@@ -2909,6 +3434,44 @@ pub(crate) fn read_work_ledger_snapshot(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("无法读取派发动作记录：{error}"))?;
 
+    let mut run_stmt = connection
+        .prepare(
+            "SELECT
+                id, todo_id, agent_id, agent_name, runtime_label, trigger_source,
+                status, summary, steps_json, token_count, cache_hit_pct,
+                started_at, ended_at, updated_at,
+                session_id, work_dir, branch_name, input_tokens, output_tokens,
+                cache_read_tokens, cache_write_tokens, coalesced_comment_ids_json,
+                cancel_requested_at, heartbeat_at, error_code
+             FROM work_runs
+             ORDER BY started_at ASC
+             LIMIT 400",
+        )
+        .map_err(|error| format!("无法准备执行记录查询：{error}"))?;
+    let runs = run_stmt
+        .query_map([], row_to_work_run)
+        .map_err(|error| format!("无法查询执行记录列表：{error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("无法读取执行记录：{error}"))?;
+
+    let mut comment_stmt = connection
+        .prepare(
+            "SELECT
+                id, todo_id, author_kind, author_id, author_name, kind, body,
+                question_json, answered_by, answered_at, answer_json, created_at
+             FROM work_comments
+             ORDER BY created_at ASC
+             LIMIT 600",
+        )
+        .map_err(|error| format!("无法准备评论查询：{error}"))?;
+    let comments = comment_stmt
+        .query_map([], row_to_work_comment)
+        .map_err(|error| format!("无法查询工作评论列表：{error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("无法读取工作评论记录：{error}"))?;
+
+    let squads = list_work_squads(connection)?;
+
     Ok(WorkLedgerSnapshot {
         cards,
         links,
@@ -2916,7 +3479,2099 @@ pub(crate) fn read_work_ledger_snapshot(
         evidences,
         events,
         actions,
+        runs,
+        comments,
+        squads,
     })
+}
+
+const WORK_RUN_SELECT_COLS: &str =
+    "id, todo_id, agent_id, agent_name, runtime_label, trigger_source,
+    status, summary, steps_json, token_count, cache_hit_pct,
+    started_at, ended_at, updated_at,
+    session_id, work_dir, branch_name, input_tokens, output_tokens,
+    cache_read_tokens, cache_write_tokens, coalesced_comment_ids_json,
+    cancel_requested_at, heartbeat_at, error_code";
+
+fn row_to_work_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkRunRecord> {
+    let steps_raw: String = row.get(8)?;
+    let coalesced_raw: String = row.get(21)?;
+    Ok(WorkRunRecord {
+        id: row.get(0)?,
+        todo_id: row.get(1)?,
+        agent_id: row.get(2)?,
+        agent_name: row.get(3)?,
+        runtime_label: row.get(4)?,
+        trigger_source: row.get(5)?,
+        status: row.get(6)?,
+        summary: row.get(7)?,
+        steps: parse_string_vec(&steps_raw),
+        token_count: row.get(9)?,
+        cache_hit_pct: row.get(10)?,
+        started_at: row.get(11)?,
+        ended_at: row.get(12)?,
+        updated_at: row.get(13)?,
+        session_id: row.get(14)?,
+        work_dir: row.get(15)?,
+        branch_name: row.get(16)?,
+        input_tokens: row.get(17)?,
+        output_tokens: row.get(18)?,
+        cache_read_tokens: row.get(19)?,
+        cache_write_tokens: row.get(20)?,
+        coalesced_comment_ids: parse_string_vec(&coalesced_raw),
+        cancel_requested_at: row.get(22)?,
+        heartbeat_at: row.get(23)?,
+        error_code: row.get(24)?,
+    })
+}
+
+fn row_to_work_comment(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkCommentRecord> {
+    Ok(WorkCommentRecord {
+        id: row.get(0)?,
+        todo_id: row.get(1)?,
+        author_kind: row.get(2)?,
+        author_id: row.get(3)?,
+        author_name: row.get(4)?,
+        kind: row.get(5)?,
+        body: row.get(6)?,
+        question_json: row.get(7)?,
+        answered_by: row.get(8)?,
+        answered_at: row.get(9)?,
+        answer_json: row.get(10)?,
+        created_at: row.get(11)?,
+    })
+}
+
+fn sanitize_run_trigger_source(raw: Option<&str>) -> &'static str {
+    match raw.unwrap_or("manual").trim() {
+        "assign" => "assign",
+        "status" => "status",
+        "mention" => "mention",
+        "steer" => "steer",
+        "workflow" => "workflow",
+        "autopilot" => "autopilot",
+        _ => "manual",
+    }
+}
+
+fn sanitize_run_status(raw: Option<&str>) -> &'static str {
+    match raw.unwrap_or("queued").trim() {
+        "queued" => "queued",
+        "running" => "running",
+        "verifying" => "verifying",
+        "completed" => "completed",
+        "failed" => "failed",
+        "blocked" => "blocked",
+        "canceled" => "canceled",
+        _ => "queued",
+    }
+}
+
+fn sanitize_comment_author_kind(raw: Option<&str>) -> &'static str {
+    match raw.unwrap_or("human").trim() {
+        "agent" => "agent",
+        "system" => "system",
+        _ => "human",
+    }
+}
+
+fn sanitize_comment_kind(raw: Option<&str>) -> &'static str {
+    match raw.unwrap_or("comment").trim() {
+        "note" => "note",
+        "steer" => "steer",
+        "question" => "question",
+        "answer" => "answer",
+        _ => "comment",
+    }
+}
+
+pub(crate) fn create_work_run(
+    connection: &Connection,
+    input: CreateWorkRunInput,
+) -> Result<WorkRunRecord, String> {
+    let now = now_millis();
+    let id = format!("run-{now}-{}", uuid::Uuid::new_v4().simple());
+    let trigger_source = sanitize_run_trigger_source(input.trigger_source.as_deref());
+    let status = sanitize_run_status(input.status.as_deref());
+    let steps = input.steps.unwrap_or_default();
+    let steps_json = encode_string_vec(&steps);
+    let coalesced = input.coalesced_comment_ids.unwrap_or_default();
+    let coalesced_json = encode_string_vec(&coalesced);
+    let token_count = input.token_count.unwrap_or(0).max(0);
+    let ended_at = if matches!(status, "completed" | "failed" | "canceled") {
+        Some(now)
+    } else {
+        None
+    };
+    connection
+        .execute(
+            "INSERT INTO work_runs (
+                id, todo_id, agent_id, agent_name, runtime_label, trigger_source,
+                status, summary, steps_json, token_count, cache_hit_pct,
+                started_at, ended_at, updated_at,
+                session_id, work_dir, branch_name, coalesced_comment_ids_json, heartbeat_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+            params![
+                id,
+                input.todo_id,
+                input.agent_id,
+                input.agent_name,
+                input.runtime_label,
+                trigger_source,
+                status,
+                input.summary,
+                steps_json,
+                token_count,
+                input.cache_hit_pct,
+                now,
+                ended_at,
+                now,
+                input.session_id,
+                input.work_dir,
+                input.branch_name,
+                coalesced_json,
+                now,
+            ],
+        )
+        .map_err(|error| format!("无法创建工作执行记录：{error}"))?;
+    connection
+        .query_row(
+            &format!("SELECT {WORK_RUN_SELECT_COLS} FROM work_runs WHERE id = ?1"),
+            params![id],
+            row_to_work_run,
+        )
+        .map_err(|error| format!("无法读取已创建的工作执行记录：{error}"))
+}
+
+pub(crate) fn update_work_run(
+    connection: &Connection,
+    id: &str,
+    patch: UpdateWorkRunInput,
+) -> Result<WorkRunRecord, String> {
+    let current = connection
+        .query_row(
+            &format!("SELECT {WORK_RUN_SELECT_COLS} FROM work_runs WHERE id = ?1"),
+            params![id],
+            row_to_work_run,
+        )
+        .map_err(|error| format!("找不到工作执行记录：{error}"))?;
+    let now = now_millis();
+    let status = patch
+        .status
+        .as_deref()
+        .map(|s| sanitize_run_status(Some(s)).to_string())
+        .unwrap_or(current.status);
+    let summary = patch.summary.unwrap_or(current.summary);
+    let steps = patch.steps.unwrap_or(current.steps);
+    let steps_json = encode_string_vec(&steps);
+    let token_count = patch.token_count.unwrap_or(current.token_count).max(0);
+    let cache_hit_pct = patch.cache_hit_pct.unwrap_or(current.cache_hit_pct);
+    let session_id = patch.session_id.unwrap_or(current.session_id);
+    let work_dir = patch.work_dir.unwrap_or(current.work_dir);
+    let branch_name = patch.branch_name.unwrap_or(current.branch_name);
+    let input_tokens = patch.input_tokens.unwrap_or(current.input_tokens).max(0);
+    let output_tokens = patch.output_tokens.unwrap_or(current.output_tokens).max(0);
+    let cache_read_tokens = patch
+        .cache_read_tokens
+        .unwrap_or(current.cache_read_tokens)
+        .max(0);
+    let cache_write_tokens = patch
+        .cache_write_tokens
+        .unwrap_or(current.cache_write_tokens)
+        .max(0);
+    let coalesced_json = encode_string_vec(
+        &patch
+            .coalesced_comment_ids
+            .unwrap_or(current.coalesced_comment_ids),
+    );
+    let cancel_requested_at = patch
+        .cancel_requested_at
+        .unwrap_or(current.cancel_requested_at);
+    let heartbeat_at = patch.heartbeat_at.unwrap_or(Some(now));
+    let error_code = patch.error_code.unwrap_or(current.error_code);
+    let ended_at = match patch.ended_at {
+        Some(value) => value,
+        None => {
+            if matches!(status.as_str(), "completed" | "failed" | "canceled") {
+                current.ended_at.or(Some(now))
+            } else {
+                current.ended_at
+            }
+        }
+    };
+    connection
+        .execute(
+            "UPDATE work_runs
+             SET status = ?2, summary = ?3, steps_json = ?4, token_count = ?5,
+                 cache_hit_pct = ?6, ended_at = ?7, updated_at = ?8,
+                 session_id = ?9, work_dir = ?10, branch_name = ?11,
+                 input_tokens = ?12, output_tokens = ?13,
+                 cache_read_tokens = ?14, cache_write_tokens = ?15,
+                 coalesced_comment_ids_json = ?16, cancel_requested_at = ?17,
+                 heartbeat_at = ?18, error_code = ?19
+             WHERE id = ?1",
+            params![
+                id,
+                status,
+                summary,
+                steps_json,
+                token_count,
+                cache_hit_pct,
+                ended_at,
+                now,
+                session_id,
+                work_dir,
+                branch_name,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                coalesced_json,
+                cancel_requested_at,
+                heartbeat_at,
+                error_code,
+            ],
+        )
+        .map_err(|error| format!("无法更新工作执行记录：{error}"))?;
+    connection
+        .query_row(
+            &format!("SELECT {WORK_RUN_SELECT_COLS} FROM work_runs WHERE id = ?1"),
+            params![id],
+            row_to_work_run,
+        )
+        .map_err(|error| format!("无法读取更新后的工作执行记录：{error}"))
+}
+
+pub(crate) fn reconcile_orphan_work_runs(
+    connection: &Connection,
+    max_stale_ms: Option<i64>,
+) -> Result<Vec<WorkRunRecord>, String> {
+    let now = now_millis();
+    let cutoff = max_stale_ms.map(|ms| now.saturating_sub(ms.max(0)));
+    let mut stmt = connection
+        .prepare(&format!(
+            "SELECT {WORK_RUN_SELECT_COLS} FROM work_runs
+             WHERE status IN ('queued', 'running', 'verifying')
+               AND (?1 IS NULL OR COALESCE(heartbeat_at, updated_at) <= ?1)
+             ORDER BY started_at ASC"
+        ))
+        .map_err(|error| format!("无法查询孤儿执行记录：{error}"))?;
+    let orphans = stmt
+        .query_map(params![cutoff], row_to_work_run)
+        .map_err(|error| format!("无法读取孤儿执行记录：{error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("解析孤儿执行记录失败：{error}"))?;
+    let mut fixed = Vec::with_capacity(orphans.len());
+    for orphan in orphans {
+        let mut steps = orphan.steps;
+        steps.push("应用重启或执行中断，已自动对账释放运行槽位".to_string());
+        let updated = update_work_run(
+            connection,
+            &orphan.id,
+            UpdateWorkRunInput {
+                status: Some("failed".to_string()),
+                summary: Some(Some(
+                    "上次执行因应用退出或刷新中断，已自动释放，可点击重试继续".to_string(),
+                )),
+                steps: Some(steps),
+                ended_at: Some(Some(now)),
+                error_code: Some(Some("app_restarted".to_string())),
+                ..UpdateWorkRunInput::default()
+            },
+        )?;
+        fixed.push(updated);
+    }
+    Ok(fixed)
+}
+
+pub(crate) fn append_work_run_event(
+    connection: &Connection,
+    input: AppendWorkRunEventInput,
+) -> Result<WorkRunEventRecord, String> {
+    let now = now_millis();
+    let event_type = match input.event_type.trim() {
+        "thinking" => "thinking",
+        "tool_call" => "tool_call",
+        "tool_result" => "tool_result",
+        "assistant_delta" => "assistant_delta",
+        "usage" => "usage",
+        "error" => "error",
+        _ => "status",
+    };
+    connection
+        .execute(
+            "INSERT OR REPLACE INTO work_run_events (
+                run_id, seq, event_type, tool_name, title, input_json, output_text, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                input.run_id,
+                input.seq,
+                event_type,
+                input.tool_name,
+                input.title,
+                input.input_json,
+                input.output_text,
+                now,
+            ],
+        )
+        .map_err(|error| format!("无法写入执行事件：{error}"))?;
+    let _ = connection.execute(
+        "UPDATE work_runs SET heartbeat_at = ?2, updated_at = ?2 WHERE id = ?1",
+        params![input.run_id, now],
+    );
+    connection
+        .query_row(
+            "SELECT id, run_id, seq, event_type, tool_name, title, input_json, output_text, created_at
+             FROM work_run_events WHERE run_id = ?1 AND seq = ?2",
+            params![input.run_id, input.seq],
+            |row| {
+                Ok(WorkRunEventRecord {
+                    id: row.get(0)?,
+                    run_id: row.get(1)?,
+                    seq: row.get(2)?,
+                    event_type: row.get(3)?,
+                    tool_name: row.get(4)?,
+                    title: row.get(5)?,
+                    input_json: row.get(6)?,
+                    output_text: row.get(7)?,
+                    created_at: row.get(8)?,
+                })
+            },
+        )
+        .map_err(|error| format!("无法读取已写入的执行事件：{error}"))
+}
+
+pub(crate) fn list_work_run_events(
+    connection: &Connection,
+    run_id: &str,
+    after_seq: Option<i64>,
+) -> Result<Vec<WorkRunEventRecord>, String> {
+    let min_seq = after_seq.unwrap_or(-1);
+    let mut stmt = connection
+        .prepare(
+            "SELECT id, run_id, seq, event_type, tool_name, title, input_json, output_text, created_at
+             FROM work_run_events
+             WHERE run_id = ?1 AND seq > ?2
+             ORDER BY seq ASC
+             LIMIT 300",
+        )
+        .map_err(|error| format!("无法准备执行事件查询：{error}"))?;
+    let rows = stmt
+        .query_map(params![run_id, min_seq], |row| {
+            Ok(WorkRunEventRecord {
+                id: row.get(0)?,
+                run_id: row.get(1)?,
+                seq: row.get(2)?,
+                event_type: row.get(3)?,
+                tool_name: row.get(4)?,
+                title: row.get(5)?,
+                input_json: row.get(6)?,
+                output_text: row.get(7)?,
+                created_at: row.get(8)?,
+            })
+        })
+        .map_err(|error| format!("无法查询执行事件：{error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("读取执行事件失败：{error}"))?;
+    Ok(rows)
+}
+
+pub(crate) fn request_work_run_cancel(
+    connection: &Connection,
+    id: &str,
+) -> Result<WorkRunRecord, String> {
+    let now = now_millis();
+    update_work_run(
+        connection,
+        id,
+        UpdateWorkRunInput {
+            status: Some("canceled".to_string()),
+            cancel_requested_at: Some(Some(now)),
+            ended_at: Some(Some(now)),
+            error_code: Some(Some("user_canceled".to_string())),
+            ..UpdateWorkRunInput::default()
+        },
+    )
+}
+
+pub(crate) fn list_work_squads(connection: &Connection) -> Result<Vec<WorkSquadRecord>, String> {
+    let mut stmt = connection
+        .prepare(
+            "SELECT id, name, description, mode, leader_bot_id, member_bot_ids_json,
+                    workflow_stage, created_at, updated_at
+             FROM work_squads
+             ORDER BY created_at ASC",
+        )
+        .map_err(|error| format!("无法准备小队查询：{error}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            let members_raw: String = row.get(5)?;
+            Ok(WorkSquadRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                description: row.get(2)?,
+                mode: row.get(3)?,
+                leader_bot_id: row.get(4)?,
+                member_bot_ids: parse_string_vec(&members_raw),
+                workflow_stage: row.get(6)?,
+                created_at: row.get(7)?,
+                updated_at: row.get(8)?,
+            })
+        })
+        .map_err(|error| format!("无法查询小队列表：{error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("读取小队记录失败：{error}"))?;
+    Ok(rows)
+}
+
+pub(crate) fn upsert_work_squad(
+    connection: &Connection,
+    input: UpsertWorkSquadInput,
+) -> Result<WorkSquadRecord, String> {
+    let now = now_millis();
+    let mode = if input.mode.trim() == "leader" {
+        "leader"
+    } else {
+        "direct"
+    };
+    let members_json = encode_string_vec(&input.member_bot_ids);
+    let description = input.description.unwrap_or_default();
+    connection
+        .execute(
+            "INSERT INTO work_squads (
+                id, name, description, mode, leader_bot_id, member_bot_ids_json,
+                workflow_stage, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                description = excluded.description,
+                mode = excluded.mode,
+                leader_bot_id = excluded.leader_bot_id,
+                member_bot_ids_json = excluded.member_bot_ids_json,
+                workflow_stage = excluded.workflow_stage,
+                updated_at = excluded.updated_at",
+            params![
+                input.id,
+                input.name.trim(),
+                description,
+                mode,
+                input.leader_bot_id,
+                members_json,
+                input.workflow_stage,
+                now,
+            ],
+        )
+        .map_err(|error| format!("无法保存小队配置：{error}"))?;
+    connection
+        .query_row(
+            "SELECT id, name, description, mode, leader_bot_id, member_bot_ids_json,
+                    workflow_stage, created_at, updated_at
+             FROM work_squads WHERE id = ?1",
+            params![input.id],
+            |row| {
+                let members_raw: String = row.get(5)?;
+                Ok(WorkSquadRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    description: row.get(2)?,
+                    mode: row.get(3)?,
+                    leader_bot_id: row.get(4)?,
+                    member_bot_ids: parse_string_vec(&members_raw),
+                    workflow_stage: row.get(6)?,
+                    created_at: row.get(7)?,
+                    updated_at: row.get(8)?,
+                })
+            },
+        )
+        .map_err(|error| format!("无法读取已保存的小队：{error}"))
+}
+
+pub(crate) fn delete_work_squad(connection: &Connection, id: &str) -> Result<bool, String> {
+    let changed = connection
+        .execute("DELETE FROM work_squads WHERE id = ?1", params![id])
+        .map_err(|error| format!("无法删除小队：{error}"))?;
+    Ok(changed > 0)
+}
+
+pub(crate) fn record_work_squad_handoff(
+    connection: &Connection,
+    input: RecordWorkSquadHandoffInput,
+) -> Result<WorkSquadHandoffRecord, String> {
+    let now = now_millis();
+    let id = format!("ho-{now}-{}", uuid::Uuid::new_v4().simple());
+    connection
+        .execute(
+            "INSERT INTO work_squad_handoffs (
+                id, todo_id, squad_id, from_bot_id, to_bot_id, reason, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                id,
+                input.todo_id,
+                input.squad_id,
+                input.from_bot_id,
+                input.to_bot_id,
+                input.reason,
+                now,
+            ],
+        )
+        .map_err(|error| format!("无法记录小队交棒审计：{error}"))?;
+    Ok(WorkSquadHandoffRecord {
+        id,
+        todo_id: input.todo_id,
+        squad_id: input.squad_id,
+        from_bot_id: input.from_bot_id,
+        to_bot_id: input.to_bot_id,
+        reason: input.reason,
+        created_at: now,
+    })
+}
+
+pub(crate) fn list_work_squad_handoffs(
+    connection: &Connection,
+    todo_id: Option<&str>,
+    since_ms: Option<i64>,
+) -> Result<Vec<WorkSquadHandoffRecord>, String> {
+    let cutoff = since_ms.unwrap_or(0);
+    let mut stmt = connection
+        .prepare(
+            "SELECT id, todo_id, squad_id, from_bot_id, to_bot_id, reason, created_at
+             FROM work_squad_handoffs
+             WHERE (?1 IS NULL OR todo_id = ?1) AND created_at >= ?2
+             ORDER BY created_at ASC
+             LIMIT 200",
+        )
+        .map_err(|error| format!("无法查询小队交棒记录：{error}"))?;
+    let rows = stmt
+        .query_map(params![todo_id, cutoff], |row| {
+            Ok(WorkSquadHandoffRecord {
+                id: row.get(0)?,
+                todo_id: row.get(1)?,
+                squad_id: row.get(2)?,
+                from_bot_id: row.get(3)?,
+                to_bot_id: row.get(4)?,
+                reason: row.get(5)?,
+                created_at: row.get(6)?,
+            })
+        })
+        .map_err(|error| format!("无法读取小队交棒记录：{error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("解析小队交棒记录失败：{error}"))?;
+    Ok(rows)
+}
+
+pub(crate) fn add_work_comment(
+    connection: &Connection,
+    input: NewWorkCommentInput,
+) -> Result<WorkCommentRecord, String> {
+    let now = now_millis();
+    let id = format!("cmt-{now}-{}", uuid::Uuid::new_v4().simple());
+    let author_kind = sanitize_comment_author_kind(input.author_kind.as_deref());
+    let kind = sanitize_comment_kind(input.kind.as_deref());
+    connection
+        .execute(
+            "INSERT INTO work_comments (
+                id, todo_id, author_kind, author_id, author_name, kind, body,
+                question_json, answered_by, answered_at, answer_json, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL, NULL, ?9)",
+            params![
+                id,
+                input.todo_id,
+                author_kind,
+                input.author_id,
+                input.author_name,
+                kind,
+                input.body,
+                input.question_json,
+                now,
+            ],
+        )
+        .map_err(|error| format!("无法添加工作评论：{error}"))?;
+    connection
+        .query_row(
+            "SELECT id, todo_id, author_kind, author_id, author_name, kind, body,
+                    question_json, answered_by, answered_at, answer_json, created_at
+             FROM work_comments WHERE id = ?1",
+            params![id],
+            row_to_work_comment,
+        )
+        .map_err(|error| format!("无法读取工作评论：{error}"))
+}
+
+pub(crate) fn answer_work_comment(
+    connection: &Connection,
+    input: AnswerWorkCommentInput,
+) -> Result<WorkCommentRecord, String> {
+    let now = now_millis();
+    let changed = connection
+        .execute(
+            "UPDATE work_comments
+             SET answered_by = ?2, answered_at = ?3, answer_json = ?4
+             WHERE id = ?1",
+            params![input.id, input.answered_by, now, input.answer_json],
+        )
+        .map_err(|error| format!("无法提交提问回答：{error}"))?;
+    if changed == 0 {
+        return Err("找不到对应的提问评论".to_string());
+    }
+    connection
+        .query_row(
+            "SELECT id, todo_id, author_kind, author_id, author_name, kind, body,
+                    question_json, answered_by, answered_at, answer_json, created_at
+             FROM work_comments WHERE id = ?1",
+            params![input.id],
+            row_to_work_comment,
+        )
+        .map_err(|error| format!("无法读取已回答的工作评论：{error}"))
+}
+
+#[tauri::command]
+pub async fn butler_work_run_create(
+    db: tauri::State<'_, ButlerDb>,
+    input: CreateWorkRunInput,
+) -> Result<WorkRunRecord, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        create_work_run(connection, input)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_run_update(
+    db: tauri::State<'_, ButlerDb>,
+    id: String,
+    patch: UpdateWorkRunInput,
+) -> Result<WorkRunRecord, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        update_work_run(connection, &id, patch)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_comment_add(
+    db: tauri::State<'_, ButlerDb>,
+    input: NewWorkCommentInput,
+) -> Result<WorkCommentRecord, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        add_work_comment(connection, input)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_comment_answer(
+    db: tauri::State<'_, ButlerDb>,
+    input: AnswerWorkCommentInput,
+) -> Result<WorkCommentRecord, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        answer_work_comment(connection, input)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_run_reconcile_orphans(
+    db: tauri::State<'_, ButlerDb>,
+    max_stale_ms: Option<i64>,
+) -> Result<Vec<WorkRunRecord>, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        reconcile_orphan_work_runs(connection, max_stale_ms)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_run_append_event(
+    db: tauri::State<'_, ButlerDb>,
+    input: AppendWorkRunEventInput,
+) -> Result<WorkRunEventRecord, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        append_work_run_event(connection, input)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_run_events_list(
+    db: tauri::State<'_, ButlerDb>,
+    run_id: String,
+    after_seq: Option<i64>,
+) -> Result<Vec<WorkRunEventRecord>, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        list_work_run_events(connection, &run_id, after_seq)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_run_request_cancel(
+    db: tauri::State<'_, ButlerDb>,
+    id: String,
+) -> Result<WorkRunRecord, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        request_work_run_cancel(connection, &id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_squad_list(
+    db: tauri::State<'_, ButlerDb>,
+) -> Result<Vec<WorkSquadRecord>, String> {
+    run_db(db.ready_connection()?, |connection| {
+        list_work_squads(connection)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_squad_upsert(
+    db: tauri::State<'_, ButlerDb>,
+    input: UpsertWorkSquadInput,
+) -> Result<WorkSquadRecord, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        upsert_work_squad(connection, input)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_squad_delete(
+    db: tauri::State<'_, ButlerDb>,
+    id: String,
+) -> Result<bool, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        delete_work_squad(connection, &id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_squad_handoff_record(
+    db: tauri::State<'_, ButlerDb>,
+    input: RecordWorkSquadHandoffInput,
+) -> Result<WorkSquadHandoffRecord, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        record_work_squad_handoff(connection, input)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_squad_handoff_list(
+    db: tauri::State<'_, ButlerDb>,
+    todo_id: Option<String>,
+    since_ms: Option<i64>,
+) -> Result<Vec<WorkSquadHandoffRecord>, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        list_work_squad_handoffs(connection, todo_id.as_deref(), since_ms)
+    })
+    .await
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkLabelRecord {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub description: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertWorkLabelInput {
+    pub id: Option<String>,
+    pub name: String,
+    pub color: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkNotificationRecord {
+    pub id: String,
+    pub todo_id: String,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub actor_name: String,
+    pub read_at: Option<i64>,
+    pub archived_at: Option<i64>,
+    pub snoozed_until: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertWorkNotificationInput {
+    pub id: String,
+    pub todo_id: String,
+    pub kind: String,
+    pub title: String,
+    pub body: Option<String>,
+    pub actor_name: Option<String>,
+    pub created_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchWorkNotificationInput {
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    pub read_at: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    pub archived_at: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    pub snoozed_until: Option<Option<i64>>,
+}
+
+pub fn list_work_labels(connection: &Connection) -> Result<Vec<WorkLabelRecord>, String> {
+    let mut stmt = connection
+        .prepare(
+            "SELECT id, name, color, description, updated_at FROM work_labels ORDER BY name ASC",
+        )
+        .map_err(|e| format!("无法查询标签列表：{e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(WorkLabelRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                color: row.get(2)?,
+                description: row.get(3)?,
+                updated_at: row.get(4)?,
+            })
+        })
+        .map_err(|e| format!("无法读取标签行：{e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("无法解码标签行：{e}"))?;
+    Ok(rows)
+}
+
+pub fn upsert_work_label(
+    connection: &Connection,
+    input: UpsertWorkLabelInput,
+) -> Result<WorkLabelRecord, String> {
+    let name = input.name.trim().to_string();
+    if name.is_empty() {
+        return Err("标签名称不能为空".to_string());
+    }
+    let id = input
+        .id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("lbl-{}", uuid::Uuid::new_v4()));
+    let color = input
+        .color
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "#3b82f6".to_string());
+    let description = input.description.unwrap_or_default().trim().to_string();
+    let now = now_millis();
+    connection
+        .execute(
+            "INSERT INTO work_labels (id, name, color, description, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               color = excluded.color,
+               description = excluded.description,
+               updated_at = excluded.updated_at",
+            params![id, name, color, description, now],
+        )
+        .map_err(|e| format!("无法保存标签：{e}"))?;
+    Ok(WorkLabelRecord {
+        id,
+        name,
+        color,
+        description,
+        updated_at: now,
+    })
+}
+
+pub fn delete_work_label(connection: &Connection, id: &str) -> Result<bool, String> {
+    let changed = connection
+        .execute("DELETE FROM work_labels WHERE id = ?1", params![id])
+        .map_err(|e| format!("无法删除标签：{e}"))?;
+    Ok(changed > 0)
+}
+
+pub fn list_work_notifications(
+    connection: &Connection,
+    limit: i64,
+) -> Result<Vec<WorkNotificationRecord>, String> {
+    let clamped = limit.clamp(1, 500);
+    let mut stmt = connection
+        .prepare(
+            "SELECT id, todo_id, kind, title, body, actor_name, read_at, archived_at, snoozed_until, created_at, updated_at
+             FROM work_notifications
+             ORDER BY created_at DESC
+             LIMIT ?1",
+        )
+        .map_err(|e| format!("无法查询通知流：{e}"))?;
+    let rows = stmt
+        .query_map(params![clamped], |row| {
+            Ok(WorkNotificationRecord {
+                id: row.get(0)?,
+                todo_id: row.get(1)?,
+                kind: row.get(2)?,
+                title: row.get(3)?,
+                body: row.get(4)?,
+                actor_name: row.get(5)?,
+                read_at: row.get(6)?,
+                archived_at: row.get(7)?,
+                snoozed_until: row.get(8)?,
+                created_at: row.get(9)?,
+                updated_at: row.get(10)?,
+            })
+        })
+        .map_err(|e| format!("无法读取通知流：{e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("无法解码通知流：{e}"))?;
+    Ok(rows)
+}
+
+pub fn upsert_work_notification(
+    connection: &Connection,
+    input: UpsertWorkNotificationInput,
+) -> Result<WorkNotificationRecord, String> {
+    let now = now_millis();
+    let created_at = input.created_at.unwrap_or(now);
+    let body = input.body.unwrap_or_default();
+    let actor_name = input.actor_name.unwrap_or_default();
+    connection
+        .execute(
+            "INSERT INTO work_notifications (id, todo_id, kind, title, body, actor_name, read_at, archived_at, snoozed_until, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+               title = excluded.title,
+               body = excluded.body,
+               actor_name = excluded.actor_name,
+               updated_at = excluded.updated_at",
+            params![input.id, input.todo_id, input.kind, input.title, body, actor_name, created_at, now],
+        )
+        .map_err(|e| format!("无法写入通知：{e}"))?;
+    connection
+        .query_row(
+            "SELECT id, todo_id, kind, title, body, actor_name, read_at, archived_at, snoozed_until, created_at, updated_at
+             FROM work_notifications WHERE id = ?1",
+            params![input.id],
+            |row| {
+                Ok(WorkNotificationRecord {
+                    id: row.get(0)?,
+                    todo_id: row.get(1)?,
+                    kind: row.get(2)?,
+                    title: row.get(3)?,
+                    body: row.get(4)?,
+                    actor_name: row.get(5)?,
+                    read_at: row.get(6)?,
+                    archived_at: row.get(7)?,
+                    snoozed_until: row.get(8)?,
+                    created_at: row.get(9)?,
+                    updated_at: row.get(10)?,
+                })
+            },
+        )
+        .map_err(|e| format!("无法读取已写入通知：{e}"))
+}
+
+pub fn patch_work_notification(
+    connection: &Connection,
+    input: PatchWorkNotificationInput,
+) -> Result<WorkNotificationRecord, String> {
+    let mut existing: WorkNotificationRecord = connection
+        .query_row(
+            "SELECT id, todo_id, kind, title, body, actor_name, read_at, archived_at, snoozed_until, created_at, updated_at
+             FROM work_notifications WHERE id = ?1",
+            params![input.id],
+            |row| {
+                Ok(WorkNotificationRecord {
+                    id: row.get(0)?,
+                    todo_id: row.get(1)?,
+                    kind: row.get(2)?,
+                    title: row.get(3)?,
+                    body: row.get(4)?,
+                    actor_name: row.get(5)?,
+                    read_at: row.get(6)?,
+                    archived_at: row.get(7)?,
+                    snoozed_until: row.get(8)?,
+                    created_at: row.get(9)?,
+                    updated_at: row.get(10)?,
+                })
+            },
+        )
+        .map_err(|e| format!("通知不存在：{e}"))?;
+    if let Some(val) = input.read_at {
+        existing.read_at = val;
+    }
+    if let Some(val) = input.archived_at {
+        existing.archived_at = val;
+    }
+    if let Some(val) = input.snoozed_until {
+        existing.snoozed_until = val;
+    }
+    existing.updated_at = now_millis();
+    connection
+        .execute(
+            "UPDATE work_notifications SET read_at = ?2, archived_at = ?3, snoozed_until = ?4, updated_at = ?5 WHERE id = ?1",
+            params![
+                existing.id,
+                existing.read_at,
+                existing.archived_at,
+                existing.snoozed_until,
+                existing.updated_at
+            ],
+        )
+        .map_err(|e| format!("无法更新通知状态：{e}"))?;
+    Ok(existing)
+}
+
+pub fn archive_all_live_work_notifications(connection: &Connection) -> Result<usize, String> {
+    let now = now_millis();
+    let changed = connection
+        .execute(
+            "UPDATE work_notifications
+             SET archived_at = ?1, read_at = COALESCE(read_at, ?1), snoozed_until = NULL, updated_at = ?1
+             WHERE archived_at IS NULL AND (snoozed_until IS NULL OR snoozed_until <= ?1)",
+            params![now],
+        )
+        .map_err(|e| format!("无法批量归档通知：{e}"))?;
+    Ok(changed)
+}
+
+#[tauri::command]
+pub async fn butler_work_label_list(
+    db: tauri::State<'_, ButlerDb>,
+) -> Result<Vec<WorkLabelRecord>, String> {
+    run_db(db.ready_connection()?, |connection| {
+        list_work_labels(connection)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_label_upsert(
+    db: tauri::State<'_, ButlerDb>,
+    input: UpsertWorkLabelInput,
+) -> Result<WorkLabelRecord, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        upsert_work_label(connection, input)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_label_delete(
+    db: tauri::State<'_, ButlerDb>,
+    id: String,
+) -> Result<bool, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        delete_work_label(connection, &id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_notification_list(
+    db: tauri::State<'_, ButlerDb>,
+    limit: Option<i64>,
+) -> Result<Vec<WorkNotificationRecord>, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        list_work_notifications(connection, limit.unwrap_or(200))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_notification_upsert(
+    db: tauri::State<'_, ButlerDb>,
+    input: UpsertWorkNotificationInput,
+) -> Result<WorkNotificationRecord, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        upsert_work_notification(connection, input)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_notification_patch(
+    db: tauri::State<'_, ButlerDb>,
+    input: PatchWorkNotificationInput,
+) -> Result<WorkNotificationRecord, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        patch_work_notification(connection, input)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_notification_archive_all(
+    db: tauri::State<'_, ButlerDb>,
+) -> Result<usize, String> {
+    run_db(db.ready_connection()?, |connection| {
+        archive_all_live_work_notifications(connection)
+    })
+    .await
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkWakeupRecord {
+    pub id: String,
+    pub todo_id: String,
+    pub kind: String,
+    pub cron_expr: Option<String>,
+    pub fire_at: Option<i64>,
+    pub condition_json: Option<String>,
+    pub instruction: String,
+    pub target_agent_id: Option<String>,
+    pub enabled: bool,
+    pub max_fires: i64,
+    pub fire_count: i64,
+    pub next_fire_at: Option<i64>,
+    pub last_fired_at: Option<i64>,
+    pub last_outcome: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertWorkWakeupInput {
+    pub id: Option<String>,
+    pub todo_id: String,
+    pub kind: String,
+    pub cron_expr: Option<String>,
+    pub fire_at: Option<i64>,
+    pub condition_json: Option<String>,
+    pub instruction: Option<String>,
+    pub target_agent_id: Option<String>,
+    pub enabled: Option<bool>,
+    pub max_fires: Option<i64>,
+    pub fire_count: Option<i64>,
+    pub next_fire_at: Option<i64>,
+    pub last_fired_at: Option<i64>,
+    pub last_outcome: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkDependencyRecord {
+    pub todo_id: String,
+    pub depends_on_id: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkProjectRecord {
+    pub id: String,
+    pub project_key: String,
+    pub title: String,
+    pub description: String,
+    pub status: String,
+    pub priority: i64,
+    pub lead_agent_id: Option<String>,
+    pub repo_url: Option<String>,
+    pub local_dir: Option<String>,
+    pub execution_mode: String,
+    pub checkin_enabled: bool,
+    pub checkin_interval_sec: i64,
+    pub checkin_last_at: Option<i64>,
+    pub checkin_last_hash: Option<String>,
+    pub checkin_idle_paused: bool,
+    pub archived_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertWorkProjectInput {
+    pub id: Option<String>,
+    pub project_key: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub status: Option<String>,
+    pub priority: Option<i64>,
+    pub lead_agent_id: Option<String>,
+    pub repo_url: Option<String>,
+    pub local_dir: Option<String>,
+    pub execution_mode: Option<String>,
+    pub checkin_enabled: Option<bool>,
+    pub checkin_interval_sec: Option<i64>,
+    pub checkin_last_at: Option<i64>,
+    pub checkin_last_hash: Option<String>,
+    pub checkin_idle_paused: Option<bool>,
+    pub archived_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkViewRecord {
+    pub id: String,
+    pub name: String,
+    pub filters_json: String,
+    pub view_mode: String,
+    pub pinned: bool,
+    pub position: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertWorkViewInput {
+    pub id: Option<String>,
+    pub name: String,
+    pub filters_json: Option<String>,
+    pub view_mode: Option<String>,
+    pub pinned: Option<bool>,
+    pub position: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkDocRecord {
+    pub id: String,
+    pub project_key: Option<String>,
+    pub parent_id: Option<String>,
+    pub title: String,
+    pub content: String,
+    pub revision: i64,
+    pub updated_by: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkDocRevisionRecord {
+    pub id: String,
+    pub doc_id: String,
+    pub revision: i64,
+    pub content: String,
+    pub summary: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertWorkDocInput {
+    pub id: Option<String>,
+    pub project_key: Option<String>,
+    pub parent_id: Option<String>,
+    pub title: String,
+    pub content: String,
+    pub expected_revision: Option<i64>,
+    pub updated_by: Option<String>,
+    pub summary: Option<String>,
+}
+
+pub fn list_work_wakeups(
+    connection: &Connection,
+    todo_id: Option<&str>,
+) -> Result<Vec<WorkWakeupRecord>, String> {
+    let sql = if todo_id.is_some() {
+        "SELECT id, todo_id, kind, cron_expr, fire_at, condition_json, instruction, target_agent_id, enabled, max_fires, fire_count, next_fire_at, last_fired_at, last_outcome, created_at, updated_at
+         FROM work_wakeups WHERE todo_id = ?1 ORDER BY created_at ASC"
+    } else {
+        "SELECT id, todo_id, kind, cron_expr, fire_at, condition_json, instruction, target_agent_id, enabled, max_fires, fire_count, next_fire_at, last_fired_at, last_outcome, created_at, updated_at
+         FROM work_wakeups ORDER BY created_at ASC"
+    };
+    let mut stmt = connection
+        .prepare(sql)
+        .map_err(|e| format!("无法查询唤醒规则：{e}"))?;
+    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<WorkWakeupRecord> {
+        Ok(WorkWakeupRecord {
+            id: row.get(0)?,
+            todo_id: row.get(1)?,
+            kind: row.get(2)?,
+            cron_expr: row.get(3)?,
+            fire_at: row.get(4)?,
+            condition_json: row.get(5)?,
+            instruction: row.get(6)?,
+            target_agent_id: row.get(7)?,
+            enabled: row.get::<_, i64>(8)? != 0,
+            max_fires: row.get(9)?,
+            fire_count: row.get(10)?,
+            next_fire_at: row.get(11)?,
+            last_fired_at: row.get(12)?,
+            last_outcome: row.get(13)?,
+            created_at: row.get(14)?,
+            updated_at: row.get(15)?,
+        })
+    };
+    let rows = if let Some(tid) = todo_id {
+        stmt.query_map(params![tid], map_row)
+            .map_err(|e| format!("无法读取唤醒规则：{e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("无法解码唤醒规则：{e}"))?
+    } else {
+        stmt.query_map([], map_row)
+            .map_err(|e| format!("无法读取唤醒规则：{e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("无法解码唤醒规则：{e}"))?
+    };
+    Ok(rows)
+}
+
+pub fn upsert_work_wakeup(
+    connection: &Connection,
+    input: UpsertWorkWakeupInput,
+) -> Result<WorkWakeupRecord, String> {
+    let now = now_millis();
+    let id = input
+        .id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("wk-{}", uuid::Uuid::new_v4()));
+    let enabled_i = if input.enabled.unwrap_or(true) { 1 } else { 0 };
+    let max_fires = input.max_fires.unwrap_or(0);
+    let fire_count = input.fire_count.unwrap_or(0);
+    let instruction = input.instruction.unwrap_or_default();
+    let existing_created: Option<i64> = connection
+        .query_row(
+            "SELECT created_at FROM work_wakeups WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .ok();
+    let created_at = existing_created.unwrap_or(now);
+    connection
+        .execute(
+            "INSERT INTO work_wakeups (id, todo_id, kind, cron_expr, fire_at, condition_json, instruction, target_agent_id, enabled, max_fires, fire_count, next_fire_at, last_fired_at, last_outcome, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             ON CONFLICT(id) DO UPDATE SET
+               kind = excluded.kind,
+               cron_expr = excluded.cron_expr,
+               fire_at = excluded.fire_at,
+               condition_json = excluded.condition_json,
+               instruction = excluded.instruction,
+               target_agent_id = excluded.target_agent_id,
+               enabled = excluded.enabled,
+               max_fires = excluded.max_fires,
+               fire_count = excluded.fire_count,
+               next_fire_at = excluded.next_fire_at,
+               last_fired_at = excluded.last_fired_at,
+               last_outcome = excluded.last_outcome,
+               updated_at = excluded.updated_at",
+            params![
+                id,
+                input.todo_id,
+                input.kind,
+                input.cron_expr,
+                input.fire_at,
+                input.condition_json,
+                instruction,
+                input.target_agent_id,
+                enabled_i,
+                max_fires,
+                fire_count,
+                input.next_fire_at,
+                input.last_fired_at,
+                input.last_outcome,
+                created_at,
+                now
+            ],
+        )
+        .map_err(|e| format!("无法保存唤醒规则：{e}"))?;
+    Ok(WorkWakeupRecord {
+        id,
+        todo_id: input.todo_id,
+        kind: input.kind,
+        cron_expr: input.cron_expr,
+        fire_at: input.fire_at,
+        condition_json: input.condition_json,
+        instruction,
+        target_agent_id: input.target_agent_id,
+        enabled: enabled_i != 0,
+        max_fires,
+        fire_count,
+        next_fire_at: input.next_fire_at,
+        last_fired_at: input.last_fired_at,
+        last_outcome: input.last_outcome,
+        created_at,
+        updated_at: now,
+    })
+}
+
+pub fn delete_work_wakeup(connection: &Connection, id: &str) -> Result<bool, String> {
+    let changed = connection
+        .execute("DELETE FROM work_wakeups WHERE id = ?1", params![id])
+        .map_err(|e| format!("无法删除唤醒规则：{e}"))?;
+    Ok(changed > 0)
+}
+
+pub fn list_work_dependencies(
+    connection: &Connection,
+) -> Result<Vec<WorkDependencyRecord>, String> {
+    let mut stmt = connection
+        .prepare("SELECT todo_id, depends_on_id, created_at FROM work_dependencies ORDER BY created_at ASC")
+        .map_err(|e| format!("无法查询依赖关系：{e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(WorkDependencyRecord {
+                todo_id: row.get(0)?,
+                depends_on_id: row.get(1)?,
+                created_at: row.get(2)?,
+            })
+        })
+        .map_err(|e| format!("无法读取依赖关系：{e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("无法解码依赖关系：{e}"))?;
+    Ok(rows)
+}
+
+pub fn add_work_dependency(
+    connection: &Connection,
+    todo_id: &str,
+    depends_on_id: &str,
+) -> Result<WorkDependencyRecord, String> {
+    if todo_id.trim().is_empty() || depends_on_id.trim().is_empty() {
+        return Err("依赖任务 ID 不能为空".to_string());
+    }
+    if todo_id == depends_on_id {
+        return Err("不能将任务设为依赖自身".to_string());
+    }
+    // DFS cycle check: does `depends_on_id` already reach `todo_id`?
+    let all = list_work_dependencies(connection)?;
+    let mut adj: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    for edge in &all {
+        adj.entry(edge.todo_id.clone())
+            .or_default()
+            .push(edge.depends_on_id.clone());
+    }
+    let mut stack = vec![depends_on_id.to_string()];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(curr) = stack.pop() {
+        if curr == todo_id {
+            return Err("检测到循环依赖，已拒绝写入".to_string());
+        }
+        if !visited.insert(curr.clone()) {
+            continue;
+        }
+        if let Some(nexts) = adj.get(&curr) {
+            for n in nexts {
+                stack.push(n.clone());
+            }
+        }
+    }
+    let now = now_millis();
+    connection
+        .execute(
+            "INSERT OR IGNORE INTO work_dependencies (todo_id, depends_on_id, created_at) VALUES (?1, ?2, ?3)",
+            params![todo_id, depends_on_id, now],
+        )
+        .map_err(|e| format!("无法写入依赖关系：{e}"))?;
+    Ok(WorkDependencyRecord {
+        todo_id: todo_id.to_string(),
+        depends_on_id: depends_on_id.to_string(),
+        created_at: now,
+    })
+}
+
+pub fn remove_work_dependency(
+    connection: &Connection,
+    todo_id: &str,
+    depends_on_id: &str,
+) -> Result<bool, String> {
+    let changed = connection
+        .execute(
+            "DELETE FROM work_dependencies WHERE todo_id = ?1 AND depends_on_id = ?2",
+            params![todo_id, depends_on_id],
+        )
+        .map_err(|e| format!("无法移除依赖关系：{e}"))?;
+    Ok(changed > 0)
+}
+
+pub fn list_work_projects(connection: &Connection) -> Result<Vec<WorkProjectRecord>, String> {
+    let mut stmt = connection
+        .prepare(
+            "SELECT id, project_key, title, description, status, priority, lead_agent_id, repo_url, local_dir, execution_mode, checkin_enabled, checkin_interval_sec, checkin_last_at, checkin_last_hash, checkin_idle_paused, archived_at, created_at, updated_at
+             FROM work_projects ORDER BY updated_at DESC",
+        )
+        .map_err(|e| format!("无法查询项目列表：{e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(WorkProjectRecord {
+                id: row.get(0)?,
+                project_key: row.get(1)?,
+                title: row.get(2)?,
+                description: row.get(3)?,
+                status: row.get(4)?,
+                priority: row.get(5)?,
+                lead_agent_id: row.get(6)?,
+                repo_url: row.get(7)?,
+                local_dir: row.get(8)?,
+                execution_mode: row.get(9)?,
+                checkin_enabled: row.get::<_, i64>(10)? != 0,
+                checkin_interval_sec: row.get(11)?,
+                checkin_last_at: row.get(12)?,
+                checkin_last_hash: row.get(13)?,
+                checkin_idle_paused: row.get::<_, i64>(14)? != 0,
+                archived_at: row.get(15)?,
+                created_at: row.get(16)?,
+                updated_at: row.get(17)?,
+            })
+        })
+        .map_err(|e| format!("无法读取项目行：{e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("无法解码项目行：{e}"))?;
+    Ok(rows)
+}
+
+pub fn upsert_work_project(
+    connection: &Connection,
+    input: UpsertWorkProjectInput,
+) -> Result<WorkProjectRecord, String> {
+    let key = input.project_key.trim().to_string();
+    let title = input.title.trim().to_string();
+    if key.is_empty() || title.is_empty() {
+        return Err("项目标识与名称不能为空".to_string());
+    }
+    let now = now_millis();
+    let existing: Option<(String, i64)> = connection
+        .query_row(
+            "SELECT id, created_at FROM work_projects WHERE project_key = ?1 OR id = ?2",
+            params![key, input.id.clone().unwrap_or_default()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    let (id, created_at) = existing.unwrap_or_else(|| {
+        (
+            input
+                .id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("proj-{}", uuid::Uuid::new_v4())),
+            now,
+        )
+    });
+    let description = input.description.unwrap_or_default();
+    let status = input.status.unwrap_or_else(|| "active".to_string());
+    let priority = input.priority.unwrap_or(3).clamp(1, 4);
+    let execution_mode = input
+        .execution_mode
+        .unwrap_or_else(|| "worktree".to_string());
+    let checkin_enabled = input.checkin_enabled.unwrap_or(false);
+    let checkin_interval_sec = input.checkin_interval_sec.unwrap_or(3600).max(1800);
+    let checkin_idle_paused = input.checkin_idle_paused.unwrap_or(false);
+    connection
+        .execute(
+            "INSERT INTO work_projects (id, project_key, title, description, status, priority, lead_agent_id, repo_url, local_dir, execution_mode, checkin_enabled, checkin_interval_sec, checkin_last_at, checkin_last_hash, checkin_idle_paused, archived_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+             ON CONFLICT(id) DO UPDATE SET
+               project_key = excluded.project_key,
+               title = excluded.title,
+               description = excluded.description,
+               status = excluded.status,
+               priority = excluded.priority,
+               lead_agent_id = excluded.lead_agent_id,
+               repo_url = excluded.repo_url,
+               local_dir = excluded.local_dir,
+               execution_mode = excluded.execution_mode,
+               checkin_enabled = excluded.checkin_enabled,
+               checkin_interval_sec = excluded.checkin_interval_sec,
+               checkin_last_at = excluded.checkin_last_at,
+               checkin_last_hash = excluded.checkin_last_hash,
+               checkin_idle_paused = excluded.checkin_idle_paused,
+               archived_at = excluded.archived_at,
+               updated_at = excluded.updated_at",
+            params![
+                id,
+                key,
+                title,
+                description,
+                status,
+                priority,
+                input.lead_agent_id,
+                input.repo_url,
+                input.local_dir,
+                execution_mode,
+                if checkin_enabled { 1 } else { 0 },
+                checkin_interval_sec,
+                input.checkin_last_at,
+                input.checkin_last_hash,
+                if checkin_idle_paused { 1 } else { 0 },
+                input.archived_at,
+                created_at,
+                now
+            ],
+        )
+        .map_err(|e| format!("无法保存项目：{e}"))?;
+    Ok(WorkProjectRecord {
+        id,
+        project_key: key,
+        title,
+        description,
+        status,
+        priority,
+        lead_agent_id: input.lead_agent_id,
+        repo_url: input.repo_url,
+        local_dir: input.local_dir,
+        execution_mode,
+        checkin_enabled,
+        checkin_interval_sec,
+        checkin_last_at: input.checkin_last_at,
+        checkin_last_hash: input.checkin_last_hash,
+        checkin_idle_paused,
+        archived_at: input.archived_at,
+        created_at,
+        updated_at: now,
+    })
+}
+
+pub fn delete_work_project(connection: &Connection, id: &str) -> Result<bool, String> {
+    let changed = connection
+        .execute("DELETE FROM work_projects WHERE id = ?1", params![id])
+        .map_err(|e| format!("无法删除项目：{e}"))?;
+    Ok(changed > 0)
+}
+
+pub fn list_work_views(connection: &Connection) -> Result<Vec<WorkViewRecord>, String> {
+    let mut stmt = connection
+        .prepare("SELECT id, name, filters_json, view_mode, pinned, position, created_at, updated_at FROM work_views ORDER BY pinned DESC, position ASC, created_at ASC")
+        .map_err(|e| format!("无法查询自定义视图：{e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(WorkViewRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                filters_json: row.get(2)?,
+                view_mode: row.get(3)?,
+                pinned: row.get::<_, i64>(4)? != 0,
+                position: row.get(5)?,
+                created_at: row.get(6)?,
+                updated_at: row.get(7)?,
+            })
+        })
+        .map_err(|e| format!("无法读取自定义视图：{e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("无法解码自定义视图：{e}"))?;
+    Ok(rows)
+}
+
+pub fn upsert_work_view(
+    connection: &Connection,
+    input: UpsertWorkViewInput,
+) -> Result<WorkViewRecord, String> {
+    let name = input.name.trim().to_string();
+    if name.is_empty() {
+        return Err("视图名称不能为空".to_string());
+    }
+    let now = now_millis();
+    let id = input
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("view-{}", uuid::Uuid::new_v4()));
+    let existing_created: Option<i64> = connection
+        .query_row(
+            "SELECT created_at FROM work_views WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .ok();
+    let created_at = existing_created.unwrap_or(now);
+    let filters_json = input.filters_json.unwrap_or_else(|| "{}".to_string());
+    let view_mode = input.view_mode.unwrap_or_else(|| "list".to_string());
+    let pinned = input.pinned.unwrap_or(false);
+    let position = input.position.unwrap_or(0);
+    connection
+        .execute(
+            "INSERT INTO work_views (id, name, filters_json, view_mode, pinned, position, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               filters_json = excluded.filters_json,
+               view_mode = excluded.view_mode,
+               pinned = excluded.pinned,
+               position = excluded.position,
+               updated_at = excluded.updated_at",
+            params![id, name, filters_json, view_mode, if pinned { 1 } else { 0 }, position, created_at, now],
+        )
+        .map_err(|e| format!("无法保存自定义视图：{e}"))?;
+    Ok(WorkViewRecord {
+        id,
+        name,
+        filters_json,
+        view_mode,
+        pinned,
+        position,
+        created_at,
+        updated_at: now,
+    })
+}
+
+pub fn delete_work_view(connection: &Connection, id: &str) -> Result<bool, String> {
+    let changed = connection
+        .execute("DELETE FROM work_views WHERE id = ?1", params![id])
+        .map_err(|e| format!("无法删除自定义视图：{e}"))?;
+    Ok(changed > 0)
+}
+
+pub fn list_work_docs(connection: &Connection) -> Result<Vec<WorkDocRecord>, String> {
+    let mut stmt = connection
+        .prepare("SELECT id, project_key, parent_id, title, content, revision, updated_by, created_at, updated_at FROM work_docs ORDER BY updated_at DESC")
+        .map_err(|e| format!("无法查询知识文档：{e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(WorkDocRecord {
+                id: row.get(0)?,
+                project_key: row.get(1)?,
+                parent_id: row.get(2)?,
+                title: row.get(3)?,
+                content: row.get(4)?,
+                revision: row.get(5)?,
+                updated_by: row.get(6)?,
+                created_at: row.get(7)?,
+                updated_at: row.get(8)?,
+            })
+        })
+        .map_err(|e| format!("无法读取知识文档：{e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("无法解码知识文档：{e}"))?;
+    Ok(rows)
+}
+
+pub fn upsert_work_doc(
+    connection: &Connection,
+    input: UpsertWorkDocInput,
+) -> Result<WorkDocRecord, String> {
+    let title = input.title.trim().to_string();
+    if title.is_empty() {
+        return Err("文档标题不能为空".to_string());
+    }
+    let now = now_millis();
+    let id = input
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("doc-{}", uuid::Uuid::new_v4()));
+    let existing: Option<(i64, i64)> = connection
+        .query_row(
+            "SELECT revision, created_at FROM work_docs WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    let (next_revision, created_at) = if let Some((curr_rev, c_at)) = existing {
+        if let Some(exp) = input.expected_revision {
+            if exp != curr_rev {
+                return Err(format!(
+                    "文档版本冲突（当前 v{curr_rev}，提交基线 v{exp}），请刷新后重试"
+                ));
+            }
+        }
+        (curr_rev + 1, c_at)
+    } else {
+        (1, now)
+    };
+    let updated_by = input.updated_by.unwrap_or_else(|| "用户".to_string());
+    let summary = input
+        .summary
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("v{next_revision} 保存"));
+    connection
+        .execute(
+            "INSERT INTO work_docs (id, project_key, parent_id, title, content, revision, updated_by, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+               project_key = excluded.project_key,
+               parent_id = excluded.parent_id,
+               title = excluded.title,
+               content = excluded.content,
+               revision = excluded.revision,
+               updated_by = excluded.updated_by,
+               updated_at = excluded.updated_at",
+            params![
+                id,
+                input.project_key,
+                input.parent_id,
+                title,
+                input.content,
+                next_revision,
+                updated_by,
+                created_at,
+                now
+            ],
+        )
+        .map_err(|e| format!("无法保存知识文档：{e}"))?;
+    let rev_id = format!("drev-{}", uuid::Uuid::new_v4());
+    let _ = connection.execute(
+        "INSERT INTO work_doc_revisions (id, doc_id, revision, content, summary, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![rev_id, id, next_revision, input.content, summary, now],
+    );
+    Ok(WorkDocRecord {
+        id,
+        project_key: input.project_key,
+        parent_id: input.parent_id,
+        title,
+        content: input.content,
+        revision: next_revision,
+        updated_by,
+        created_at,
+        updated_at: now,
+    })
+}
+
+pub fn delete_work_doc(connection: &Connection, id: &str) -> Result<bool, String> {
+    let changed = connection
+        .execute("DELETE FROM work_docs WHERE id = ?1", params![id])
+        .map_err(|e| format!("无法删除知识文档：{e}"))?;
+    Ok(changed > 0)
+}
+
+pub fn list_work_doc_revisions(
+    connection: &Connection,
+    doc_id: &str,
+) -> Result<Vec<WorkDocRevisionRecord>, String> {
+    let mut stmt = connection
+        .prepare("SELECT id, doc_id, revision, content, summary, created_at FROM work_doc_revisions WHERE doc_id = ?1 ORDER BY revision DESC LIMIT 30")
+        .map_err(|e| format!("无法查询文档历史：{e}"))?;
+    let rows = stmt
+        .query_map(params![doc_id], |row| {
+            Ok(WorkDocRevisionRecord {
+                id: row.get(0)?,
+                doc_id: row.get(1)?,
+                revision: row.get(2)?,
+                content: row.get(3)?,
+                summary: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        })
+        .map_err(|e| format!("无法读取文档历史：{e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("无法解码文档历史：{e}"))?;
+    Ok(rows)
+}
+
+pub fn rollback_work_doc(
+    connection: &Connection,
+    doc_id: &str,
+    target_revision: i64,
+    updated_by: &str,
+) -> Result<WorkDocRecord, String> {
+    let target_content: String = connection
+        .query_row(
+            "SELECT content FROM work_doc_revisions WHERE doc_id = ?1 AND revision = ?2",
+            params![doc_id, target_revision],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("未找到目标历史版本 v{target_revision}：{e}"))?;
+    let (project_key, parent_id, title): (Option<String>, Option<String>, String) = connection
+        .query_row(
+            "SELECT project_key, parent_id, title FROM work_docs WHERE id = ?1",
+            params![doc_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|e| format!("文档不存在：{e}"))?;
+    upsert_work_doc(
+        connection,
+        UpsertWorkDocInput {
+            id: Some(doc_id.to_string()),
+            project_key,
+            parent_id,
+            title,
+            content: target_content,
+            expected_revision: None,
+            updated_by: Some(updated_by.to_string()),
+            summary: Some(format!("回滚至 v{target_revision}")),
+        },
+    )
+}
+
+#[tauri::command]
+pub async fn butler_work_wakeup_list(
+    db: tauri::State<'_, ButlerDb>,
+    todo_id: Option<String>,
+) -> Result<Vec<WorkWakeupRecord>, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        list_work_wakeups(connection, todo_id.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_wakeup_upsert(
+    db: tauri::State<'_, ButlerDb>,
+    input: UpsertWorkWakeupInput,
+) -> Result<WorkWakeupRecord, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        upsert_work_wakeup(connection, input)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_wakeup_delete(
+    db: tauri::State<'_, ButlerDb>,
+    id: String,
+) -> Result<bool, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        delete_work_wakeup(connection, &id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_dependency_list(
+    db: tauri::State<'_, ButlerDb>,
+) -> Result<Vec<WorkDependencyRecord>, String> {
+    run_db(db.ready_connection()?, |connection| {
+        list_work_dependencies(connection)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_dependency_add(
+    db: tauri::State<'_, ButlerDb>,
+    todo_id: String,
+    depends_on_id: String,
+) -> Result<WorkDependencyRecord, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        add_work_dependency(connection, &todo_id, &depends_on_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_dependency_remove(
+    db: tauri::State<'_, ButlerDb>,
+    todo_id: String,
+    depends_on_id: String,
+) -> Result<bool, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        remove_work_dependency(connection, &todo_id, &depends_on_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_project_list(
+    db: tauri::State<'_, ButlerDb>,
+) -> Result<Vec<WorkProjectRecord>, String> {
+    run_db(db.ready_connection()?, |connection| {
+        list_work_projects(connection)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_project_upsert(
+    db: tauri::State<'_, ButlerDb>,
+    input: UpsertWorkProjectInput,
+) -> Result<WorkProjectRecord, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        upsert_work_project(connection, input)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_project_delete(
+    db: tauri::State<'_, ButlerDb>,
+    id: String,
+) -> Result<bool, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        delete_work_project(connection, &id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_view_list(
+    db: tauri::State<'_, ButlerDb>,
+) -> Result<Vec<WorkViewRecord>, String> {
+    run_db(db.ready_connection()?, |connection| {
+        list_work_views(connection)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_view_upsert(
+    db: tauri::State<'_, ButlerDb>,
+    input: UpsertWorkViewInput,
+) -> Result<WorkViewRecord, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        upsert_work_view(connection, input)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_view_delete(
+    db: tauri::State<'_, ButlerDb>,
+    id: String,
+) -> Result<bool, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        delete_work_view(connection, &id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_doc_list(
+    db: tauri::State<'_, ButlerDb>,
+) -> Result<Vec<WorkDocRecord>, String> {
+    run_db(db.ready_connection()?, |connection| {
+        list_work_docs(connection)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_doc_upsert(
+    db: tauri::State<'_, ButlerDb>,
+    input: UpsertWorkDocInput,
+) -> Result<WorkDocRecord, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        upsert_work_doc(connection, input)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_doc_delete(
+    db: tauri::State<'_, ButlerDb>,
+    id: String,
+) -> Result<bool, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        delete_work_doc(connection, &id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_doc_revisions_list(
+    db: tauri::State<'_, ButlerDb>,
+    doc_id: String,
+) -> Result<Vec<WorkDocRevisionRecord>, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        list_work_doc_revisions(connection, &doc_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn butler_work_doc_rollback(
+    db: tauri::State<'_, ButlerDb>,
+    doc_id: String,
+    target_revision: i64,
+    updated_by: Option<String>,
+) -> Result<WorkDocRecord, String> {
+    run_db(db.ready_connection()?, move |connection| {
+        rollback_work_doc(
+            connection,
+            &doc_id,
+            target_revision,
+            updated_by.as_deref().unwrap_or("用户"),
+        )
+    })
+    .await
 }
 
 #[tauri::command]

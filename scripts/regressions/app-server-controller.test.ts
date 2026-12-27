@@ -245,6 +245,7 @@ test('新任务先启用原生 Memory，再更新设置和开始 Turn', async ()
       'run_scheduled_task',
       'create_work_card',
       'list_work_cards',
+      'dispatch_work_card',
       'update_work_card',
       'continue_work_verification',
       'record_work_evidence',

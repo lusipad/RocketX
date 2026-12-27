@@ -5,6 +5,10 @@ import {
   pollAndDispatchBotWakeups,
 } from '../agent/botOrchestrationRuntime';
 import {
+  evaluateAndDispatchDueWakeups,
+  runProjectCheckinSweep,
+} from '../agent/workWakeupScheduler';
+import {
   listenBotLookAroundTick,
   listenBotVetoReady,
   listenBotWakeupPending,
@@ -13,6 +17,8 @@ import { useBotLookAround } from '../stores/botLookAround';
 import { useBotProfiles } from '../stores/botProfiles';
 import { useBotTrust } from '../stores/botTrust';
 import { useVetoFeedback } from '../stores/vetoFeedback';
+import { useWorkProjects } from '../stores/workProjects';
+import { useWorkWakeups } from '../stores/workWakeups';
 
 export interface BotWakeupBridgeProps {
   accountScope: string;
@@ -202,6 +208,8 @@ export function BotWakeupBridge({
             typeof tickAt === 'number' && Number.isFinite(tickAt) ? tickAt : undefined,
             lookAroundAbort.signal,
           );
+          await evaluateAndDispatchDueWakeups(Date.now()).catch(() => undefined);
+          await runProjectCheckinSweep(Date.now()).catch(() => undefined);
         } catch {
           // Silent error resilience: background look-around scheduling must never throw unhandled errors.
         } finally {
@@ -218,7 +226,11 @@ export function BotWakeupBridge({
       const runFallbackTick = () => {
         void runWakeupPoll(false);
         void runVetoDrain(false, false);
+        void evaluateAndDispatchDueWakeups(Date.now()).catch(() => undefined);
       };
+
+      void useWorkWakeups.getState().hydrate().catch(() => undefined);
+      void useWorkProjects.getState().hydrate().catch(() => undefined);
 
       void useBotProfiles
         .getState()

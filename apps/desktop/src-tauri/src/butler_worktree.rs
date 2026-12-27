@@ -137,6 +137,10 @@ pub struct PrepareWorktreeInput {
     pub branch_name: String,
     pub base_ref: Option<String>,
     pub slug: Option<String>,
+    /// When true, materialize a self-contained local clone with its own `.git` directory
+    /// instead of a linked gitdir pointer so Windows/Linux Codex sandboxes can commit safely.
+    #[serde(default)]
+    pub isolated_git_metadata: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -753,7 +757,44 @@ pub(crate) fn prepare_worktree_in_root(
 
     let target_str = host_path(&target_dir);
     let mut recorded_base: Option<String> = None;
-    if branch_exists {
+    let isolated_git = input.isolated_git_metadata.unwrap_or(false);
+    if isolated_git {
+        let top_level_str = host_path(&top_level);
+        run_git(
+            &top_level,
+            &[
+                "clone",
+                "--local",
+                "--no-hardlinks",
+                &top_level_str,
+                &target_str,
+            ],
+        )?;
+        // Copy real origin remote URL so push/fetch inside the isolated clone targets upstream.
+        if let Ok(origin_url) = run_git(&top_level, &["remote", "get-url", "origin"]) {
+            let trimmed = origin_url.trim();
+            if !trimmed.is_empty() {
+                let _ = run_git(&target_dir, &["remote", "set-url", "origin", trimmed]);
+            }
+        }
+        if branch_exists {
+            if run_git(&target_dir, &["checkout", &branch]).is_err() {
+                run_git(&target_dir, &["checkout", "-b", &branch])?;
+            }
+        } else {
+            let raw_base = input
+                .base_ref
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("HEAD");
+            let qualified_base = resolve_qualified_base_ref(&top_level, raw_base)?;
+            let base_sha = run_git(&top_level, &["rev-parse", &qualified_base])
+                .unwrap_or_else(|_| "HEAD".to_string());
+            run_git(&target_dir, &["checkout", "-b", &branch, &base_sha])?;
+            recorded_base = Some(qualified_base);
+        }
+    } else if branch_exists {
         run_git(&top_level, &["worktree", "add", &target_str, &branch])?;
     } else {
         let raw_base = input
@@ -2260,6 +2301,7 @@ mod tests {
                 branch_name: "ai/400-super-agent".to_string(),
                 base_ref: None,
                 slug: Some("card-400".to_string()),
+                isolated_git_metadata: None,
             },
         )
         .expect("prepare isolated worktree");
@@ -2274,6 +2316,7 @@ mod tests {
                 branch_name: "ai/400-super-agent".to_string(),
                 base_ref: None,
                 slug: Some("card-400".to_string()),
+                isolated_git_metadata: None,
             },
         )
         .expect("reuse isolated worktree");
@@ -2327,6 +2370,7 @@ mod tests {
                 branch_name: "feat/disambiguated".to_string(),
                 base_ref: Some("release-v1".to_string()),
                 slug: Some("disambig".to_string()),
+                isolated_git_metadata: None,
             },
         )
         .expect("prepare from qualified branch");
@@ -2337,6 +2381,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(recorded_base, "refs/heads/release-v1");
+
+        // isolated_git_metadata=true 必须在目标目录内生成独立 .git 目录（非 linked gitdir 文件），确保 Windows Codex 沙盒可写提交
+        let isolated_clone = prepare_worktree_in_root(
+            &managed,
+            PrepareWorktreeInput {
+                repo_root: host_path(&repo),
+                branch_name: "ai/isolated-sandbox".to_string(),
+                base_ref: None,
+                slug: Some("isolated-sandbox".to_string()),
+                isolated_git_metadata: Some(true),
+            },
+        )
+        .expect("prepare isolated metadata clone");
+        let isolated_path = PathBuf::from(&isolated_clone.worktree_path);
+        assert!(
+            isolated_path.join(".git").is_dir(),
+            ".git must be a self-contained directory"
+        );
+        run_git(
+            &isolated_path,
+            &["config", "user.email", "bot@rocketx.local"],
+        )
+        .expect("isolated email");
+        run_git(&isolated_path, &["config", "user.name", "RocketX Bot"]).expect("isolated name");
+        std::fs::write(isolated_path.join("sandbox.txt"), "ok\n").expect("write sandbox file");
+        run_git(&isolated_path, &["add", "sandbox.txt"]).expect("isolated add");
+        run_git(&isolated_path, &["commit", "-m", "sandbox commit"]).expect("isolated commit");
 
         // 新提交但未推送时，unpushed_commits > 0 且非强制清理应拦截
         let q_path = PathBuf::from(&qualified_wt.worktree_path);

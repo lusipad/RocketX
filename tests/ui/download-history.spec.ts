@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { bootAuthenticated, TEST_SERVER } from './support/rocket-chat-mock';
+import { bootAuthenticated, openNavModule, TEST_SERVER } from './support/rocket-chat-mock';
 
 const USER_ID = 'user-me';
 const FILE_PATH = 'C:\\Users\\tester\\Downloads\\RocketX-guide.pdf';
@@ -86,7 +86,7 @@ test('桌面下载页可打开文件、定位目录并只清除记录（issue #1
   const state = await bootAuthenticated(page);
   await expect.poll(() => page.evaluate(() => '__TAURI_INTERNALS__' in window)).toBe(true);
 
-  await page.getByRole('button', { name: '下载', exact: true }).click();
+  await openNavModule(page, 'downloads');
   await expect(page.getByRole('heading', { name: '下载' })).toBeVisible();
   await expect(page.getByText('RocketX-guide.pdf', { exact: true })).toBeVisible();
   await expect(page.getByText(FILE_PATH)).toBeVisible();

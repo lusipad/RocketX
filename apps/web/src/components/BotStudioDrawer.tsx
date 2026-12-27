@@ -64,6 +64,8 @@ import {
 import { useBotProfiles } from '../stores/botProfiles';
 import { useChat } from '../stores/chat';
 import { toast } from '../stores/toast';
+import { useUI } from '../stores/ui';
+import { useWorkLedger } from '../stores/workLedger';
 import BotTrustVetoPanel from './BotTrustVetoPanel';
 
 export interface BotStudioAcpAgentOption {
@@ -81,7 +83,7 @@ export interface BotStudioDrawerProps {
   onClose: () => void;
 }
 
-type StudioTab = 'profile' | 'home' | 'package' | 'trust';
+type StudioTab = 'profile' | 'home' | 'package' | 'trust' | 'activity';
 
 interface ProfileDraft {
   name: string;
@@ -90,6 +92,7 @@ interface ProfileDraft {
   avatarColor: string;
   engineKind: BotEngineKind;
   engineAgentId: string;
+  modelOverride: string;
   permissionMode: BotPermissionMode;
   paused: boolean;
   roomBindingsText: string;
@@ -179,6 +182,7 @@ function createProfileDraft(
     avatarColor: bot.avatarColor,
     engineKind: bot.engineKind,
     engineAgentId: bot.engineAgentId ?? '',
+    modelOverride: bot.modelOverride ?? '',
     permissionMode: bot.permissionMode,
     paused: bot.paused,
     roomBindingsText: bot.roomBindings.join(', '),
@@ -873,6 +877,7 @@ export function BotStudioDrawer({
         engineKind: profileDraft.engineKind,
         engineAgentId:
           profileDraft.engineKind === 'acp' ? profileDraft.engineAgentId.trim() : '',
+        modelOverride: profileDraft.modelOverride.trim() || null,
         permissionMode: profileDraft.permissionMode,
         paused: profileDraft.paused,
         roomBindings: parseTagList(profileDraft.roomBindingsText),
@@ -1546,6 +1551,20 @@ export function BotStudioDrawer({
                         <ShieldCheck size={12} aria-hidden="true" />
                         <span>{t('agent.bots.tab.trust')}</span>
                       </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={activeTab === 'activity'}
+                        onClick={() => setActiveTab('activity')}
+                        className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition ${
+                          activeTab === 'activity'
+                            ? 'bg-ink text-surface-1 shadow-raise'
+                            : 'text-ink-2 hover:text-ink'
+                        }`}
+                      >
+                        <Sparkles size={12} aria-hidden="true" />
+                        <span>执行历史</span>
+                      </button>
                     </div>
                   </div>
                 </div>
@@ -1831,6 +1850,33 @@ export function BotStudioDrawer({
                             />
                           </button>
                         </div>
+                      </section>
+
+                      {/* Model Override */}
+                      <section className="space-y-2 rounded-2xl border border-line bg-surface-4 p-4 shadow-raise">
+                        <label className="block space-y-1.5">
+                          <span className="text-xs font-semibold text-ink">模型覆盖（Model Override，可选）</span>
+                          <input
+                            type="text"
+                            list="rcx-bot-model-suggestions"
+                            value={profileDraft.modelOverride}
+                            onChange={(e) => {
+                              profileDirtyRef.current = true;
+                              setProfileDraft((prev) =>
+                                prev ? { ...prev, modelOverride: e.target.value } : prev,
+                              );
+                            }}
+                            placeholder="留空则跟随当前运行时默认模型（如 claude-sonnet-4-5 / gpt-5.3-codex / gemini-2.5-pro）"
+                            className="w-full rounded-lg border border-line bg-surface-2 px-3 py-2 font-mono text-xs text-ink outline-none focus:border-primary"
+                          />
+                          <datalist id="rcx-bot-model-suggestions">
+                            <option value="gpt-5.3-codex" />
+                            <option value="claude-sonnet-4-5" />
+                            <option value="claude-opus-4-6" />
+                            <option value="gemini-2.5-pro" />
+                            <option value="deepseek-r1" />
+                          </datalist>
+                        </label>
                       </section>
 
                       {/* Engine Bridge (MCP / CLI) */}
@@ -2716,6 +2762,78 @@ export function BotStudioDrawer({
                     />
                   </div>
                 ) : null}
+
+                {/* Tab 5: Real Work Run Activity History */}
+                {activeTab === 'activity' ? (() => {
+                  const ledgerRuns = useWorkLedger
+                    .getState()
+                    .runs.filter((r) => r.agentId === selectedBot.id)
+                    .sort((a, b) => b.startedAt - a.startedAt)
+                    .slice(0, 40);
+                  const cardMap = new Map(useWorkLedger.getState().cards.map((c) => [c.id, c]));
+                  return (
+                    <div className="min-h-0 flex-1 overflow-y-auto p-5 text-xs">
+                      <div className="mb-3 flex items-center justify-between text-ink-3">
+                        <span>{resolveDisplayName(selectedBot)} 的近期任务执行记录（{ledgerRuns.length}）</span>
+                        <span>点击可跳转对应工作卡</span>
+                      </div>
+                      {ledgerRuns.length === 0 ? (
+                        <div className="rounded-xl border border-line-soft bg-surface-3/40 py-10 text-center text-ink-4">
+                          暂无由该数字员工执行的任务记录。
+                        </div>
+                      ) : (
+                        <div className="divide-y divide-line-soft rounded-xl border border-line-soft bg-surface-4">
+                          {ledgerRuns.map((run) => {
+                            const card = cardMap.get(run.todoId);
+                            const durSec = Math.max(1, Math.floor(((run.endedAt ?? Date.now()) - run.startedAt) / 1000));
+                            return (
+                              <button
+                                key={run.id}
+                                type="button"
+                                onClick={() => {
+                                  useUI.getState().openWorkPanel(run.todoId);
+                                  onClose();
+                                }}
+                                className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-fill-hover"
+                              >
+                                <div className="min-w-0 flex-1 space-y-0.5">
+                                  <div className="flex items-center gap-2">
+                                    <span
+                                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                        run.status === 'running'
+                                          ? 'animate-pulse bg-primary'
+                                          : run.status === 'failed' || run.status === 'blocked'
+                                            ? 'bg-danger'
+                                            : run.status === 'canceled'
+                                              ? 'bg-ink-4'
+                                              : 'bg-success'
+                                      }`}
+                                    />
+                                    <span className="truncate font-medium text-ink">
+                                      {card?.title || run.todoId}
+                                    </span>
+                                    {run.errorCode && (
+                                      <span className="rounded bg-danger/10 px-1.5 py-0.5 font-mono text-xs text-danger">
+                                        {run.errorCode}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {run.summary && (
+                                    <div className="truncate pl-3.5 text-xs text-ink-3">{run.summary}</div>
+                                  )}
+                                </div>
+                                <div className="shrink-0 text-right font-mono text-xs text-ink-4">
+                                  <div>{durSec}s{run.tokenCount ? ` · ${(run.tokenCount / 1000).toFixed(1)}k tok` : ''}</div>
+                                  <div>{run.cacheHitPct != null ? `Cache ${run.cacheHitPct}%` : run.status}</div>
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })() : null}
               </>
             )}
           </div>

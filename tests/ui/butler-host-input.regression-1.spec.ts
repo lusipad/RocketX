@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { activateAiRuntimeForTest, bootAuthenticated } from './support/rocket-chat-mock';
+import { activateAiRuntimeForTest, bootAuthenticated, openButlerFromNav } from './support/rocket-chat-mock';
 
 async function openNativeTask(page: Page): Promise<string[]> {
   await page.addInitScript(() => {
@@ -69,7 +69,7 @@ async function openNativeTask(page: Page): Promise<string[]> {
     await useCodexWorkspace.getState().connect();
     await useCodexWorkspace.getState().resumeThread('native-thread');
   });
-  await page.getByRole('navigation', { name: 'RocketX 主导航' }).getByRole('button', { name: /^管家$/ }).click();
+  await openButlerFromNav(page);
   await expect(page.getByTestId('ketchup-home-surface')).toBeVisible();
   const teamButton = page.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^对话$/ });
   if (await teamButton.isVisible()) {

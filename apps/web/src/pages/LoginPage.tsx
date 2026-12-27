@@ -147,9 +147,9 @@ export default function LoginPage({ embedded = false }: { embedded?: boolean } =
         )}
         <LanguageSelector variant="compact" />
       </header>
-      <div className="mx-auto my-auto w-full max-w-[424px] px-5 pb-10 pt-3">
+      <div className="rx-connect-card m-auto w-[calc(100%-2rem)] max-w-[448px]">
         <header className="mb-6 text-center">
-          <Rocket className="mx-auto mb-3" size={35} strokeWidth={1.55} aria-hidden="true" />
+          <Rocket className="mx-auto mb-3 size-14 rounded-2xl bg-(--action-bg) p-3 text-(color:--action-fg) shadow-card" size={35} strokeWidth={1.55} aria-hidden="true" />
           <h1 className="text-2xl font-semibold tracking-tight">RocketChat X</h1>
           <p className="mt-1.5 text-sm text-ink-2">
             {embedded ? t('auth.login.embeddedSubtitle') : t('auth.login.tagline')}

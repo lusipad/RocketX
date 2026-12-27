@@ -1,6 +1,24 @@
 import { expect, test } from '@playwright/test';
 import { bootAuthenticated } from './support/rocket-chat-mock';
 
+test('窄窗新建对话跟随系统主题，背景不受深蓝消息栏影响', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 672 });
+  await page.emulateMedia({ colorScheme: 'light' });
+  const { pageErrors } = await bootAuthenticated(page);
+  await page.getByRole('button', { name: '发起私聊', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '发起聊天' });
+  await expect(dialog).toHaveCSS('background-color', 'rgb(255, 255, 255)');
+  await expect(dialog.getByRole('textbox')).toBeInViewport({ ratio: 1 });
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await expect(dialog).toHaveCSS('background-color', 'rgb(28, 45, 71)');
+  for (const button of await dialog.locator('footer button').all()) {
+    await expect(button).toBeInViewport({ ratio: 1 });
+  }
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  expect(pageErrors).toEqual([]);
+});
+
 test('会话筛选只移动焦点，回车打开，Esc 可退出并还原列表', async ({ page }) => {
   const { pageErrors } = await bootAuthenticated(page);
   const toggle = page.getByTitle('筛选当前列表');

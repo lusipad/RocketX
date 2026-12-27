@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { bootAuthenticated } from './support/rocket-chat-mock';
+import { bootAuthenticated, openNavModule } from './support/rocket-chat-mock';
 
 test('待办支持按承诺对象筛选，键盘进入结果，筛选时不提供全量清空', async ({ page }) => {
   await page.addInitScript(() => {
@@ -10,7 +10,7 @@ test('待办支持按承诺对象筛选，键盘进入结果，筛选时不提�
     ]));
   });
   const { pageErrors } = await bootAuthenticated(page);
-  await page.getByRole('navigation').getByRole('button', { name: /^待办/ }).click();
+  await openNavModule(page, 'todos');
   const main = page.getByRole('main');
   const search = main.getByRole('textbox', { name: '搜索待办或联系人' });
   await search.fill('林工');
@@ -32,7 +32,7 @@ test('待办支持按承诺对象筛选，键盘进入结果，筛选时不提�
 test('日历翻月保留月末选择，方向键与日程、日视图使用同一日期', async ({ page }) => {
   await page.clock.setFixedTime(new Date('2028-01-31T04:00:00Z'));
   const { pageErrors } = await bootAuthenticated(page);
-  await page.getByRole('navigation').getByRole('button', { name: /^日历/ }).click();
+  await openNavModule(page, 'calendar');
   await page.getByRole('button', { name: '下一个月' }).click();
   const selected = page.locator('[data-calendar-date][aria-pressed="true"]');
   await expect(selected).toHaveAttribute('data-calendar-date', '2028-02-29');

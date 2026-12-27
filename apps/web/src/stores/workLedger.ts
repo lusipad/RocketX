@@ -13,15 +13,31 @@ import {
   type ReconcileActionOutcome,
 } from '../agent/workCoordinator';
 import {
-  createNativeWorkCard,
+  addNativeWorkComment,
   addNativeWorkEvidence,
+  answerNativeWorkComment,
+  appendNativeWorkRunEvent,
+  createNativeWorkCard,
+  createNativeWorkRun,
+  deleteNativeWorkSquad,
   ingestNativeExternalEvent,
+  listNativeWorkRunEvents,
+  listNativeWorkSquadHandoffs,
   prepareNativeDispatchAction,
   readNativeWorkLedgerSnapshot,
+  reconcileNativeOrphanWorkRuns,
+  recordNativeWorkSquadHandoff,
+  requestNativeWorkRunCancel,
   transitionNativeDispatchAction,
   updateNativeWorkCard,
+  updateNativeWorkRun,
   upsertNativeWorkLink,
   upsertNativeWorkSession,
+  upsertNativeWorkSquad,
+  type AddNativeWorkCommentInput,
+  type AnswerNativeWorkCommentInput,
+  type AppendNativeWorkRunEventInput,
+  type CreateNativeWorkRunInput,
   type DispatchActionKind,
   type DispatchActionState,
   type ExternalEventStatus,
@@ -29,10 +45,17 @@ import {
   type NativeExternalEventRecord,
   type NativeWorkCard,
   type NativeWorkCardState,
+  type NativeWorkCommentRecord,
   type NativeWorkEvidence,
   type NativeWorkLedgerSnapshot,
   type NativeWorkLink,
+  type NativeWorkRunEventRecord,
+  type NativeWorkRunRecord,
   type NativeWorkSessionRecord,
+  type NativeWorkSquadHandoffRecord,
+  type NativeWorkSquadRecord,
+  type UpdateNativeWorkRunInput,
+  type WorkCardAssigneeType,
   type WorkCardAutonomyMode,
   type WorkCardOwnerKind,
   type WorkCardStage,
@@ -68,7 +91,10 @@ export function beginWorkLedgerAccount(scope: string): () => void {
       cards: isTauri ? [] : buildCardsFromTodosAndStates(useTodos.getState().todos, fallback.states),
       links: isTauri ? [] : fallback.links, sessions: isTauri ? [] : fallback.sessions,
       evidences: isTauri ? [] : fallback.evidences, events: isTauri ? [] : fallback.events,
-      actions: isTauri ? [] : fallback.actions, hydrated: !isTauri, loading: false, lastError: null,
+      actions: isTauri ? [] : fallback.actions,
+      runs: isTauri ? [] : fallback.runs,
+      comments: isTauri ? [] : fallback.comments,
+      hydrated: !isTauri, loading: false, lastError: null,
     });
   } else {
     useWorkLedger.setState({ loading: false, lastError: null });
@@ -108,6 +134,13 @@ export interface WorkCardPatchInput {
   waitReason?: string | null;
   goal?: string | null;
   ownerKind?: WorkCardOwnerKind;
+  assigneeType?: WorkCardAssigneeType;
+  assigneeId?: string | null;
+  parentTodoId?: string | null;
+  subtaskPhase?: number;
+  labels?: string[];
+  startDate?: string | null;
+  position?: number;
   projectKey?: string | null;
   environmentId?: string | null;
   acceptance?: string[];
@@ -137,6 +170,13 @@ export interface CreateWorkCardInput {
   goal?: string | null;
   nextStep?: string | null;
   ownerKind?: WorkCardOwnerKind;
+  assigneeType?: WorkCardAssigneeType;
+  assigneeId?: string | null;
+  parentTodoId?: string | null;
+  subtaskPhase?: number;
+  labels?: string[];
+  startDate?: string | null;
+  position?: number;
   autonomyMode?: WorkCardAutonomyMode;
   visibility?: WorkCardVisibility;
   acceptance?: string[];
@@ -171,6 +211,13 @@ function defaultStateForTodo(todo: Todo): NativeWorkCardState {
     waitReason: !todo.done && todo.waitingFor?.trim() ? todo.waitingFor.trim() : null,
     goal: null,
     ownerKind: 'human',
+    assigneeType: 'human',
+    assigneeId: null,
+    parentTodoId: null,
+    subtaskPhase: 0,
+    labels: [],
+    startDate: null,
+    position: 0,
     projectKey: todo.adoProject ?? null,
     environmentId: null,
     acceptance: [],
@@ -248,6 +295,11 @@ interface PersistedFallbackLedger {
   evidences: NativeWorkEvidence[];
   events: NativeExternalEventRecord[];
   actions: NativeDispatchActionRecord[];
+  runs: NativeWorkRunRecord[];
+  comments: NativeWorkCommentRecord[];
+  runEventsByRunId: Record<string, NativeWorkRunEventRecord[]>;
+  squads: NativeWorkSquadRecord[];
+  squadHandoffs: NativeWorkSquadHandoffRecord[];
 }
 
 function loadFallbackLedger(): PersistedFallbackLedger {
@@ -261,6 +313,11 @@ function loadFallbackLedger(): PersistedFallbackLedger {
         evidences: [],
         events: [],
         actions: [],
+        runs: [],
+        comments: [],
+        runEventsByRunId: {},
+        squads: [],
+        squadHandoffs: [],
       };
     }
     const parsed = JSON.parse(raw) as Partial<PersistedFallbackLedger>;
@@ -271,6 +328,11 @@ function loadFallbackLedger(): PersistedFallbackLedger {
       evidences: parsed.evidences ?? [],
       events: parsed.events ?? [],
       actions: parsed.actions ?? [],
+      runs: parsed.runs ?? [],
+      comments: parsed.comments ?? [],
+      runEventsByRunId: parsed.runEventsByRunId ?? {},
+      squads: parsed.squads ?? [],
+      squadHandoffs: parsed.squadHandoffs ?? [],
     };
   } catch {
     return {
@@ -280,6 +342,11 @@ function loadFallbackLedger(): PersistedFallbackLedger {
       evidences: [],
       events: [],
       actions: [],
+      runs: [],
+      comments: [],
+      runEventsByRunId: {},
+      squads: [],
+      squadHandoffs: [],
     };
   }
 }
@@ -291,6 +358,11 @@ function saveFallbackLedger(snapshot: {
   evidences: NativeWorkEvidence[];
   events: NativeExternalEventRecord[];
   actions: NativeDispatchActionRecord[];
+  runs?: NativeWorkRunRecord[];
+  comments?: NativeWorkCommentRecord[];
+  runEventsByRunId?: Record<string, NativeWorkRunEventRecord[]>;
+  squads?: NativeWorkSquadRecord[];
+  squadHandoffs?: NativeWorkSquadHandoffRecord[];
 }, required = false) {
   try {
     const states: Record<string, NativeWorkCardState> = {};
@@ -304,6 +376,11 @@ function saveFallbackLedger(snapshot: {
       evidences: snapshot.evidences,
       events: snapshot.events,
       actions: snapshot.actions,
+      runs: snapshot.runs ?? [],
+      comments: snapshot.comments ?? [],
+      runEventsByRunId: snapshot.runEventsByRunId ?? {},
+      squads: snapshot.squads ?? [],
+      squadHandoffs: snapshot.squadHandoffs ?? [],
     };
     localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
   } catch {
@@ -319,12 +396,43 @@ function buildCardsFromTodosAndStates(
 }
 
 export interface WorkLedgerState extends NativeWorkLedgerSnapshot {
+  runs: NativeWorkRunRecord[];
+  comments: NativeWorkCommentRecord[];
+  runEventsByRunId: Record<string, NativeWorkRunEventRecord[]>;
+  squads: NativeWorkSquadRecord[];
+  squadHandoffs: NativeWorkSquadHandoffRecord[];
   hydrated: boolean;
   loading: boolean;
   lastError: string | null;
   hydrate: () => Promise<void>;
   syncWithTodos: () => void;
   createCard: (input: CreateWorkCardInput) => Promise<NativeWorkCard>;
+  createRun: (input: CreateNativeWorkRunInput) => Promise<NativeWorkRunRecord>;
+  updateRun: (id: string, patch: UpdateNativeWorkRunInput) => Promise<NativeWorkRunRecord>;
+  reconcileOrphanRuns: (maxStaleMs?: number | null) => Promise<NativeWorkRunRecord[]>;
+  appendRunEvent: (input: AppendNativeWorkRunEventInput) => Promise<NativeWorkRunEventRecord>;
+  loadRunEvents: (runId: string) => Promise<NativeWorkRunEventRecord[]>;
+  requestRunCancel: (id: string) => Promise<NativeWorkRunRecord>;
+  upsertSquad: (input: {
+    id: string;
+    name: string;
+    description?: string;
+    mode: 'leader' | 'direct';
+    leaderBotId: string;
+    memberBotIds: string[];
+    workflowStage?: 'in_progress' | 'verifying' | null;
+  }) => Promise<NativeWorkSquadRecord>;
+  deleteSquad: (id: string) => Promise<boolean>;
+  recordSquadHandoff: (input: {
+    todoId: string;
+    squadId: string;
+    fromBotId: string;
+    toBotId: string;
+    reason: string;
+  }) => Promise<NativeWorkSquadHandoffRecord>;
+  loadSquadHandoffs: (todoId?: string | null, sinceMs?: number | null) => Promise<NativeWorkSquadHandoffRecord[]>;
+  addComment: (input: AddNativeWorkCommentInput) => Promise<NativeWorkCommentRecord>;
+  answerComment: (input: AnswerNativeWorkCommentInput) => Promise<NativeWorkCommentRecord>;
   updateCard: (todoId: string, patch: WorkCardPatchInput) => Promise<NativeWorkCard>;
   acceptWork: (todoId: string, acceptance: { actorId: string; criterionIds: string[]; requirementsVersion: number; contentVersion: number }) => Promise<NativeWorkCard>;
   moveCardStage: (
@@ -388,6 +496,11 @@ export const useWorkLedger = create<WorkLedgerState>((set, get) => ({
   evidences: initialFallback.evidences,
   events: initialFallback.events,
   actions: initialFallback.actions,
+  runs: initialFallback.runs,
+  comments: initialFallback.comments,
+  runEventsByRunId: initialFallback.runEventsByRunId,
+  squads: initialFallback.squads,
+  squadHandoffs: initialFallback.squadHandoffs,
   hydrated: !isTauri,
   loading: false,
   lastError: null,
@@ -407,6 +520,9 @@ export const useWorkLedger = create<WorkLedgerState>((set, get) => ({
       if (requestSequence !== hydrateRequestSequence) return;
       set({
         ...snapshot,
+        runs: snapshot.runs ?? [],
+        comments: snapshot.comments ?? [],
+        squads: snapshot.squads ?? [],
         hydrated: true,
         loading: false,
         lastError: null,
@@ -443,12 +559,19 @@ export const useWorkLedger = create<WorkLedgerState>((set, get) => ({
     }
     const title = input.title.trim() || t('agent.dispatch.unnamedTask');
     const note = input.note?.trim() || undefined;
-    const priority = input.priority ?? 1;
+    const priority = input.priority ?? 3;
     const patch: WorkCardPatchInput = {
       stage: input.stage ?? 'ready',
       goal: input.goal ?? null,
       nextStep: input.nextStep ?? null,
       ownerKind: input.ownerKind ?? 'human',
+      assigneeType: input.assigneeType ?? (input.ownerKind && input.ownerKind !== 'human' ? 'agent' : 'human'),
+      assigneeId: input.assigneeId ?? null,
+      parentTodoId: input.parentTodoId ?? null,
+      subtaskPhase: input.subtaskPhase ?? 0,
+      labels: input.labels ?? [],
+      startDate: input.startDate ?? null,
+      position: input.position ?? 0,
       autonomyMode: input.autonomyMode ?? 'confirm',
       visibility: input.visibility ?? 'private',
       acceptance: input.acceptance,
@@ -562,7 +685,8 @@ export const useWorkLedger = create<WorkLedgerState>((set, get) => ({
 
     const acceptance = patch.acceptance ?? card.state.acceptance;
     const goal = patch.goal !== undefined ? patch.goal : card.state.goal;
-    const followed = patch.enroll === true || isFollowedWork(card) || Boolean(acceptance.length);
+    const canceling = patch.waitState === 'canceled';
+    const followed = !canceling && (patch.enroll === true || isFollowedWork(card) || Boolean(acceptance.length));
     if (followed && (!goal?.trim() || !acceptance.length || acceptance.some((c) => !c.trim()))) {
       throw new Error(t('agent.workLedger.goalAndAcceptanceRequired'));
     }
@@ -621,6 +745,13 @@ export const useWorkLedger = create<WorkLedgerState>((set, get) => ({
       waitReason: patch.waitReason !== undefined ? patch.waitReason : card.state.waitReason,
       goal: patch.goal !== undefined ? patch.goal : card.state.goal,
       ownerKind: patch.ownerKind ?? card.state.ownerKind,
+      assigneeType: patch.assigneeType ?? card.state.assigneeType ?? (card.state.ownerKind === 'human' ? 'human' : 'agent'),
+      assigneeId: patch.assigneeId !== undefined ? patch.assigneeId : (card.state.assigneeId ?? null),
+      parentTodoId: patch.parentTodoId !== undefined ? patch.parentTodoId : (card.state.parentTodoId ?? null),
+      subtaskPhase: patch.subtaskPhase ?? card.state.subtaskPhase ?? 0,
+      labels: patch.labels ?? card.state.labels ?? [],
+      startDate: patch.startDate !== undefined ? patch.startDate : (card.state.startDate ?? null),
+      position: patch.position ?? card.state.position ?? 0,
       projectKey: patch.projectKey !== undefined ? patch.projectKey : card.state.projectKey,
       environmentId:
         patch.environmentId !== undefined ? patch.environmentId : card.state.environmentId,
@@ -1168,5 +1299,327 @@ export const useWorkLedger = create<WorkLedgerState>((set, get) => ({
       assertAccount();
     }
     return outcomes;
+  },
+
+  createRun: async (input) => {
+    const assertAccount = captureWorkLedgerAccount();
+    if (isTauri) {
+      const created = await createNativeWorkRun(input);
+      assertAccount();
+      set((state) => ({ runs: [...state.runs, created] }));
+      return created;
+    }
+    const now = Date.now();
+    const created: NativeWorkRunRecord = {
+      id: `run-${now}-${Math.random().toString(36).slice(2, 8)}`,
+      todoId: input.todoId,
+      agentId: input.agentId,
+      agentName: input.agentName,
+      runtimeLabel: input.runtimeLabel ?? null,
+      triggerSource: input.triggerSource ?? 'manual',
+      status: input.status ?? 'queued',
+      summary: input.summary ?? null,
+      steps: input.steps ?? [],
+      tokenCount: input.tokenCount ?? 0,
+      cacheHitPct: input.cacheHitPct ?? null,
+      startedAt: now,
+      endedAt: input.status === 'completed' || input.status === 'failed' || input.status === 'canceled' ? now : null,
+      updatedAt: now,
+      sessionId: input.sessionId ?? null,
+      workDir: input.workDir ?? null,
+      branchName: input.branchName ?? null,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      coalescedCommentIds: input.coalescedCommentIds ?? [],
+      cancelRequestedAt: null,
+      heartbeatAt: now,
+      errorCode: null,
+    };
+    const nextRuns = [...get().runs, created];
+    saveFallbackLedger({ ...get(), runs: nextRuns }, true);
+    set({ runs: nextRuns });
+    return created;
+  },
+
+  updateRun: async (id, patch) => {
+    const assertAccount = captureWorkLedgerAccount();
+    if (isTauri) {
+      const updated = await updateNativeWorkRun(id, patch);
+      assertAccount();
+      set((state) => ({ runs: state.runs.map((r) => (r.id === id ? updated : r)) }));
+      return updated;
+    }
+    const current = get().runs.find((r) => r.id === id);
+    if (!current) throw new Error('找不到工作执行记录');
+    const now = Date.now();
+    const nextStatus = patch.status ?? current.status;
+    const updated: NativeWorkRunRecord = {
+      ...current,
+      status: nextStatus,
+      summary: patch.summary !== undefined ? patch.summary : current.summary,
+      steps: patch.steps ?? current.steps,
+      tokenCount: patch.tokenCount ?? current.tokenCount,
+      cacheHitPct: patch.cacheHitPct !== undefined ? patch.cacheHitPct : current.cacheHitPct,
+      sessionId: patch.sessionId !== undefined ? patch.sessionId : current.sessionId,
+      workDir: patch.workDir !== undefined ? patch.workDir : current.workDir,
+      branchName: patch.branchName !== undefined ? patch.branchName : current.branchName,
+      inputTokens: patch.inputTokens ?? current.inputTokens,
+      outputTokens: patch.outputTokens ?? current.outputTokens,
+      cacheReadTokens: patch.cacheReadTokens ?? current.cacheReadTokens,
+      cacheWriteTokens: patch.cacheWriteTokens ?? current.cacheWriteTokens,
+      coalescedCommentIds: patch.coalescedCommentIds ?? current.coalescedCommentIds,
+      cancelRequestedAt: patch.cancelRequestedAt !== undefined ? patch.cancelRequestedAt : current.cancelRequestedAt,
+      heartbeatAt: patch.heartbeatAt !== undefined ? patch.heartbeatAt : now,
+      errorCode: patch.errorCode !== undefined ? patch.errorCode : current.errorCode,
+      endedAt: patch.endedAt !== undefined
+        ? patch.endedAt
+        : (nextStatus === 'completed' || nextStatus === 'failed' || nextStatus === 'canceled')
+          ? (current.endedAt ?? now)
+          : current.endedAt,
+      updatedAt: now,
+    };
+    const nextRuns = get().runs.map((r) => (r.id === id ? updated : r));
+    saveFallbackLedger({ ...get(), runs: nextRuns }, true);
+    set({ runs: nextRuns });
+    return updated;
+  },
+
+  reconcileOrphanRuns: async (maxStaleMs = null) => {
+    const assertAccount = captureWorkLedgerAccount();
+    if (isTauri) {
+      const fixed = await reconcileNativeOrphanWorkRuns(maxStaleMs);
+      assertAccount();
+      if (fixed.length > 0) {
+        const fixedMap = new Map(fixed.map((r) => [r.id, r]));
+        set((state) => ({ runs: state.runs.map((r) => fixedMap.get(r.id) ?? r) }));
+      }
+      return fixed;
+    }
+    const now = Date.now();
+    const cutoff = maxStaleMs != null ? now - Math.max(0, maxStaleMs) : null;
+    const fixed: NativeWorkRunRecord[] = [];
+    const nextRuns = get().runs.map((run) => {
+      const active = run.status === 'queued' || run.status === 'running' || run.status === 'verifying';
+      const stale = cutoff == null || (run.heartbeatAt ?? run.updatedAt) <= cutoff;
+      if (!active || !stale) return run;
+      const updated: NativeWorkRunRecord = {
+        ...run,
+        status: 'failed',
+        summary: '上次执行因应用退出或刷新中断，已自动释放，可点击重试继续',
+        steps: [...run.steps, '应用重启或执行中断，已自动回收运行槽位'],
+        endedAt: now,
+        updatedAt: now,
+        errorCode: 'app_restarted',
+      };
+      fixed.push(updated);
+      return updated;
+    });
+    if (fixed.length > 0) {
+      saveFallbackLedger({ ...get(), runs: nextRuns });
+      set({ runs: nextRuns });
+    }
+    return fixed;
+  },
+
+  appendRunEvent: async (input) => {
+    const assertAccount = captureWorkLedgerAccount();
+    if (isTauri) {
+      const created = await appendNativeWorkRunEvent(input);
+      assertAccount();
+      set((state) => {
+        const prev = state.runEventsByRunId[input.runId] ?? [];
+        const filtered = prev.filter((e) => e.seq !== created.seq);
+        return {
+          runEventsByRunId: {
+            ...state.runEventsByRunId,
+            [input.runId]: [...filtered, created].sort((a, b) => a.seq - b.seq),
+          },
+        };
+      });
+      return created;
+    }
+    const now = Date.now();
+    const created: NativeWorkRunEventRecord = {
+      id: now + input.seq,
+      runId: input.runId,
+      seq: input.seq,
+      eventType: input.eventType,
+      toolName: input.toolName ?? null,
+      title: input.title ?? null,
+      inputJson: input.inputJson ?? null,
+      outputText: input.outputText ?? null,
+      createdAt: now,
+    };
+    const prev = get().runEventsByRunId[input.runId] ?? [];
+    const nextList = [...prev.filter((e) => e.seq !== created.seq), created].sort((a, b) => a.seq - b.seq);
+    const nextMap = { ...get().runEventsByRunId, [input.runId]: nextList };
+    saveFallbackLedger({ ...get(), runEventsByRunId: nextMap });
+    set({ runEventsByRunId: nextMap });
+    return created;
+  },
+
+  loadRunEvents: async (runId) => {
+    if (isTauri) {
+      const list = await listNativeWorkRunEvents(runId);
+      set((state) => ({
+        runEventsByRunId: { ...state.runEventsByRunId, [runId]: list },
+      }));
+      return list;
+    }
+    return get().runEventsByRunId[runId] ?? [];
+  },
+
+  requestRunCancel: async (id) => {
+    const assertAccount = captureWorkLedgerAccount();
+    if (isTauri) {
+      const updated = await requestNativeWorkRunCancel(id);
+      assertAccount();
+      set((state) => ({ runs: state.runs.map((r) => (r.id === id ? updated : r)) }));
+      return updated;
+    }
+    const now = Date.now();
+    return get().updateRun(id, {
+      status: 'canceled',
+      cancelRequestedAt: now,
+      endedAt: now,
+      errorCode: 'user_canceled',
+    });
+  },
+
+  upsertSquad: async (input) => {
+    const assertAccount = captureWorkLedgerAccount();
+    if (isTauri) {
+      const saved = await upsertNativeWorkSquad(input);
+      assertAccount();
+      set((state) => ({
+        squads: state.squads.some((s) => s.id === saved.id)
+          ? state.squads.map((s) => (s.id === saved.id ? saved : s))
+          : [...state.squads, saved],
+      }));
+      return saved;
+    }
+    const now = Date.now();
+    const existing = get().squads.find((s) => s.id === input.id);
+    const saved: NativeWorkSquadRecord = {
+      id: input.id,
+      name: input.name.trim(),
+      description: input.description ?? '',
+      mode: input.mode,
+      leaderBotId: input.leaderBotId,
+      memberBotIds: input.memberBotIds,
+      workflowStage: input.workflowStage ?? null,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    const nextSquads = existing
+      ? get().squads.map((s) => (s.id === saved.id ? saved : s))
+      : [...get().squads, saved];
+    saveFallbackLedger({ ...get(), squads: nextSquads });
+    set({ squads: nextSquads });
+    return saved;
+  },
+
+  deleteSquad: async (id) => {
+    const assertAccount = captureWorkLedgerAccount();
+    if (isTauri) {
+      const ok = await deleteNativeWorkSquad(id);
+      assertAccount();
+      if (ok) set((state) => ({ squads: state.squads.filter((s) => s.id !== id) }));
+      return ok;
+    }
+    const nextSquads = get().squads.filter((s) => s.id !== id);
+    const removed = nextSquads.length !== get().squads.length;
+    saveFallbackLedger({ ...get(), squads: nextSquads });
+    set({ squads: nextSquads });
+    return removed;
+  },
+
+  recordSquadHandoff: async (input) => {
+    const assertAccount = captureWorkLedgerAccount();
+    if (isTauri) {
+      const created = await recordNativeWorkSquadHandoff(input);
+      assertAccount();
+      set((state) => ({ squadHandoffs: [...state.squadHandoffs, created] }));
+      return created;
+    }
+    const now = Date.now();
+    const created: NativeWorkSquadHandoffRecord = {
+      id: `ho-${now}-${Math.random().toString(36).slice(2, 8)}`,
+      todoId: input.todoId,
+      squadId: input.squadId,
+      fromBotId: input.fromBotId,
+      toBotId: input.toBotId,
+      reason: input.reason,
+      createdAt: now,
+    };
+    const next = [...get().squadHandoffs, created];
+    saveFallbackLedger({ ...get(), squadHandoffs: next });
+    set({ squadHandoffs: next });
+    return created;
+  },
+
+  loadSquadHandoffs: async (todoId = null, sinceMs = null) => {
+    if (isTauri) {
+      const list = await listNativeWorkSquadHandoffs({ todoId, sinceMs });
+      if (!todoId) set({ squadHandoffs: list });
+      return list;
+    }
+    const cutoff = sinceMs ?? 0;
+    return get().squadHandoffs.filter(
+      (h) => (!todoId || h.todoId === todoId) && h.createdAt >= cutoff,
+    );
+  },
+
+  addComment: async (input) => {
+    const assertAccount = captureWorkLedgerAccount();
+    if (isTauri) {
+      const created = await addNativeWorkComment(input);
+      assertAccount();
+      set((state) => ({ comments: [...state.comments, created] }));
+      return created;
+    }
+    const now = Date.now();
+    const created: NativeWorkCommentRecord = {
+      id: `cmt-${now}-${Math.random().toString(36).slice(2, 8)}`,
+      todoId: input.todoId,
+      authorKind: input.authorKind ?? 'human',
+      authorId: input.authorId ?? null,
+      authorName: input.authorName,
+      kind: input.kind ?? 'comment',
+      body: input.body,
+      questionJson: input.questionJson ?? null,
+      answeredBy: null,
+      answeredAt: null,
+      answerJson: null,
+      createdAt: now,
+    };
+    const nextComments = [...get().comments, created];
+    saveFallbackLedger({ ...get(), comments: nextComments }, true);
+    set({ comments: nextComments });
+    return created;
+  },
+
+  answerComment: async (input) => {
+    const assertAccount = captureWorkLedgerAccount();
+    if (isTauri) {
+      const updated = await answerNativeWorkComment(input);
+      assertAccount();
+      set((state) => ({ comments: state.comments.map((c) => (c.id === input.id ? updated : c)) }));
+      return updated;
+    }
+    const target = get().comments.find((c) => c.id === input.id);
+    if (!target) throw new Error('找不到对应的提问评论');
+    const updated: NativeWorkCommentRecord = {
+      ...target,
+      answeredBy: input.answeredBy,
+      answeredAt: Date.now(),
+      answerJson: input.answerJson,
+    };
+    const nextComments = get().comments.map((c) => (c.id === input.id ? updated : c));
+    saveFallbackLedger({ ...get(), comments: nextComments }, true);
+    set({ comments: nextComments });
+    return updated;
   },
 }));

@@ -88,6 +88,11 @@ import { findQuoteImage, quoteAttachmentText } from '../lib/messageQuote';
 import { codexSkillGateway } from '../agent/codexSkillGateway';
 import { useMessageFollowupStatus } from '../agent/messageFollowupRecords';
 import MessageFollowupInlineBar from './MessageFollowupInlineBar';
+import IntelligentUiView from './IntelligentUiView';
+import {
+  INTELLIGENT_UI_ATTACHMENT_TYPE,
+  intelligentUiFromAttachments,
+} from '../lib/intelligentUi';
 import { askButlerAboutMessages } from '../kernel/butler';
 import {
   parseSharedSkillFromMessage,
@@ -1292,13 +1297,7 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
         title_link: `/file-upload/${encodeURIComponent(file._id)}/${encodeURIComponent(file.name)}`,
         title_link_download: true,
       }));
-  const bareMedia =
-    !visibleText &&
-    !message.pinned &&
-    !!attachments.length &&
-    attachments.every(
-      (a) => (!!a.image_url || !!a.title_link_download) && !a.description?.trim(),
-    );
+  const intelligentUiSpecs = useMemo(() => intelligentUiFromAttachments(attachments), [attachments]);
 
   const copy = async () => {
     try {
@@ -1340,6 +1339,8 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
   // 消息文本里的 UNC 共享路径（\\host\share\...），渲染成可点击卡片；
   // 点击后弹确认框，再用系统默认程序打开（blueprint §5.3）。
   const uncPaths = useMemo(() => extractUncPaths(message.msg ?? ''), [message.msg]);
+  const textBubble = !editing && visibleText.trim() && !messageRenderer && !richMarkdown &&
+    !pollInfo && !rocketXSticker && !sharedSkill && !attachments.length && !message.urls?.length && !uncPaths.length;
   const openMessageUncPath = async (path: string): Promise<void> => {
     if (!isTauri) {
       toast.info(t('chat.message.uncDesktopOnly'));
@@ -1487,9 +1488,9 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
       onMouseEnter={onBarEnter}
       onMouseLeave={onBarLeave}
       onClick={selectMode && !isLanFile && !message.pending && !message.failed ? () => toggleSelectMid(message._id) : undefined}
-      className={`group flex gap-2.5 rounded-lg px-1 transition-colors duration-500 ${
+      className={`group flex gap-3 rounded-lg px-1 transition-colors duration-500 ${
         hostedAgentAnswer ? 'rocketx-agent-answer-row' : ''
-      } ${visuallyGrouped ? 'mt-0.5' : 'mt-3'} ${visuallyMine ? 'flex-row-reverse' : ''} ${
+      } ${visuallyGrouped ? 'mt-0.5' : 'mt-4'} ${visuallyMine ? 'flex-row-reverse' : ''} ${
         selected ? 'bg-primary-light' : highlighted ? 'bg-primary-light' : ''
       } ${selectMode ? 'cursor-pointer' : ''}`}
     >
@@ -1569,9 +1570,9 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
                 )}
               </>
             ) : (
-              <span className="text-xs font-medium text-ink">{mine ? '' : displayName}</span>
+              <span className="text-xs font-semibold text-ink">{mine ? '' : displayName}</span>
             )}
-            <span className="text-xs text-ink-3">{time}</span>
+            <span className="text-xs tabular-nums text-ink-3">{time}</span>
           </div>
         )}
 
@@ -1685,18 +1686,16 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
             </div>
           )}
 
-          {/* 纯图片消息不套气泡（飞书是裸图），有文字时才有气泡底。
+          {/* 只给文本加气泡，附件、投票和富文本保留自己的排版。
               min-w-0：气泡是 flex 子项，默认 min-width:auto 会让不可断行的内容
               （长路径、长文件名）把整行顶宽，聊天区出现横向滚动条（issue #378）。 */}
           <div
             className={`min-w-0 text-sm leading-relaxed break-words ${
               hostedAgentAnswer
                 ? 'rocketx-agent-answer-body w-full'
-                  : `whitespace-pre-wrap ${richMarkdown ? 'w-full text-ink' : ''} ${
-                    bareMedia || rocketXSticker || richMarkdown
-                      ? ''
-                      : mine ? 'rounded-[18px] bg-bubble-mine px-3.5 py-2 text-ink' : 'text-ink'
-                  }`
+                : `whitespace-pre-wrap text-ink ${richMarkdown ? 'w-full' : ''} ${
+                  textBubble ? (mine ? 'chat-bubble chat-bubble-mine' : 'chat-bubble') : ''
+                }`
             }`}
           >
             {editing ? (
@@ -1800,8 +1799,21 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
                 {!message.msg && !attachments.length ? (
                   <span className="text-ink-3">{t('chat.message.unsupportedType')}</span>
                 ) : null}
+                {intelligentUiSpecs.map((spec, idx) => (
+                  <IntelligentUiView
+                    key={`rcx-ui:${message._id}:${spec.id}:${idx}`}
+                    spec={spec}
+                    surface="room"
+                    onSendReply={(replyText) => {
+                      void useChat.getState().send(replyText, {
+                        rid: message.rid,
+                        tmid: message.tmid || message._id,
+                      });
+                    }}
+                  />
+                ))}
                 {attachments.map((att, i) =>
-                  pollInfo && i === pollInfo.attIndex ? null : (
+                  (pollInfo && i === pollInfo.attIndex) || att.type === INTELLIGENT_UI_ATTACHMENT_TYPE ? null : (
                     <AttachmentCard
                       key={i}
                       att={att}
@@ -1847,7 +1859,7 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
             )}
           </div>
           {visuallyGrouped && (
-            <span className="pb-0.5 text-xs text-ink-3 opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100">
+            <span className="pb-0.5 text-xs tabular-nums text-ink-3 opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100">
               {time}
             </span>
           )}

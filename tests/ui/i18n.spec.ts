@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { bootAuthenticated } from './support/rocket-chat-mock';
+import { bootAuthenticated, openButlerFromNav, openNavModule } from './support/rocket-chat-mock';
 
 const CJK_RE = /[\u4e00-\u9fff]/;
 
@@ -82,19 +82,19 @@ test.describe('en-US authenticated multi-module coverage', () => {
     await expect(langGroup.getByRole('radio', { name: /System/ })).toHaveAttribute('aria-checked', 'true');
     expect(await visibleUiTextWithoutSelfLabels(page)).not.toMatch(CJK_RE);
 
-    await nav.getByRole('button', { name: /^To-Dos/ }).click();
+    await openNavModule(page, 'todos');
     await expect(page.getByRole('heading', { name: 'Open' })).toBeVisible();
     await expect(page.getByRole('button', { name: 'New To-Do' })).toBeVisible();
     expect(await visibleUiTextWithoutSelfLabels(page)).not.toMatch(CJK_RE);
 
-    await nav.getByRole('button', { name: /^Calendar/ }).click();
+    await openNavModule(page, 'calendar');
     await expect(page.getByRole('button', { name: 'Month', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Week', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Day', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'New Event' }).first()).toBeVisible();
     expect(await visibleUiTextWithoutSelfLabels(page)).not.toMatch(CJK_RE);
 
-    await nav.getByRole('button', { name: /^Butler/ }).click();
+    await openButlerFromNav(page);
     await expect(page.getByTestId('ketchup-home-surface')).toBeVisible();
     expect(await visibleUiTextWithoutSelfLabels(page)).not.toMatch(CJK_RE);
 

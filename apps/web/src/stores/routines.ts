@@ -45,6 +45,8 @@ const EVENT_CARD_LIMIT = 30;
 
 // 防止“每分钟盯一次”烧穿用户额度；高频本地预检也统一受这条硬下限约束。
 export const MIN_INTERVAL_MINUTES = 15;
+// 连续失败 N 次自动熔断暂停，防止异常例程无限空转消耗额度。
+export const ROUTINE_FAILURES_TO_PAUSE = 3;
 
 export interface DailyRoutineTrigger {
   kind: 'daily';
@@ -91,7 +93,7 @@ export type RoutineKind = 'cron' | 'heartbeat';
 export interface RoutineRun {
   id: string;
   at: number;
-  status: 'ok' | 'error';
+  status: 'ok' | 'error' | 'skipped' | 'running';
   text: string;
   threadId?: string;
   triggerReason?: 'manual' | 'schedule' | 'event';
@@ -157,6 +159,9 @@ export interface Routine<TTrigger extends RoutineTrigger = RoutineTrigger> {
   contractVersion?: number;
   versions?: RoutineVersion[];
   lastFiredDate?: string;
+  consecutiveFailures?: number;
+  pausedByFailures?: boolean;
+  lastFailureReason?: string;
   runs: RoutineRun[];
   workTemplate?: ReusableWorkMethod;
 }
@@ -221,6 +226,7 @@ interface RoutineState {
     id: string,
     options?: { triggerReason?: 'manual' | 'schedule' | 'event' | string },
   ) => Promise<boolean>;
+  abortRun: (id: string) => void;
   dryRunRoutine: (id: string, now?: number) => {
     found: boolean;
     wouldRun: boolean;
@@ -409,6 +415,9 @@ export function evaluateNotificationPolicy(
 ): RoutineNotificationDecision {
   const policy = routine.notificationPolicy ?? 'all_runs';
   const requiresRoomConfirmation = Boolean(routine.notifyRoomId?.trim());
+  if (run.status === 'skipped') {
+    return { shouldNotifyDesktop: false, shouldDigest: false, requiresRoomConfirmation, reason: 'skipped_run' };
+  }
   if (policy === 'silent') {
     return { shouldNotifyDesktop: false, shouldDigest: false, requiresRoomConfirmation, reason: 'silent' };
   }
@@ -896,7 +905,17 @@ export const useRoutines = create<RoutineState>((set, get) => ({
     const target = get().routines.find((routine) => routine.id === id);
     if (enabled && target?.workTemplate) throw new Error(t('agent.routines.workMethodUseWorkbench'));
     if (enabled && target?.skillName && knownSkillDisabled(target.skillName)) return;
-    const routines = get().routines.map((routine) => routine.id === id ? { ...routine, enabled } : routine);
+    const routines = get().routines.map((routine) =>
+      routine.id === id
+        ? {
+            ...routine,
+            enabled,
+            ...(enabled
+              ? { consecutiveFailures: 0, pausedByFailures: false, lastFailureReason: undefined }
+              : {}),
+          }
+        : routine,
+    );
     set({ routines });
     persist(routines, get().eventCards, get().seenKeys, get().unloadedTemplateIds);
     if (!enabled) {
@@ -1111,8 +1130,9 @@ export const useRoutines = create<RoutineState>((set, get) => ({
       const run: RoutineRun = {
         id: crypto.randomUUID(),
         at,
-        status: 'ok',
+        status: 'skipped',
         text: emptyPrecheckResult(routine),
+        triggerReason: options?.triggerReason === 'schedule' ? 'schedule' : options?.triggerReason === 'event' ? 'event' : 'manual',
       };
       let routines: Routine[] = [];
       set((state) => {
@@ -1175,10 +1195,33 @@ export const useRoutines = create<RoutineState>((set, get) => ({
       routineAbortControllers.delete(id);
     }
     let routines: Routine[] = [];
+    const abortedByUser = abortController.signal.aborted;
     set((state) => {
-      routines = state.routines.map((item) => item.id === id
-        ? { ...item, runs: [run, ...item.runs].slice(0, RUN_LIMIT) }
-        : item);
+      routines = state.routines.map((item) => {
+        if (item.id !== id) return item;
+        const nextRuns = [run, ...item.runs].slice(0, RUN_LIMIT);
+        if (run.status === 'ok') {
+          return {
+            ...item,
+            runs: nextRuns,
+            consecutiveFailures: 0,
+            pausedByFailures: false,
+            lastFailureReason: undefined,
+          };
+        }
+        if (run.status === 'error' && !abortedByUser) {
+          const nextFailures = (item.consecutiveFailures ?? 0) + 1;
+          const shouldAutoPause = nextFailures >= ROUTINE_FAILURES_TO_PAUSE;
+          return {
+            ...item,
+            runs: nextRuns,
+            consecutiveFailures: nextFailures,
+            lastFailureReason: run.text.slice(0, 160),
+            ...(shouldAutoPause ? { enabled: false, pausedByFailures: true } : {}),
+          };
+        }
+        return { ...item, runs: nextRuns };
+      });
       queueMicrotask(() => {
         const decision = evaluateNotificationPolicy(routine, run, new Date(at));
         if (decision.shouldNotifyDesktop) {
@@ -1193,6 +1236,17 @@ export const useRoutines = create<RoutineState>((set, get) => ({
     });
     persist(routines, get().eventCards, get().seenKeys, get().unloadedTemplateIds);
     return true;
+  },
+
+  abortRun: (id) => {
+    const controller = routineAbortControllers.get(id);
+    if (controller) {
+      controller.abort(new Error('已手动停止运行'));
+    }
+    pruneScheduledRoutine(id);
+    set((state) => ({
+      runningIds: state.runningIds.filter((runningId) => runningId !== id),
+    }));
   },
 
   dryRunRoutine: (id, now = routineNow()) => {

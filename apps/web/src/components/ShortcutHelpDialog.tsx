@@ -14,6 +14,7 @@ const SHORTCUTS: readonly [string, MessageKey][] = [
   ['Alt + 1…9', 'nav.shortcuts.altNumbers'],
   ['Ctrl + /', 'nav.shortcuts.cmdSlash'],
   ['Ctrl + J', 'nav.shortcuts.butlerTerminal'],
+  ['Ctrl + Shift + J', 'nav.shortcuts.floatingChiefChat'],
   ['Ctrl + D', 'nav.shortcuts.butlerDiff'],
   ['Ctrl + Shift + N', 'nav.shortcuts.butlerNewThread'],
   ['Ctrl + Shift + W', 'nav.shortcuts.butlerWorktree'],

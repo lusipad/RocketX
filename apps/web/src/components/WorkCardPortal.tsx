@@ -61,6 +61,7 @@ import WorkCardPortalTimelineTab from './WorkCardPortalTimelineTab';
 import WorkCardPortalWorkspaceGit from './WorkCardPortalWorkspaceGit';
 import WorkCardConversationDecision from './WorkCardConversationDecision';
 import WorkStatusMenu from './WorkStatusMenu';
+import WorkUnifiedTimelineView from './WorkUnifiedTimelineView';
 import { extractConciseSentences, resolveQuickStatusFromCard, stripMarkdownToPlain } from '../lib/workCardDigest';
 import { useWorkPanelView } from '../stores/workPanelView';
 import { encodeCompositeKey } from './workSnapshotEquality';
@@ -519,14 +520,20 @@ export default function WorkCardPortal({ card, onClose, onSelectWork, layout = '
     });
   };
 
+  const [unifiedTimelineOpen, setUnifiedTimelineOpen] = useState(false);
   const manualOverride = useWorkPanelView((state) => state.manualOverrides[card.id]);
   const hasBlockerDraft = useWorkPanelView((state) => { const b = state.preparedBriefs[card.id]; return Boolean(b && !b.dismissedAt && !b.dispatchedAt && b.anomaly !== 'kickoff' && !card.done); });
   const portalHasAttention = ['waiting_input', 'waiting_approval', 'blocked'].includes(card.state.waitState) || pendingDecisions.length > 0 || (hasBlockerDraft && !manualOverride && card.state.waitState !== 'paused');
   const portalIsStopped = primarySession?.runtimeStatus === 'interrupted' || primarySession?.runtimeStatus === 'stopped';
   const portalQuickStatus = resolveQuickStatusFromCard(card, { hasLiveRunning: canStopExecution || primarySession?.runtimeStatus === 'running', hasAttention: portalHasAttention, isStopped: portalIsStopped, isManualLocked: Boolean(manualOverride) });
+  const useUnifiedTimeline = unifiedTimelineOpen && !manualTab && !resultTarget;
 
   return (
-    <aside aria-label={t('agent.portal.detailAria')} className={`work-first-detail flex min-w-0 flex-col overflow-hidden bg-surface-4 ${nativePage ? 'work-first-detail-native' : ''} ${layout === 'workspace' ? 'work-first-detail-workspace h-full w-full flex-1' : layout === 'page' ? 'work-first-detail-page h-full w-full flex-1' : 'absolute inset-0 z-20 rounded-lg border border-line-strong shadow-raise xl:relative xl:inset-auto xl:w-[480px] xl:shrink-0'}`}>
+    <aside aria-label={t('agent.portal.detailAria')} className={`work-first-detail flex min-w-0 flex-col overflow-hidden bg-surface-4 ${nativePage ? 'work-first-detail-native' : ''} ${layout === 'workspace' ? 'work-first-detail-workspace h-full w-full flex-1' : layout === 'page' ? 'work-first-detail-page h-full w-full flex-1' : useUnifiedTimeline ? 'absolute inset-0 z-20 xl:relative xl:inset-auto xl:flex-1' : 'absolute inset-0 z-20 rounded-lg border border-line-strong shadow-raise xl:relative xl:inset-auto xl:w-[480px] xl:shrink-0'}`}>
+      {useUnifiedTimeline ? (
+        <WorkUnifiedTimelineView card={card} sessions={cardSessions} evidences={cardEvidences} gitBranch={gitSnapshot?.branch ?? null} onClose={onClose} onOpenDiff={primaryWorkspaceRoot ? () => setDiffOpen(true) : undefined} onOpenTerminal={primaryWorkspaceRoot && getSuperAgentRuntimeDrivers().isDesktop() ? () => setTerminalOpen(true) : undefined} onOpenSession={(session) => void handleOpenOrResumeSession(session)} onSpawnWorktree={primaryWorkspaceRoot ? () => void handleSpawnWorker(true) : undefined} onOpenLegacyTab={(tab) => { setUnifiedTimelineOpen(false); selectTab(tab); }} />
+      ) : (
+      <>
       {/* Portal 顶部标题栏 */}
       <div className={`work-first-detail-header border-b border-line ${nativePage ? '' : 'px-4 py-3'}`}>
         <div className={`work-first-detail-topline flex items-center justify-between gap-3 ${nativePage ? 'mb-1.5' : 'mb-2.5'}`}>
@@ -558,6 +565,7 @@ export default function WorkCardPortal({ card, onClose, onSelectWork, layout = '
                 { key: 'report', label: t('agent.portal.moreReport') },
                 { key: 'settings', label: t('agent.portal.moreSettings') },
               ] as const).map((item) => <button key={item.key} type="button" onClick={() => selectTab(item.key)} className="block w-full rounded px-2 py-2 text-left text-sm text-ink-2 hover:bg-fill-hover">{item.label}</button>)}
+              <button type="button" onClick={() => { if (moreMenu.current) moreMenu.current.open = false; setNavigation({ entry: entryKey, request: resultRequest, tab: null }); setUnifiedTimelineOpen(true); }} className="block w-full rounded px-2 py-2 text-left text-sm text-ink-2 hover:bg-fill-hover">统一时间线视图</button>
             </div>
           </details>
           </div>
@@ -1008,6 +1016,8 @@ export default function WorkCardPortal({ card, onClose, onSelectWork, layout = '
           </div>
         )}
       </div>
+      </>
+      )}
       {terminalOpen && primaryWorkspaceRoot ? (
         <ButlerTerminalDrawer
           workspaceRoot={primaryWorkspaceRoot}

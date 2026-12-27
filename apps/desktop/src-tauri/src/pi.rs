@@ -1280,6 +1280,21 @@ fn resolve_pi_skill_roots(app: &tauri::AppHandle) -> Result<Vec<String>, String>
         .map_err(|error| format!("无法准备 Pi 用户 Skill 目录：{error}"))?;
     push_if_dir(user_skills);
 
+    // Multi-CLI standard user skill roots (Multica parity: ~/.agents, ~/.claude, ~/.codex, ~/.cursor, ~/.gemini, ~/.config/opencode, ~/.dsh).
+    if let Some(home) = user_home_dir() {
+        for rel in [
+            ".agents/skills",
+            ".claude/skills",
+            ".codex/skills",
+            ".cursor/skills",
+            ".gemini/antigravity-cli/skills",
+            ".config/opencode/skills",
+            ".dsh/skills",
+        ] {
+            push_if_dir(home.join(rel));
+        }
+    }
+
     if found.is_empty() {
         // Create an empty fallback skill root under Pi data dir so AppServerController contract holds.
         let fallback = pi_data_root(app)?.join("skills");

@@ -2091,6 +2091,9 @@ async function startWorkSupervision(): Promise<() => void> {
       await syncLiveSessionsIntoLedger();
       if (!current()) return;
       await useWorkLedger.getState().reconcileStartupActions();
+      if (!ready) {
+        await useWorkLedger.getState().reconcileOrphanRuns();
+      }
       const { observeWorkArtifacts } = await import('./workArtifacts');
       const artifactSnapshots = new Map<string, Promise<NativeWorkspaceGitSnapshot>>();
       const inspect = (workspaceRoot: string) => {

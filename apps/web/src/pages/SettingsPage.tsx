@@ -253,7 +253,7 @@ function SettingsNavigation({
       }}
     >
       <div className="flex h-14 shrink-0 items-center px-2 text-base font-semibold">{t('settings.title')}</div>
-      <div className="mb-2 flex min-h-9 items-center gap-2 rounded-lg border border-line bg-surface-3 px-2.5 text-ink-3 transition-colors focus-within:border-ink-3 focus-within:text-ink">
+      <div className="mb-2 flex min-h-9 items-center gap-2 rounded-lg border border-line bg-surface-4 px-2.5 text-ink-3 transition-colors focus-within:border-primary focus-within:text-primary">
         <Search size={15} aria-hidden="true" />
         <input
           ref={search}
@@ -281,7 +281,7 @@ function SettingsNavigation({
                 type="button"
                 onClick={() => choose(key, match)}
                 aria-current={section === key ? 'page' : undefined}
-                className="my-0.5 flex min-h-9 w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-sm text-ink-2 transition-colors hover:bg-fill-hover hover:text-ink aria-[current=page]:bg-fill-active aria-[current=page]:font-medium aria-[current=page]:text-ink"
+                className="my-0.5 flex min-h-9 w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-sm text-ink-2 transition-colors hover:bg-fill-hover hover:text-ink aria-[current=page]:bg-surface-4 aria-[current=page]:font-semibold aria-[current=page]:text-primary aria-[current=page]:shadow-raise"
               >
                 <Icon size={16} strokeWidth={1.7} aria-hidden="true" className="shrink-0" />
                 <span className="min-w-0">
@@ -298,7 +298,7 @@ function SettingsNavigation({
 }
 
 const inputCls =
-  'h-9 w-full min-w-0 max-w-md rounded-lg border border-line-strong px-3 text-sm outline-none transition-colors hover:border-ink-4 focus:border-ink-2';
+  'h-9 w-full min-w-0 max-w-md rounded-lg border border-line-strong bg-surface-3 px-3 text-sm outline-none transition-colors hover:border-primary focus:border-primary focus:ring-2 focus:ring-primary-light';
 
 const STATUSES = [
   { key: 'online', labelKey: 'settings.account.status.online', color: 'bg-success' },

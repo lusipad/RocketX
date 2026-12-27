@@ -42,6 +42,9 @@
 .organizer-switch {
   flex-wrap: wrap;
   gap: .125rem;
+  padding: .1875rem;
+  border-radius: .75rem;
+  background: var(--color-surface-2);
 }
 .organizer-switch button,
 .organizer-link,
@@ -73,8 +76,10 @@
   background-color: color-mix(in srgb, var(--color-danger) 7%, transparent);
 }
 .organizer-switch button[aria-pressed='true'] {
-  color: var(--color-ink);
-  background: var(--color-fill-active);
+  color: var(--color-primary);
+  background: var(--color-surface-4);
+  box-shadow: var(--shadow-raise);
+  font-weight: 600;
 }
 .organizer-action {
   padding-inline: .875rem;
@@ -83,7 +88,7 @@
   border-radius: .625rem;
 }
 .organizer-action:hover {
-  background: color-mix(in srgb, var(--action-bg, var(--color-ink)) 86%, var(--action-fg, var(--color-surface-3)));
+  background: var(--action-hover);
 }
 .organizer-action:active {
   background: color-mix(in srgb, var(--action-bg, var(--color-ink)) 72%, var(--action-fg, var(--color-surface-3)));
@@ -93,21 +98,20 @@
   min-width: 0;
   gap: .5rem;
   height: 2.125rem;
-  border: 1px solid transparent;
+  border: 1px solid var(--rx-field-border);
   border-radius: .625rem;
   padding: 0 .375rem 0 .625rem;
   color: var(--color-ink-3);
-  background: var(--color-fill-2);
+  background: var(--color-surface-4);
   transition: border-color 120ms ease, background-color 120ms ease;
 }
 .organizer-filter:hover {
-  border-color: var(--color-line);
+  border-color: var(--color-primary);
 }
 .organizer-filter:focus-within {
-  border-color: var(--color-ink-3);
-  box-shadow: 0 0 0 2px var(--color-fill-hover);
-  color: var(--color-ink-2);
-  background: var(--color-surface-3);
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 3px var(--color-primary-light);
+  color: var(--color-primary);
 }
 .organizer-filter input {
   font-size: var(--text-xs);
@@ -131,8 +135,11 @@
   min-height: 0;
   flex: 1;
   overflow-y: auto;
-  margin-inline: -.625rem;
-  padding: .375rem .625rem 1rem;
+  margin: .75rem 0 1rem;
+  padding: .375rem 1rem 1rem;
+  border-radius: 1rem;
+  background: var(--color-surface-4);
+  box-shadow: var(--shadow-card);
 }
 .organizer-row {
   border-block-end: 1px solid var(--color-line-soft);
@@ -172,6 +179,11 @@
   color: var(--color-ink-3);
 }
 .organizer-empty > svg {
+  box-sizing: content-box;
+  padding: .875rem;
+  border-radius: 1rem;
+  background: var(--color-primary-light);
+  color: var(--color-primary);
   margin-bottom: .5rem;
 }
 .organizer-empty h2 {
@@ -190,6 +202,19 @@
   width: calc(100% + 1rem);
 }
 
+@media (max-width: 32rem) {
+  .organizer-row {
+    flex-wrap: wrap;
+    row-gap: .25rem;
+  }
+  .organizer-row > div.shrink-0:last-child {
+    flex-basis: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    opacity: 1;
+  }
+}
+
 /* 月、周、日共用工具栏和可收起的日程列表。 */
 .planner {
   display: grid;
@@ -199,6 +224,7 @@
   grid-column: 1 / -1;
   padding: .875rem 1.25rem;
   border-bottom: 1px solid var(--color-line);
+  background: var(--color-surface-4);
 }
 .planner-toolbar .organizer-link {
   padding-inline: .5rem;
@@ -220,6 +246,7 @@
   border-right: 1px solid var(--color-line-soft);
   border-bottom: 1px solid var(--color-line);
   cursor: pointer;
+  background: var(--color-surface-4);
   font-variant-numeric: tabular-nums;
   transition: background-color 120ms ease;
 }
@@ -237,8 +264,8 @@
   background: var(--color-fill-hover);
 }
 .planner-day[data-selected='true'] {
-  background: color-mix(in srgb, var(--color-primary) 5%, var(--color-surface-3));
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-primary) 34%, transparent);
+  background: var(--color-primary-light);
+  box-shadow: inset 0 0 0 1px var(--rx-field-border);
   border-radius: .5rem;
 }
 .planner-date,
@@ -263,6 +290,16 @@
   font-weight: 600;
   background: var(--action-bg, var(--color-ink));
   color: var(--action-fg, var(--color-surface-3));
+}
+@media (max-width: 44rem) {
+  .planner { grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr); }
+  .planner-agenda:not([hidden]) {
+    width: auto;
+    height: min(30dvh, 14rem);
+    border-left: 0;
+    border-top: 1px solid var(--color-line);
+  }
+  .planner-day { padding: .25rem .125rem; }
 }
 @media (hover: hover) and (pointer: fine) {
   .planner-day:not(:hover, :focus-within, [data-selected='true']) .planner-add {

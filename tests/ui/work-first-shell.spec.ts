@@ -82,6 +82,37 @@ async function mountShell(page: Page, initialView: 'conversation' | 'kanban' = '
   }, initialView);
 }
 
+test('桌面对话的更多操作菜单能完整展开到顶栏下方', async ({ page }) => {
+  await mountShell(page, 'conversation');
+  const host = page.locator('#work-first-shell');
+  const more = host.getByLabel('更多对话操作', { exact: true });
+  await more.click();
+  const menu = host.locator('.work-first-conversation-actions > div');
+  await expect(menu).toBeInViewport({ ratio: 1 });
+  const trigger = await more.boundingBox();
+  expect((await menu.boundingBox())!.y).toBeGreaterThanOrEqual(trigger!.y + trigger!.height);
+});
+
+test('窄窗对话顶栏和输入区无需横向滚动即可使用', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mountShell(page, 'conversation');
+  const host = page.locator('#work-first-shell');
+  const voice = host.getByLabel('语音', { exact: true });
+  await expect(host.getByRole('button', { name: '打开任务列表' })).toBeInViewport({ ratio: 1 });
+  await expect(voice).toBeInViewport({ ratio: 1 });
+
+  await page.evaluate(async () => {
+    const { useCodexWorkspace } = await new Function('return import("/src/stores/codexWorkspace.ts")')();
+    useCodexWorkspace.setState({ messages: [{ id: 'mobile-reply', role: 'assistant', text: '已完成检查' }] });
+  });
+  const settings = host.getByLabel('对话设置', { exact: true });
+  await expect(settings).toBeInViewport({ ratio: 1 });
+  await expect(voice).toBeInViewport({ ratio: 1 });
+  await settings.click();
+  await expect(host.locator('.work-first-composer-settings-content')).toBeInViewport({ ratio: 1 });
+  expect(await host.evaluate(el => el.scrollWidth <= innerWidth)).toBe(true);
+});
+
 test('管家直达当前工作与同版证据，切回保留输入和手动侧栏偏好', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await mountShell(page, 'conversation');
@@ -169,10 +200,16 @@ test('完整日常界面突出工作和下一步，桌面与窄窗均可操作',
   await expect(composer).toHaveCSS('border-radius', '19px');
   await expect(host.locator('.conversation-context')).toHaveCSS('width', '740px');
   await expect(host.locator('.work-first-suggestions button')).toHaveCount(3);
+  const suggestion = host.locator('.work-first-suggestions button').first();
+  const active = host.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^对话$/ });
+  await expect(active).toHaveAttribute('aria-current', 'page');
+  await expect(active).toHaveCSS('color', 'rgb(255, 255, 255)');
+  await expect(suggestion).toHaveCSS('background-color', 'rgb(26, 41, 66)');
   await page.screenshot({ path: `${output}/assistant-1440.png`, fullPage: true, animations: 'disabled' });
   await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
-  await expect(host.locator('.work-first-suggestions button').first()).toHaveCSS('background-color', 'rgb(255, 255, 255)');
-  await expect(host.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^对话$/ })).toHaveCSS('color', 'rgb(22, 25, 32)');
+  await expect(suggestion).toHaveCSS('background-color', 'rgb(255, 255, 255)');
+  await expect(active).toHaveCSS('color', 'rgb(255, 255, 255)');
+  await expect(active).toHaveCSS('background-image', /linear-gradient/);
   await page.screenshot({ path: `${output}/assistant-light-1440.png`, fullPage: true, animations: 'disabled' });
   const showTable = (columns: number) => page.evaluate(async (columns) => {
     const { useCodexWorkspace } = await new Function('return import("/src/stores/codexWorkspace.ts")')();

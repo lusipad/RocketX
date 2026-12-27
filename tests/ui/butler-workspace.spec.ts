@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { bootAuthenticated, TEST_SERVER } from './support/rocket-chat-mock';
+import { bootAuthenticated, openButlerFromNav, TEST_SERVER } from './support/rocket-chat-mock';
 
 async function bootWithAiRuntime(page: Page, provider: 'pi' | 'deepseek'): Promise<void> {
   await page.addInitScript((nextProvider) => {
@@ -127,6 +127,9 @@ async function installWorkspaceRuntime(page: Page): Promise<void> {
         makeThread(`thread-environment-${index}`, '环境项目历史', '来自托管项目的历史任务', cwd)
       )),
     ];
+    // 托管会话可从侧栏恢复，但不应同时出现在私人对话列表里。
+    const hostedThread = makeThread('thread-room-general', 'General', '');
+    const findThread = (id: string) => id === hostedThread.id ? hostedThread : threads.find(thread => thread.id === id);
     const turns = new Map<string, any[]>();
     turns.set('thread-release', [{
       id: 'turn-seed',
@@ -282,7 +285,7 @@ async function installWorkspaceRuntime(page: Page): Promise<void> {
           return threads.filter((thread) => requested.includes(thread.cwd));
         },
         readThread: async (threadId: string) => ({
-          thread: threads.find((thread) => thread.id === threadId),
+          thread: findThread(threadId),
           turns: turns.get(threadId) ?? [],
         }),
         startThread: async (_selection: unknown, name?: string) => {
@@ -295,7 +298,7 @@ async function installWorkspaceRuntime(page: Page): Promise<void> {
           threads = [next, ...threads];
           return next;
         },
-        resumeThread: async (threadId: string) => threads.find((thread) => thread.id === threadId),
+        resumeThread: async (threadId: string) => findThread(threadId),
         renameThread: async (threadId: string, name: string) => {
           threads = threads.map((thread) => thread.id === threadId ? { ...thread, name } : thread);
         },
@@ -511,9 +514,7 @@ async function openWorkspace(page: Page): Promise<void> {
   await page.clock.setFixedTime(new Date('2026-08-09T14:30:00+08:00'));
   await bootWithAiRuntime(page, 'pi');
   await installWorkspaceRuntime(page);
-  await page.getByRole('navigation', { name: 'RocketX 主导航' })
-    .getByRole('button', { name: /^管家$/, exact: true })
-    .click();
+  await openButlerFromNav(page);
   await expect(page.getByTestId('ketchup-home-surface')).toBeVisible();
   const mobileNav = page.getByRole('button', { name: '打开任务列表', exact: true });
   if (await mobileNav.isVisible()) {
@@ -999,7 +1000,7 @@ test('RocketX 保留外层导航，管家可新建对话并从更多功能进入
   await page.setViewportSize({ width: 1440, height: 960 });
   await openWorkspace(page);
   const rocketX = page.getByRole('navigation', { name: 'RocketX 主导航' });
-  await expect(rocketX.getByRole('button', { name: '管家', exact: true })).toBeVisible();
+  await expect(rocketX.getByRole('button', { name: '工作', exact: true })).toBeVisible();
   await expect(rocketX.getByRole('button', { name: '已安排', exact: true })).toHaveCount(0);
   const codex = await openMoreFeatures(page);
   for (const label of ['拉取请求', '已安排', '插件']) {
@@ -1283,9 +1284,7 @@ test('从管家选择话题托管会聚焦原 Harness session', async ({ page })
     });
   });
 
-  await page.getByRole('navigation', { name: 'RocketX 主导航' })
-    .getByRole('button', { name: /^管家$/, exact: true })
-    .click();
+  await openButlerFromNav(page);
   await page.getByRole('region', { name: '共享 AI 托管' })
     .getByRole('button', { name: /AI 托管，/ })
     .click();
@@ -1316,9 +1315,7 @@ test('管家 AI 托管项直接聚焦同一条 Codex 原生会话，不再复制
   await bootWithAiRuntime(page, 'pi');
   await installWorkspaceRuntime(page);
   await installHostedSession(page, 'codex', 'ready');
-  await page.getByRole('navigation', { name: 'RocketX 主导航' })
-    .getByRole('button', { name: /^管家$/, exact: true })
-    .click();
+  await openButlerFromNav(page);
   const hostingToggle = page.getByRole('region', { name: '共享 AI 托管' })
     .getByRole('button', { name: /AI 托管，/ });
   await hostingToggle.click();
@@ -1386,9 +1383,7 @@ test('AI 托管按项目折叠分组，项目历史不再重复同一条共享�
     });
   });
 
-  await page.getByRole('navigation', { name: 'RocketX 主导航' })
-    .getByRole('button', { name: /^管家$/, exact: true })
-    .click();
+  await openButlerFromNav(page);
 
   const hosting = page.getByRole('region', { name: '共享 AI 托管' });
   const hostingToggle = hosting.getByRole('button', { name: /AI 托管，/ });

@@ -1,12 +1,12 @@
 import { expect, test } from '@playwright/test';
-import { bootAuthenticated } from './support/rocket-chat-mock';
+import { bootAuthenticated, openButlerFromNav } from './support/rocket-chat-mock';
 
 for (const width of [1320, 390]) {
   test(`管家只显示需要决定的事项，暂缓和追问都不算批准 ${width}`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 870 });
     await page.addInitScript(() => localStorage.setItem('rocketx.butler.task-provider', 'pi'));
     const state = await bootAuthenticated(page);
-    await page.getByRole('navigation', { name: 'RocketX 主导航' }).getByRole('button', { name: /^管家$/ }).click();
+    await openButlerFromNav(page);
     await expect(page.getByTestId('ketchup-home-surface')).toBeVisible();
     await page.evaluate(async () => {
       const load = (path: string) => new Function(`return import(${JSON.stringify(path)})`)();
@@ -67,7 +67,7 @@ for (const width of [1320, 390]) {
 test('CI 建议、权限和委派回执分别说清点击结果，原始任务只在主动展开后可见', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1380, height: 1050 });
   const state = await bootAuthenticated(page);
-  await page.getByRole('navigation', { name: 'RocketX 主导航' }).getByRole('button', { name: /^管家$/ }).click();
+  await openButlerFromNav(page);
   await page.evaluate(async () => {
     const load = (path: string) => new Function(`return import(${JSON.stringify(path)})`)();
     const { useUI } = await load('/src/stores/ui.ts');
@@ -135,7 +135,7 @@ test('CI 建议、权限和委派回执分别说清点击结果，原始任务�
 test('普通工作只展示实际在做的事，不按工具次数猜测已复现或正在复核', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1280, height: 810 });
   const state = await bootAuthenticated(page);
-  await page.getByRole('navigation', { name: 'RocketX 主导航' }).getByRole('button', { name: /^管家$/ }).click();
+  await openButlerFromNav(page);
   await expect(page.getByTestId('ketchup-home-surface')).toBeVisible();
   await page.evaluate(async () => {
     const { useAcpAgents } = await new Function('return import("/src/stores/acpAgents.ts")')();
@@ -162,7 +162,7 @@ test('修复请求在助手忙时保留，只发一次；只有后续检查通�
   await page.setViewportSize({ width: 1180, height: 760 });
   await page.addInitScript(() => localStorage.setItem('rocketx.butler.task-provider', 'pi'));
   const state = await bootAuthenticated(page);
-  await page.getByRole('navigation', { name: 'RocketX 主导航' }).getByRole('button', { name: /^管家$/ }).click();
+  await openButlerFromNav(page);
   await expect(page.getByTestId('ketchup-home-surface')).toBeVisible();
   await page.evaluate(async () => {
     const load = (p: string) => new Function(`return import(${JSON.stringify(p)})`)();

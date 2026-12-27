@@ -116,7 +116,7 @@ function canRetry(result: DesktopDefaultsEffectResult): boolean {
 function SetupItem({ icon: Icon, title, detail }: { icon: typeof Rocket; title: string; detail: string }) {
   return (
     <div className="flex items-start gap-3">
-      <Icon size={18} strokeWidth={1.65} className="mt-0.5 shrink-0 text-ink-2" aria-hidden="true" />
+      <Icon size={18} strokeWidth={1.65} className="size-9 shrink-0 rounded-xl bg-primary-light p-2 text-primary" aria-hidden="true" />
       <div className="min-w-0">
         <h3 className="text-sm font-medium">{title}</h3>
         <p className="mt-1 text-xs leading-relaxed text-ink-2">{detail}</p>
@@ -316,7 +316,7 @@ export default function FirstRunPage({
     <main ref={pageRef} className="rx-connect rx-setup flex h-full min-h-0 flex-col overflow-y-auto bg-surface-3 text-ink">
       <header className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
         <div className="flex items-center gap-2 text-sm font-semibold">
-          <Rocket size={20} strokeWidth={1.65} aria-hidden="true" />
+          <Rocket className="size-8 rounded-lg bg-(--action-bg) p-1.5 text-(color:--action-fg)" size={20} strokeWidth={1.65} aria-hidden="true" />
           RocketX
         </div>
         <div className="flex min-w-0 flex-wrap items-center gap-3 text-xs text-ink-2">
@@ -413,7 +413,7 @@ export default function FirstRunPage({
                         checked={checked}
                         disabled={desktopApplied || desktopBusy}
                         onChange={(event) => update(event.target.checked)}
-                        className="mt-1 size-4 shrink-0 accent-ink"
+                        className="mt-1 size-4 shrink-0 accent-primary"
                       />
                       <span className="min-w-0 flex-1">
                         <span className="flex flex-wrap items-center gap-2">

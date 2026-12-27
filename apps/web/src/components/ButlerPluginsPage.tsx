@@ -207,7 +207,13 @@ function findSkillDetail(path: string): DetailItem | null {
   return skill ? { kind: 'skill', skill } : null;
 }
 
-export default function ButlerPluginsPage() {
+export default function ButlerPluginsPage({
+  embedded = false,
+  initialTab,
+}: {
+  embedded?: boolean;
+  initialTab?: CatalogTab;
+} = {}) {
   const { t, tp, locale } = useI18n();
   const workspaceRoot = useCodexWorkspace((state) => state.workspaceRoot);
   const status = useCodexWorkspace((state) => state.status);
@@ -221,9 +227,12 @@ export default function ButlerPluginsPage() {
   const installPlugin = useCodexWorkspace((state) => state.installPlugin);
   const uninstallPlugin = useCodexWorkspace((state) => state.uninstallPlugin);
   const readPlugin = useCodexWorkspace((state) => state.readPlugin);
+  const readFile = useCodexWorkspace((state) => state.readFile);
   const setSkillEnabled = useCodexWorkspace((state) => state.setSkillEnabled);
 
-  const [activeTab, setActiveTab] = useState<CatalogTab>('plugins');
+  const [activeTab, setActiveTab] = useState<CatalogTab>(initialTab ?? (embedded ? 'skills' : 'plugins'));
+  const [skillSourceText, setSkillSourceText] = useState<string | null>(null);
+  const [skillSourceLoading, setSkillSourceLoading] = useState(false);
   const [directoryTab, setDirectoryTab] = useState<PluginDirectoryTab>('public');
   const [query, setQuery] = useState('');
   const [scope, setScope] = useState<SkillScopeFilter>('all');
@@ -260,6 +269,10 @@ export default function ButlerPluginsPage() {
   useEffect(() => {
     setSelectedItem(null);
   }, [activeTab]);
+
+  useEffect(() => {
+    setSkillSourceText(null);
+  }, [selectedItem]);
 
   useEffect(() => {
     if (!selectedItem) return;
@@ -765,6 +778,33 @@ export default function ButlerPluginsPage() {
                 <>
                   <h3>{t('butler.plugins.sectionDescription')}</h3>
                   <p>{firstNonEmpty(selectedItem.skill.description) || skillSummary(selectedItem.skill, t)}</p>
+                  <h3>来源路径</h3>
+                  <p className="font-mono text-xs break-all text-ink-3">{selectedItem.skill.path}</p>
+                  <div className="mt-2">
+                    <button
+                      type="button"
+                      disabled={skillSourceLoading}
+                      onClick={() => {
+                        if (skillSourceText !== null) {
+                          setSkillSourceText(null);
+                          return;
+                        }
+                        setSkillSourceLoading(true);
+                        void readFile(selectedItem.skill.path)
+                          .then((content) => setSkillSourceText(content))
+                          .catch((err) => toast.error(err instanceof Error ? err.message : '读取 SKILL.md 失败'))
+                          .finally(() => setSkillSourceLoading(false));
+                      }}
+                      className="rounded-md border border-line bg-surface-3 px-2.5 py-1 text-xs text-ink-2 hover:bg-fill-hover hover:text-ink disabled:opacity-50"
+                    >
+                      {skillSourceLoading ? '读取中…' : skillSourceText !== null ? '收起 SKILL.md 源码' : '查看 SKILL.md 源码'}
+                    </button>
+                    {skillSourceText !== null && (
+                      <pre className="mt-2 max-h-64 overflow-auto rounded-lg border border-line-soft bg-surface-3 p-3 font-mono text-xs leading-relaxed text-ink">
+                        {skillSourceText}
+                      </pre>
+                    )}
+                  </div>
                   {firstNonEmpty(selectedItem.skill.interface?.defaultPrompt) ? (
                     <>
                       <h3>{t('butler.plugins.sectionDefaultPrompt')}</h3>

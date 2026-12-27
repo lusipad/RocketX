@@ -19,6 +19,7 @@ import {
   Upload,
   Users,
 } from 'lucide-react';
+import rocketFlight from '../assets/rocket-flight.svg';
 import { roomMembershipPolicy, useChat, type RightPanel } from '../stores/chat';
 import { useAuth } from '../stores/auth';
 import { useSharedAgent } from '../stores/sharedAgent';
@@ -274,38 +275,41 @@ export default function ChatArea({
       );
     }
     return (
-      <main className="chat-home flex min-w-0 flex-1 flex-col items-center justify-center overflow-y-auto bg-surface-3 p-5">
-        <div className="my-auto w-full max-w-xl">
-          <h1 className="mb-6 text-center text-2xl font-medium tracking-tight text-ink">{t('chat.area.emptySelect')}</h1>
-          <button type="button" className="chat-home-search" onClick={() => useUI.getState().setSwitcherOpen(true)}>
-            <Search size={17} />
-            <span className="mr-auto truncate">{t('chat.area.findConversation')}</span>
-            <kbd className="font-sans text-xs">Ctrl K</kbd>
-          </button>
-          <div className="mt-5 space-y-0.5">
-            <button type="button" onClick={() => setNewChat(true)}>
-              <SquarePen size={16} />
-              <span>{t('chat.area.startConversation')}</span>
-              <ArrowUpRight size={15} />
+      <>
+        <main className="chat-home flex min-w-0 flex-1 flex-col items-center overflow-y-auto p-5">
+          <div className="my-auto w-full max-w-xl">
+            <img src={rocketFlight} alt="" width={192} height={120} className="mx-auto mb-4 [@media(max-height:640px)]:hidden" />
+            <h1 className="mb-6 text-center text-2xl font-bold tracking-tight text-ink sm:text-3xl">{t('chat.area.emptySelect')}</h1>
+            <button type="button" className="chat-home-search" onClick={() => useUI.getState().setSwitcherOpen(true)}>
+              <Search size={17} />
+              <span className="mr-auto truncate">{t('chat.area.findConversation')}</span>
+              <kbd className="font-sans text-xs">Ctrl K</kbd>
             </button>
-            {hasUnread && (
-              <button type="button" onClick={onNextUnread}>
-                <ListRestart size={16} />
-                <span>{t('chat.area.nextUnread')}</span>
+            <div className="chat-home-actions mt-5 space-y-2">
+              <button type="button" onClick={() => setNewChat(true)}>
+                <SquarePen size={16} />
+                <span>{t('chat.area.startConversation')}</span>
                 <ArrowUpRight size={15} />
               </button>
-            )}
-            {features.butler && (
-              <button type="button" onClick={() => setModule('butler-view')}>
-                <MessageSquare size={16} />
-                <span>{t('chat.area.openButler')}</span>
-                <ArrowUpRight size={15} />
-              </button>
-            )}
+              {hasUnread && (
+                <button type="button" onClick={onNextUnread}>
+                  <ListRestart size={16} />
+                  <span>{t('chat.area.nextUnread')}</span>
+                  <ArrowUpRight size={15} />
+                </button>
+              )}
+              {features.butler && (
+                <button type="button" onClick={() => setModule('butler-view')}>
+                  <MessageSquare size={16} />
+                  <span>{t('chat.area.openButler')}</span>
+                  <ArrowUpRight size={15} />
+                </button>
+              )}
+            </div>
           </div>
-        </div>
+        </main>
         {newChat && <StartDMDialog onClose={() => setNewChat(false)} />}
-      </main>
+      </>
     );
   }
 
@@ -426,7 +430,7 @@ export default function ChatArea({
         }}
         onDrop={onDrop}
       >
-        <header className="chat-header flex min-h-[46px] shrink-0 items-center gap-2 px-4 py-1.5">
+        <header className="chat-header flex min-h-[46px] shrink-0 items-center gap-2 border-b border-line bg-surface-4 px-4 py-1.5 lg:min-h-[60px] lg:gap-2.5 lg:px-6">
           {singlePane && (
             <button type="button" className="chat-icon-btn" aria-label={t('chat.area.backToList')}
               onClick={() => {
@@ -458,7 +462,7 @@ export default function ChatArea({
             <div className="chat-room-heading flex min-w-0 items-center gap-1.5">
               <button
                 onClick={() => togglePanel({ kind: 'info' })}
-                className="chat-room-name min-w-0 truncate rounded-md text-sm font-medium text-ink transition hover:text-ink-2"
+                className="chat-room-name min-w-0 truncate rounded-md text-base font-semibold text-ink transition hover:text-ink-2"
                 title={t('chat.area.viewRoomInfo')}
               >
                 {name}
@@ -476,7 +480,7 @@ export default function ChatArea({
                 </button>
               ) : null}
               {features.sharedAgent && !agentPresence ? (
-                <div className="chat-host-controls flex h-7 shrink-0 items-stretch rounded-lg border border-line text-xs font-medium text-ink-2">
+                <div className="chat-host-controls flex h-7 shrink-0 items-stretch rounded-lg border border-line bg-surface-3 text-xs font-medium text-ink-2">
                   <button
                     aria-label={t('chat.area.configureAiHosting')}
                     title={t('chat.area.configureAiHostingTooltip')}

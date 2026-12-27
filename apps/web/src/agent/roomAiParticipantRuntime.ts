@@ -22,7 +22,11 @@ import {
   type VetoActionKind,
 } from '../lib/botTrustLadder';
 import type { BotRoutingMeta } from '../lib/botWakeupRouter';
-import { getServerBase, isTauriRuntime } from '../lib/client';
+import { getServerBase, isTauriRuntime, rest } from '../lib/client';
+import {
+  extractIntelligentUiFromMessage,
+  intelligentUiAttachment,
+} from '../lib/intelligentUi';
 import {
   parseDecisionBlockFromBody,
   summarizeDecisionForHandoff,
@@ -474,7 +478,7 @@ export function buildRoomAiParticipantPrompt(input: {
 
   sections.push(`[Current Message from ${sender}]\n${instruction}`);
   sections.push(
-    '[Response Rules] Reply directly with actionable answers, clear conclusions, or next decisions needed. Do not add a "🤖 ..." header (it will be attached automatically). If tools were used, summarize the real outcome accurately.',
+    '[Response Rules] Reply directly with actionable answers, clear conclusions, or next decisions needed. Do not add a "🤖 ..." header (it will be attached automatically). If tools were used, summarize the real outcome accurately. When presenting structured progress, comparisons, checklists, or interactive room decisions, you may emit a concise closed ```rocketx-ui JSON block (never emit raw HTML/JS widgets in group rooms) — RocketX converts it into an `rcx-ui` attachment with clean Markdown fallback for official clients.',
   );
 
   return sections.join('\n\n');
@@ -550,11 +554,26 @@ function seatActivityHint(roleId: RoundtableRoleId): string {
 }
 
 async function postRoomAiReply(rid: string, tmid: string | undefined, text: string): Promise<void> {
-  const chunks = toSendableMessageChunks(text, undefined);
+  // Group rooms allow Tier 1 declarative `rocketx-ui` (converted into `rcx-ui`
+  // Rocket.Chat attachments with clean Markdown fallback) and strictly strip
+  // Tier 2 arbitrary HTML/JS `rocketx-widget` blocks.
+  const extracted = extractIntelligentUiFromMessage(text, { allowWidgets: false });
+  const uiAttachments = extracted.uiSpecs.map((spec) => intelligentUiAttachment(spec));
+  const cleanText =
+    extracted.proseText.trim()
+    || (extracted.uiSpecs.length > 0
+      ? extracted.uiSpecs.map((s) => `**${s.title}**`).join('\n')
+      : text);
+
+  const chunks = toSendableMessageChunks(cleanText, undefined);
   let useChatFallback = false;
   let botDelivered = false;
 
-  for (const chunk of chunks) {
+  for (let idx = 0; idx < chunks.length; idx += 1) {
+    const chunk = chunks[idx];
+    const isLastChunk = idx === chunks.length - 1;
+    const chunkAttachments = isLastChunk && uiAttachments.length > 0 ? uiAttachments : undefined;
+
     if (!useChatFallback) {
       try {
         const sent = await sendAgentBotMessage({
@@ -562,6 +581,7 @@ async function postRoomAiReply(rid: string, tmid: string | undefined, text: stri
           rid,
           tmid: tmid ?? null,
           text: chunk,
+          ...(chunkAttachments ? { attachments: chunkAttachments } : {}),
         });
         if (sent !== null) {
           botDelivered = true;
@@ -577,11 +597,25 @@ async function postRoomAiReply(rid: string, tmid: string | undefined, text: stri
       }
     }
 
-    await useChat.getState().send(chunk, {
-      rid,
-      tmid,
-      preserveWhitespace: true,
-    });
+    if (chunkAttachments) {
+      const message = await rest.sendMessageRaw({
+        rid,
+        ...(tmid ? { tmid } : {}),
+        msg: chunk,
+        attachments: chunkAttachments,
+      });
+      const current = useChat.getState();
+      const list = current.messages[rid];
+      if (list && !list.some((m) => m._id === message._id)) {
+        useChat.setState({ messages: { ...current.messages, [rid]: [...list, message] } });
+      }
+    } else {
+      await useChat.getState().send(chunk, {
+        rid,
+        tmid,
+        preserveWhitespace: true,
+      });
+    }
   }
 }
 

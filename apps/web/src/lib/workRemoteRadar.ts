@@ -317,7 +317,11 @@ export function buildRemoteRadarSummary(input: {
 
   // A new build number still belongs to the same pipeline, but a different repo does not.
   const buildSlot = (b: Build) => JSON.stringify([
-    'ado', b.project, b.repository, b.definition, b.pullRequestId || normalizeBranch(b.sourceBranch),
+    'ado',
+    (b.project || '').trim().toLowerCase(),
+    (b.repository || '').trim().toLowerCase(),
+    (b.definition || '').trim().toLowerCase(),
+    b.pullRequestId || (normalizeBranch(b.sourceBranch) || '').toLowerCase(),
   ]);
   const latestAdoBuildsMap = new Map<string, Build>();
   for (const b of input.adoBuilds) {
@@ -367,7 +371,11 @@ export function buildRemoteRadarSummary(input: {
       return res === 'failed' || res === 'partiallysucceeded';
     });
 
-    const rejectingReviewer = pr.reviewers.find((r) => r.vote <= -5);
+    // Exclude the PR author's own `-5` self-vote (e.g. pausing their own PR) so it does not
+    // spawn a false high-priority `changes_requested` alarm.
+    const rejectingReviewer = pr.reviewers.find(
+      (r) => r.vote <= -5 && (!isMine || !matchIdentity(input.adoAccount, r.unique, r.name)),
+    );
     const voted = pr.reviewers.filter((r) => r.vote !== 0);
     const allApproved = voted.length > 0 && voted.every((r) => r.vote >= 5);
     const createdAtMs = parseTimestamp(pr.createdDate, now);
@@ -519,6 +527,9 @@ export function buildRemoteRadarSummary(input: {
     if (now - buildTs > 7 * 24 * 3_600_000) continue;
     const branch = normalizeBranch(b.sourceBranch);
     const mine = input.adoAccount ? matchIdentity(input.adoAccount, b.requestedFor, b.requestedFor) : true;
+    const defLower = (b.definition || '').trim().toLowerCase();
+    const projectLower = (b.project || '').trim().toLowerCase();
+    const repoLower = (b.repository || '').trim().toLowerCase();
     const linkedCard = openCards.find((card) => {
       if (
         input.links.some(
@@ -527,7 +538,35 @@ export function buildRemoteRadarSummary(input: {
       ) {
         return true;
       }
-      return Boolean(branch && isNonPrimaryBranch(branch) && cardBranchesMap.get(card.id)?.has(branch.toLowerCase()));
+      if (branch && isNonPrimaryBranch(branch) && cardBranchesMap.get(card.id)?.has(branch.toLowerCase())) {
+        return true;
+      }
+      // Coalesce consecutive failed runs of the same CI pipeline (e.g. daily builds 261211.2 -> 261212.2)
+      // onto the existing open card instead of spawning duplicate high-priority cards every day.
+      if (defLower && defLower.length >= 3) {
+        const titleLower = card.title.toLowerCase();
+        const isCiCard =
+          titleLower.includes('ci failed')
+          || titleLower.includes('未通过检查')
+          || titleLower.includes(defLower)
+          || input.links.some((l) => l.todoId === card.id && l.kind === 'ci_build');
+        if (isCiCard && titleLower.includes(defLower)) {
+          const cardProj = (card.adoProject || card.state.projectKey || '').trim().toLowerCase();
+          const projectMatches = !cardProj || !projectLower || cardProj === projectLower;
+          const hasBoundRepo =
+            (cardRootsMap.get(card.id)?.length ?? 0) > 0
+            || input.links.some((l) => l.todoId === card.id && Boolean(l.repo?.trim()));
+          const repoMatches =
+            !repoLower
+            || !hasBoundRepo
+            || cardProj === repoLower
+            || titleLower.includes(repoLower)
+            || (cardRootsMap.get(card.id) ?? []).some((r) => basenameOfRoot(r).toLowerCase() === repoLower)
+            || input.links.some((l) => l.todoId === card.id && (l.repo || '').trim().toLowerCase() === repoLower);
+          if (projectMatches && repoMatches) return true;
+        }
+      }
+      return false;
     });
     if (!mine && !linkedCard) continue;
 

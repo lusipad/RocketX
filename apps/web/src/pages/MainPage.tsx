@@ -21,6 +21,7 @@ import ConversationList from '../components/ConversationList';
 import ChatArea from '../components/ChatArea';
 import QuickSwitcher from '../components/QuickSwitcher';
 import FocusDigestCard from '../components/FocusDigestCard';
+import FloatingChiefChat from '../components/FloatingChiefChat';
 import BotWakeupBridge from '../components/BotWakeupBridge';
 import SettingsPage from './SettingsPage';
 import LoginPage from './LoginPage';
@@ -356,6 +357,8 @@ export default function MainPage() {
       if (mod && key === 'k' && !e.shiftKey) { e.preventDefault(); switcherTab.current = undefined; setSwitcher(!useUI.getState().switcherOpen); return; }
       // Ctrl+Shift+F 全局搜索消息
       if (mod && e.shiftKey && key === 'f') { e.preventDefault(); switcherTab.current = 'messages'; setSwitcher(true); return; }
+      // Ctrl+Shift+J 随时开关悬浮 Chief 对话窗
+      if (mod && e.shiftKey && key === 'j') { e.preventDefault(); useUI.getState().toggleFloatingChat(); return; }
       // Ctrl+Shift+↓ 连续处理下一条未读
       if (mod && e.shiftKey && e.key === 'ArrowDown') { e.preventDefault(); openNextUnread(); return; }
       // Ctrl+↑/↓ 上下切换会话
@@ -459,6 +462,7 @@ export default function MainPage() {
       {shortcutsOpen && <ShortcutHelpDialog onClose={() => setShortcutsOpen(false)} />}
       <CommandDialogs />
       <FocusDigestCard />
+      <FloatingChiefChat />
       <BotWakeupBridge accountScope={butlerAccountScope} />
     </div>
   );

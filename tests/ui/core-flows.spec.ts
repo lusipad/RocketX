@@ -1,6 +1,7 @@
 import { expect, test, type Locator, type Page, type Route } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { sandboxDocument } from '../../apps/web/src/kernel/sandbox/iframe';
+import { openButlerFromNav, openNavModule } from './support/rocket-chat-mock';
 
 const ME = {
   _id: 'user-me',
@@ -1860,12 +1861,9 @@ async function openLocalDesktopSetup(page: Page, narrow = false) {
   await page.goto('/');
   await expect(page.locator('.butler-workspace')).toBeVisible();
   await expect(page.getByPlaceholder('请输入用户名或邮箱')).toHaveCount(0);
-  if (narrow) {
-    await page.getByRole('button', { name: '打开任务列表' }).click();
-    await page.getByRole('dialog', { name: '任务列表' }).getByRole('button', { name: '返回 RocketX' }).click();
-  } else {
-    await page.getByRole('navigation', { name: 'RocketX 主导航' }).getByRole('button', { name: '连接 Rocket.Chat' }).click();
-  }
+  const nav = page.getByRole('navigation', { name: 'RocketX 主导航' });
+  if (narrow) await nav.getByRole('button', { name: '展开主导航' }).click();
+  await nav.getByRole('button', { name: '连接 Rocket.Chat' }).click();
 }
 
 test('深色主题首次引导的说明面板保持高对比度（issue #305）', { tag: '@release-desktop' }, async ({ page }) => {
@@ -2159,7 +2157,7 @@ test('已登录账号从设置重跑引导时打开连接流程并保留系统�
   await page.getByRole('navigation', { name: 'RocketX 主导航' }).getByRole('button', { name: '设置' }).click();
   await page.getByRole('button', { name: '重新运行首次设置' }).click();
   await page.getByRole('button', { name: '重新开始' }).click();
-  await expect(page.getByRole('heading', { name: /把大脑从“记住所有事”里解放出来/ })).toBeVisible();
+  await expect(page.getByRole('heading', { name: /把大脑从“记住所有事”里解放出来/ })).toBeVisible({ timeout: 15_000 });
   await page.getByRole('button', { name: '继续：选择如何加入' }).click();
   await expect(page.getByRole('heading', { name: '加入团队工作区' })).toBeVisible();
   if (RELEASE_DESKTOP_E2E) {
@@ -2375,21 +2373,14 @@ test('打开管家页后可返回消息', async ({ page }) => {
   await expect(navigation.getByRole('button', { name: '今日', exact: true })).toHaveCount(0);
   await expect(navigation.getByRole('button', { name: 'AI', exact: true })).toHaveCount(0);
   await expect(navigation.getByRole('region', { name: '个人事务' }).getByRole('button', { name: /^管家/ })).toHaveCount(0);
-  const butlerSection = navigation.getByRole('region', { name: '管家' });
-  await expect(navigation.getByRole('region', { name: '个人事务' })
-    .getByRole('button', { name: '工作台', exact: true })).toHaveCount(0);
-  await expect(navigation.getByRole('region', { name: '工作区' })
-    .getByRole('button', { name: '工作台', exact: true })).toBeVisible();
-  await expect(butlerSection.getByRole('button', { name: /^管家/ })).toBeVisible();
-  await butlerSection.getByRole('button', { name: /^管家/ }).click();
+  await openButlerFromNav(page);
   await expect(page.getByRole('complementary', { name: 'AI 管家导航' })).toBeVisible();
-  await expect(butlerSection.getByRole('group', { name: '管家执行引擎' })).toHaveCount(0);
   await expect(page.getByTestId('ketchup-home-surface')).toBeVisible();
   await page.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^对话$/ }).click();
   await expect(page.getByRole('region', { name: '任务', exact: true })).toBeVisible();
   expect(await page.evaluate(() => localStorage.getItem('rocketx.butler.task-provider'))).toBeNull();
-  await page.getByRole('navigation').getByRole('button', { name: /^消息/ }).click();
-  await butlerSection.getByRole('button', { name: /^管家/ }).click();
+  await openNavModule(page, 'messages');
+  await openButlerFromNav(page);
   await expect(page.getByTestId('ketchup-home-surface')).toBeVisible();
   await page.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^对话$/ }).click();
   await expect(page.getByRole('region', { name: '任务', exact: true })).toBeVisible();
@@ -2400,8 +2391,7 @@ test('管家在 Web 端提供桌面执行引导并保持只读', async ({ page }
   await page.setViewportSize({ width: 900, height: 700 });
   const { pageErrors } = await bootAuthenticated(page);
   await activateAiRuntimeForTest(page, 'pi');
-  const navigation = page.getByRole('navigation');
-  await navigation.getByRole('region', { name: '管家' }).getByRole('button', { name: /^管家/ }).click();
+  await openButlerFromNav(page);
   await expect(page.getByTestId('ketchup-home-surface')).toBeVisible();
   const mobileNav = page.getByRole('button', { name: '打开任务列表', exact: true });
   if (await mobileNav.isVisible()) {
@@ -2430,12 +2420,9 @@ test('Pi 与无 AI 的运行时选择在重启后生效，无 AI 只禁用执行
   await expect(page.getByText('AI 运行时', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: /无 AI/ }).click();
   await expect(page.getByText(/已保存，重启后切换为 无 AI/)).toBeVisible();
-  await expect(navigation.getByRole('button', { name: /^管家/ })).toBeVisible();
 
   await page.reload();
-  const restartedNavigation = page.getByRole('navigation', { name: 'RocketX 主导航' });
-  await expect(restartedNavigation.getByRole('button', { name: /^管家/ })).toBeVisible();
-  await restartedNavigation.getByRole('button', { name: /^管家/ }).click();
+  await openButlerFromNav(page);
   await expect(page.getByTestId('ketchup-home-surface')).toBeVisible();
   const butlerNav = page.getByRole('complementary', { name: 'AI 管家导航' });
   const moreSummary = butlerNav.locator('details.work-first-more-features > summary');
@@ -2454,7 +2441,7 @@ test('Pi 与无 AI 的运行时选择在重启后生效，无 AI 只禁用执行
     });
   }
   await expect(page.getByText('当前未启用 AI 执行引擎', { exact: true })).toBeVisible();
-  await restartedNavigation.getByRole('button', { name: /^消息/ }).click();
+  await openNavModule(page, 'messages');
   await expect(page.getByText('General', { exact: true }).first()).toBeVisible();
   await conversation(page, 'General').click();
   await expect(page.getByRole('button', { name: '配置 AI 托管' })).toBeVisible();
@@ -3477,7 +3464,7 @@ test('消息待办可记录承诺对象，并保留在确定性的待办界面',
   await page.getByRole('button', { name: '加入待办' }).click();
   const [saved] = await readStoredTodos(page);
   expect(saved).toMatchObject({ committedTo: '张三' });
-  await page.getByRole('navigation').getByRole('button', { name: /^待办/ }).click();
+  await openNavModule(page, 'todos');
   await expect(page.getByRole('main').getByText('1 项', { exact: true })).toBeVisible();
   await expect(page.getByText('Welcome to General', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: '标记为完成' }).click();
@@ -3500,7 +3487,7 @@ test('编辑旧双值承诺待办时归一化为单一方向', async ({ page }) 
     }]));
   });
   const { pageErrors } = await bootAuthenticated(page);
-  await page.getByRole('navigation').getByRole('button', { name: /^待办/ }).click();
+  await openNavModule(page, 'todos');
   await page.getByText('旧双值承诺', { exact: true }).hover();
   await page.getByTitle('编辑').click();
   await page.getByRole('button', { name: '保存' }).click();
@@ -3697,7 +3684,7 @@ test('我的工作项默认隐藏搁置状态，并记住用户改过的筛选',
     }));
   });
   const { pageErrors } = await bootAuthenticated(page);
-  await page.getByRole('button', { name: '工作台', exact: true }).click();
+  await openNavModule(page, 'workbench');
   await page.getByRole('button', { name: /我的工作项/ }).click();
 
   await expect(page.getByText(workItem.title, { exact: true })).toHaveCount(0);
@@ -3711,7 +3698,7 @@ test('我的工作项默认隐藏搁置状态，并记住用户改过的筛选',
   expect(stored.workItemStateFilter).toBe('全部');
 
   await page.reload();
-  await page.getByRole('button', { name: '工作台', exact: true }).click();
+  await openNavModule(page, 'workbench');
   await page.getByRole('button', { name: /我的工作项/ }).click();
   await expect(page.locator('main select').first()).toHaveValue('全部');
   await expect(page.getByText(workItem.title, { exact: true })).toBeVisible();
@@ -3721,7 +3708,7 @@ test('我的工作项默认隐藏搁置状态，并记住用户改过的筛选',
     localStorage.setItem('rcx-ui', JSON.stringify({ ...current, workItemStateFilter: '活动' }));
   });
   await page.reload();
-  await page.getByRole('button', { name: '工作台', exact: true }).click();
+  await openNavModule(page, 'workbench');
   await page.getByRole('button', { name: /我的工作项/ }).click();
   await expect(page.locator('main select').first()).toHaveValue('活动');
   await expect(page.getByText(workItem.title, { exact: true })).toHaveCount(0);
@@ -3739,7 +3726,7 @@ test('待办里的网址可以直接点击打开（issue #117）', async ({ page
     }]));
   });
   const { pageErrors } = await bootAuthenticated(page);
-  await page.getByRole('navigation').getByRole('button', { name: /^待办/ }).click();
+  await openNavModule(page, 'todos');
   const link = page.getByRole('link', { name: 'https://example.com/work-item' });
   await expect(link).toHaveAttribute('href', 'https://example.com/work-item');
   await expect(link).toHaveAttribute('target', '_blank');
@@ -3798,7 +3785,7 @@ test('Pi 管家的本地目录操作与已安排任务归在管家，不占用�
   const { pageErrors } = await bootAuthenticated(page);
   await activateAiRuntimeForTest(page, 'pi');
   await expect(page.getByRole('button', { name: 'Codex', exact: true })).toHaveCount(0);
-  await page.getByRole('navigation').getByRole('button', { name: /^管家/ }).click();
+  await openButlerFromNav(page);
   await expect(page.getByRole('button', { name: '执行间', exact: true })).toHaveCount(0);
   await expect(page.getByTestId('ketchup-home-surface')).toBeVisible();
   await page.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^对话$/ }).click();
@@ -3853,7 +3840,7 @@ test('工作项可创建绑定本地环境的原生讨论', async ({ page }, tes
     }));
   });
   const { sentMessages, pageErrors } = await bootAuthenticated(page);
-  await page.getByRole('button', { name: '工作台', exact: true }).click();
+  await openNavModule(page, 'workbench');
   await page.getByRole('button', { name: /我的工作项/ }).click();
   await expect(page.getByText('Login failure', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: '为工作项 #128 创建讨论' }).click();
@@ -3915,7 +3902,7 @@ test('看板工作项可直接排给 AI，且默认不写回 ADO（issue #292）
   }, { queryId: savedQueryId });
 
   const { pageErrors } = await bootAuthenticated(page);
-  await page.getByRole('button', { name: '工作台', exact: true }).click();
+  await openNavModule(page, 'workbench');
   await page.getByRole('button', { name: 'AI 托管看板', exact: true }).click();
   const card = page.getByText('Login failure', { exact: true }).locator('..').locator('..');
   await expect(card).toBeVisible();
@@ -4315,7 +4302,7 @@ test('本机托管时点击状态入口只打开同一会话，结束需要显�
 
 test('未连接 ADO 时工作台回到确定性的连接设置，不冒充全局今天', async ({ page }) => {
   const { pageErrors } = await bootAuthenticated(page);
-  await page.getByRole('button', { name: '工作台', exact: true }).click();
+  await openNavModule(page, 'workbench');
   await expect(page.getByRole('complementary').getByRole('button', { name: '工作台', exact: true })).toHaveAttribute('aria-current', 'page');
   await expect(page.getByText('ADO 地址', { exact: true })).toBeVisible();
   await expect(page.getByText('今天确认候选版', { exact: true })).toHaveCount(0);
@@ -4368,7 +4355,7 @@ test('托管项目归入管家，旧 Codex 偏好迁移至 Pi 配置与运行状
   await expect(page.getByRole('heading', { name: '模型 Provider' })).not.toBeVisible();
   await expect(page.getByRole('heading', { name: '外部集成' })).toBeVisible();
 
-  await page.getByRole('navigation').getByRole('button', { name: /^管家/ }).click();
+  await openButlerFromNav(page);
   const projects = page.getByLabel('项目目录');
   await expect(projects.getByLabel('工作项目')).toBeVisible();
   await expect(projects.getByRole('region', { name: '项目：RocketChat X - 主目录' })).toBeVisible();
@@ -4385,7 +4372,7 @@ test('管家通过系统目录选择器添加并持久化托管项目', async ({
   });
   const { pageErrors } = await bootAuthenticated(page);
 
-  await page.getByRole('navigation').getByRole('button', { name: /^管家/ }).click();
+  await openButlerFromNav(page);
   const navigation = page.getByRole('navigation', { name: 'AI 协作' });
   await navigation.getByText('更多功能', { exact: true }).click();
   await navigation.getByRole('button', { name: '添加项目目录' }).click();

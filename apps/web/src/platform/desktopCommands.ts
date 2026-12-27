@@ -271,6 +271,7 @@ export type WorkCardWaitState =
   | 'paused'
   | 'canceled';
 export type WorkCardOwnerKind = 'human' | 'ai_suggested' | 'ai_dispatched';
+export type WorkCardAssigneeType = 'human' | 'agent' | 'squad';
 export type WorkCardAutonomyMode = 'readonly' | 'confirm' | 'autonomous';
 
 export interface NativeWorkCardState {
@@ -285,6 +286,13 @@ export interface NativeWorkCardState {
   waitReason: string | null;
   goal: string | null;
   ownerKind: WorkCardOwnerKind;
+  assigneeType?: WorkCardAssigneeType;
+  assigneeId?: string | null;
+  parentTodoId?: string | null;
+  subtaskPhase?: number;
+  labels?: string[];
+  startDate?: string | null;
+  position?: number;
   projectKey: string | null;
   environmentId: string | null;
   acceptance: string[];
@@ -485,6 +493,196 @@ export interface NativeDispatchActionRecord {
   updatedAt: number;
 }
 
+export type WorkRunStatus =
+  | 'queued'
+  | 'running'
+  | 'verifying'
+  | 'completed'
+  | 'failed'
+  | 'blocked'
+  | 'canceled';
+
+export type WorkRunTriggerSource =
+  | 'assign'
+  | 'status'
+  | 'mention'
+  | 'steer'
+  | 'workflow'
+  | 'autopilot'
+  | 'manual';
+
+export interface NativeWorkRunRecord {
+  id: string;
+  todoId: string;
+  agentId: string;
+  agentName: string;
+  runtimeLabel: string | null;
+  triggerSource: WorkRunTriggerSource;
+  status: WorkRunStatus;
+  summary: string | null;
+  steps: string[];
+  tokenCount: number;
+  cacheHitPct: number | null;
+  startedAt: number;
+  endedAt: number | null;
+  updatedAt: number;
+  sessionId?: string | null;
+  workDir?: string | null;
+  branchName?: string | null;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  coalescedCommentIds?: string[];
+  cancelRequestedAt?: number | null;
+  heartbeatAt?: number | null;
+  errorCode?: string | null;
+}
+
+export interface CreateNativeWorkRunInput {
+  todoId: string;
+  agentId: string;
+  agentName: string;
+  runtimeLabel?: string | null;
+  triggerSource?: WorkRunTriggerSource;
+  status?: WorkRunStatus;
+  summary?: string | null;
+  steps?: string[];
+  tokenCount?: number;
+  cacheHitPct?: number | null;
+  sessionId?: string | null;
+  workDir?: string | null;
+  branchName?: string | null;
+  coalescedCommentIds?: string[];
+}
+
+export interface UpdateNativeWorkRunInput {
+  status?: WorkRunStatus;
+  summary?: string | null;
+  steps?: string[];
+  tokenCount?: number;
+  cacheHitPct?: number | null;
+  endedAt?: number | null;
+  sessionId?: string | null;
+  workDir?: string | null;
+  branchName?: string | null;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  coalescedCommentIds?: string[];
+  cancelRequestedAt?: number | null;
+  heartbeatAt?: number | null;
+  errorCode?: string | null;
+}
+
+export type WorkRunEventType =
+  | 'status'
+  | 'thinking'
+  | 'tool_call'
+  | 'tool_result'
+  | 'assistant_delta'
+  | 'usage'
+  | 'error';
+
+export interface NativeWorkRunEventRecord {
+  id: number;
+  runId: string;
+  seq: number;
+  eventType: WorkRunEventType;
+  toolName: string | null;
+  title: string | null;
+  inputJson: string | null;
+  outputText: string | null;
+  createdAt: number;
+}
+
+export interface AppendNativeWorkRunEventInput {
+  runId: string;
+  seq: number;
+  eventType: WorkRunEventType;
+  toolName?: string | null;
+  title?: string | null;
+  inputJson?: string | null;
+  outputText?: string | null;
+}
+
+export interface NativeWorkSquadRecord {
+  id: string;
+  name: string;
+  description: string;
+  mode: 'leader' | 'direct';
+  leaderBotId: string;
+  memberBotIds: string[];
+  workflowStage: 'in_progress' | 'verifying' | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface NativeWorkSquadHandoffRecord {
+  id: string;
+  todoId: string;
+  squadId: string;
+  fromBotId: string;
+  toBotId: string;
+  reason: string;
+  createdAt: number;
+}
+
+export type WorkCommentKind = 'comment' | 'note' | 'steer' | 'question' | 'answer';
+
+export interface AgentQuestionOption {
+  id: string;
+  label: string;
+  description?: string;
+  recommended?: boolean;
+}
+
+export interface AgentQuestionItem {
+  id: string;
+  type: 'single' | 'multiple';
+  title: string;
+  description?: string;
+  options: AgentQuestionOption[];
+  allowOther?: boolean;
+}
+
+export interface AgentQuestionPayload {
+  text?: string;
+  questions: AgentQuestionItem[];
+}
+
+export interface NativeWorkCommentRecord {
+  id: string;
+  todoId: string;
+  authorKind: 'human' | 'agent' | 'system';
+  authorId: string | null;
+  authorName: string;
+  kind: WorkCommentKind;
+  body: string;
+  questionJson: string | null;
+  answeredBy: string | null;
+  answeredAt: number | null;
+  answerJson: string | null;
+  createdAt: number;
+}
+
+export interface AddNativeWorkCommentInput {
+  todoId: string;
+  authorKind?: 'human' | 'agent' | 'system';
+  authorId?: string | null;
+  authorName: string;
+  kind?: WorkCommentKind;
+  body: string;
+  questionJson?: string | null;
+}
+
+export interface AnswerNativeWorkCommentInput {
+  id: string;
+  answeredBy: string;
+  answerJson: string;
+}
+
 export interface NativeWorkLedgerSnapshot {
   cards: NativeWorkCard[];
   links: NativeWorkLink[];
@@ -492,10 +690,438 @@ export interface NativeWorkLedgerSnapshot {
   evidences: NativeWorkEvidence[];
   events: NativeExternalEventRecord[];
   actions: NativeDispatchActionRecord[];
+  runs?: NativeWorkRunRecord[];
+  comments?: NativeWorkCommentRecord[];
+  squads?: NativeWorkSquadRecord[];
 }
 
 export async function readNativeWorkLedgerSnapshot(): Promise<NativeWorkLedgerSnapshot> {
   return invoke<NativeWorkLedgerSnapshot>('butler_work_ledger_snapshot');
+}
+
+export async function createNativeWorkRun(
+  input: CreateNativeWorkRunInput,
+): Promise<NativeWorkRunRecord> {
+  return invoke<NativeWorkRunRecord>('butler_work_run_create', { input });
+}
+
+export async function updateNativeWorkRun(
+  id: string,
+  patch: UpdateNativeWorkRunInput,
+): Promise<NativeWorkRunRecord> {
+  return invoke<NativeWorkRunRecord>('butler_work_run_update', { id, patch });
+}
+
+export async function reconcileNativeOrphanWorkRuns(
+  maxStaleMs?: number | null,
+): Promise<NativeWorkRunRecord[]> {
+  const res = await invoke<NativeWorkRunRecord[] | null>('butler_work_run_reconcile_orphans', {
+    maxStaleMs: maxStaleMs ?? null,
+  });
+  return Array.isArray(res) ? res : [];
+}
+
+export async function appendNativeWorkRunEvent(
+  input: AppendNativeWorkRunEventInput,
+): Promise<NativeWorkRunEventRecord> {
+  return invoke<NativeWorkRunEventRecord>('butler_work_run_append_event', { input });
+}
+
+export async function listNativeWorkRunEvents(
+  runId: string,
+  afterSeq?: number | null,
+): Promise<NativeWorkRunEventRecord[]> {
+  const res = await invoke<NativeWorkRunEventRecord[] | null>('butler_work_run_events_list', {
+    runId,
+    afterSeq: afterSeq ?? null,
+  });
+  return Array.isArray(res) ? res : [];
+}
+
+export async function requestNativeWorkRunCancel(id: string): Promise<NativeWorkRunRecord> {
+  return invoke<NativeWorkRunRecord>('butler_work_run_request_cancel', { id });
+}
+
+export async function listNativeWorkSquads(): Promise<NativeWorkSquadRecord[]> {
+  const res = await invoke<NativeWorkSquadRecord[] | null>('butler_work_squad_list');
+  return Array.isArray(res) ? res : [];
+}
+
+export async function upsertNativeWorkSquad(input: {
+  id: string;
+  name: string;
+  description?: string;
+  mode: 'leader' | 'direct';
+  leaderBotId: string;
+  memberBotIds: string[];
+  workflowStage?: 'in_progress' | 'verifying' | null;
+}): Promise<NativeWorkSquadRecord> {
+  return invoke<NativeWorkSquadRecord>('butler_work_squad_upsert', { input });
+}
+
+export async function deleteNativeWorkSquad(id: string): Promise<boolean> {
+  return invoke<boolean>('butler_work_squad_delete', { id });
+}
+
+export async function recordNativeWorkSquadHandoff(input: {
+  todoId: string;
+  squadId: string;
+  fromBotId: string;
+  toBotId: string;
+  reason: string;
+}): Promise<NativeWorkSquadHandoffRecord> {
+  return invoke<NativeWorkSquadHandoffRecord>('butler_work_squad_handoff_record', { input });
+}
+
+export async function listNativeWorkSquadHandoffs(input?: {
+  todoId?: string | null;
+  sinceMs?: number | null;
+}): Promise<NativeWorkSquadHandoffRecord[]> {
+  const res = await invoke<NativeWorkSquadHandoffRecord[] | null>('butler_work_squad_handoff_list', {
+    todoId: input?.todoId ?? null,
+    sinceMs: input?.sinceMs ?? null,
+  });
+  return Array.isArray(res) ? res : [];
+}
+
+export interface NativeWorkLabelRecord {
+  id: string;
+  name: string;
+  color: string;
+  description: string;
+  updatedAt: number;
+}
+
+export type WorkNotificationKind =
+  | 'veto'
+  | 'question'
+  | 'approval'
+  | 'mention'
+  | 'run_done'
+  | 'run_failed'
+  | 'assign'
+  | 'change';
+
+export interface NativeWorkNotificationRecord {
+  id: string;
+  todoId: string;
+  kind: WorkNotificationKind;
+  title: string;
+  body: string;
+  actorName: string;
+  readAt: number | null;
+  archivedAt: number | null;
+  snoozedUntil: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export async function listNativeWorkLabels(): Promise<NativeWorkLabelRecord[]> {
+  const res = await invoke<NativeWorkLabelRecord[] | null>('butler_work_label_list');
+  return Array.isArray(res) ? res : [];
+}
+
+export async function upsertNativeWorkLabel(input: {
+  id?: string | null;
+  name: string;
+  color?: string | null;
+  description?: string | null;
+}): Promise<NativeWorkLabelRecord> {
+  return invoke<NativeWorkLabelRecord>('butler_work_label_upsert', { input });
+}
+
+export async function deleteNativeWorkLabel(id: string): Promise<boolean> {
+  return invoke<boolean>('butler_work_label_delete', { id });
+}
+
+export async function listNativeWorkNotifications(limit = 200): Promise<NativeWorkNotificationRecord[]> {
+  const res = await invoke<NativeWorkNotificationRecord[] | null>('butler_work_notification_list', {
+    limit,
+  });
+  return Array.isArray(res) ? res : [];
+}
+
+export async function upsertNativeWorkNotification(input: {
+  id: string;
+  todoId: string;
+  kind: WorkNotificationKind;
+  title: string;
+  body?: string;
+  actorName?: string;
+  createdAt?: number;
+}): Promise<NativeWorkNotificationRecord> {
+  return invoke<NativeWorkNotificationRecord>('butler_work_notification_upsert', { input });
+}
+
+export async function patchNativeWorkNotification(input: {
+  id: string;
+  readAt?: number | null;
+  archivedAt?: number | null;
+  snoozedUntil?: number | null;
+}): Promise<NativeWorkNotificationRecord> {
+  return invoke<NativeWorkNotificationRecord>('butler_work_notification_patch', { input });
+}
+
+export async function archiveAllNativeWorkNotifications(): Promise<number> {
+  return invoke<number>('butler_work_notification_archive_all');
+}
+
+export type WorkWakeupKind = 'schedule' | 'blockers_done' | 'children_done' | 'stage_change' | 'pr_checks';
+
+export interface NativeWorkWakeupRecord {
+  id: string;
+  todoId: string;
+  kind: WorkWakeupKind;
+  cronExpr: string | null;
+  fireAt: number | null;
+  conditionJson: string | null;
+  instruction: string;
+  targetAgentId: string | null;
+  enabled: boolean;
+  maxFires: number;
+  fireCount: number;
+  nextFireAt: number | null;
+  lastFiredAt: number | null;
+  lastOutcome: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface NativeWorkDependencyRecord {
+  todoId: string;
+  dependsOnId: string;
+  createdAt: number;
+}
+
+export type WorkProjectStatus = 'planned' | 'active' | 'paused' | 'completed';
+
+export interface NativeWorkProjectRecord {
+  id: string;
+  projectKey: string;
+  title: string;
+  description: string;
+  status: WorkProjectStatus;
+  priority: number;
+  leadAgentId: string | null;
+  repoUrl: string | null;
+  localDir: string | null;
+  executionMode: 'in_place' | 'worktree';
+  checkinEnabled: boolean;
+  checkinIntervalSec: number;
+  checkinLastAt: number | null;
+  checkinLastHash: string | null;
+  checkinIdlePaused: boolean;
+  archivedAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface NativeWorkViewRecord {
+  id: string;
+  name: string;
+  filtersJson: string;
+  viewMode: string;
+  pinned: boolean;
+  position: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface NativeWorkDocRecord {
+  id: string;
+  projectKey: string | null;
+  parentId: string | null;
+  title: string;
+  content: string;
+  revision: number;
+  updatedBy: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface NativeWorkDocRevisionRecord {
+  id: string;
+  docId: string;
+  revision: number;
+  content: string;
+  summary: string;
+  createdAt: number;
+}
+
+export async function listNativeWorkWakeups(todoId?: string | null): Promise<NativeWorkWakeupRecord[]> {
+  const res = await invoke<NativeWorkWakeupRecord[] | null>('butler_work_wakeup_list', { todoId: todoId ?? null });
+  return Array.isArray(res) ? res : [];
+}
+
+export async function upsertNativeWorkWakeup(input: {
+  id?: string | null;
+  todoId: string;
+  kind: WorkWakeupKind;
+  cronExpr?: string | null;
+  fireAt?: number | null;
+  conditionJson?: string | null;
+  instruction?: string;
+  targetAgentId?: string | null;
+  enabled?: boolean;
+  maxFires?: number;
+  fireCount?: number;
+  nextFireAt?: number | null;
+  lastFiredAt?: number | null;
+  lastOutcome?: string | null;
+}): Promise<NativeWorkWakeupRecord> {
+  return invoke<NativeWorkWakeupRecord>('butler_work_wakeup_upsert', { input });
+}
+
+export async function deleteNativeWorkWakeup(id: string): Promise<boolean> {
+  return invoke<boolean>('butler_work_wakeup_delete', { id });
+}
+
+export async function listNativeWorkDependencies(): Promise<NativeWorkDependencyRecord[]> {
+  const res = await invoke<NativeWorkDependencyRecord[] | null>('butler_work_dependency_list');
+  return Array.isArray(res) ? res : [];
+}
+
+export async function addNativeWorkDependency(todoId: string, dependsOnId: string): Promise<NativeWorkDependencyRecord> {
+  return invoke<NativeWorkDependencyRecord>('butler_work_dependency_add', { todoId, dependsOnId });
+}
+
+export async function removeNativeWorkDependency(todoId: string, dependsOnId: string): Promise<boolean> {
+  return invoke<boolean>('butler_work_dependency_remove', { todoId, dependsOnId });
+}
+
+export async function listNativeWorkProjects(): Promise<NativeWorkProjectRecord[]> {
+  const res = await invoke<NativeWorkProjectRecord[] | null>('butler_work_project_list');
+  return Array.isArray(res) ? res : [];
+}
+
+export async function upsertNativeWorkProject(input: {
+  id?: string | null;
+  projectKey: string;
+  title: string;
+  description?: string;
+  status?: WorkProjectStatus;
+  priority?: number;
+  leadAgentId?: string | null;
+  repoUrl?: string | null;
+  localDir?: string | null;
+  executionMode?: 'in_place' | 'worktree';
+  checkinEnabled?: boolean;
+  checkinIntervalSec?: number;
+  checkinLastAt?: number | null;
+  checkinLastHash?: string | null;
+  checkinIdlePaused?: boolean;
+  archivedAt?: number | null;
+}): Promise<NativeWorkProjectRecord> {
+  return invoke<NativeWorkProjectRecord>('butler_work_project_upsert', { input });
+}
+
+export async function deleteNativeWorkProject(id: string): Promise<boolean> {
+  return invoke<boolean>('butler_work_project_delete', { id });
+}
+
+export async function listNativeWorkViews(): Promise<NativeWorkViewRecord[]> {
+  const res = await invoke<NativeWorkViewRecord[] | null>('butler_work_view_list');
+  return Array.isArray(res) ? res : [];
+}
+
+export async function upsertNativeWorkView(input: {
+  id?: string | null;
+  name: string;
+  filtersJson?: string;
+  viewMode?: string;
+  pinned?: boolean;
+  position?: number;
+}): Promise<NativeWorkViewRecord> {
+  return invoke<NativeWorkViewRecord>('butler_work_view_upsert', { input });
+}
+
+export async function deleteNativeWorkView(id: string): Promise<boolean> {
+  return invoke<boolean>('butler_work_view_delete', { id });
+}
+
+export async function listNativeWorkDocs(): Promise<NativeWorkDocRecord[]> {
+  const res = await invoke<NativeWorkDocRecord[] | null>('butler_work_doc_list');
+  return Array.isArray(res) ? res : [];
+}
+
+export async function upsertNativeWorkDoc(input: {
+  id?: string | null;
+  projectKey?: string | null;
+  parentId?: string | null;
+  title: string;
+  content: string;
+  expectedRevision?: number | null;
+  updatedBy?: string;
+  summary?: string;
+}): Promise<NativeWorkDocRecord> {
+  return invoke<NativeWorkDocRecord>('butler_work_doc_upsert', { input });
+}
+
+export async function deleteNativeWorkDoc(id: string): Promise<boolean> {
+  return invoke<boolean>('butler_work_doc_delete', { id });
+}
+
+export async function listNativeWorkDocRevisions(docId: string): Promise<NativeWorkDocRevisionRecord[]> {
+  const res = await invoke<NativeWorkDocRevisionRecord[] | null>('butler_work_doc_revisions_list', { docId });
+  return Array.isArray(res) ? res : [];
+}
+
+export async function rollbackNativeWorkDoc(
+  docId: string,
+  targetRevision: number,
+  updatedBy?: string,
+): Promise<NativeWorkDocRecord> {
+  return invoke<NativeWorkDocRecord>('butler_work_doc_rollback', {
+    docId,
+    targetRevision,
+    updatedBy: updatedBy ?? null,
+  });
+}
+
+export interface NativeBotWebhookDeliveryRecord {
+  id: string;
+  webhookId: string;
+  accountScope: string;
+  receivedAt: number;
+  statusCode: number;
+  rejectReason: string | null;
+  matchedFields: string[];
+  payloadPreview: string;
+  enqueuedTaskId: string | null;
+  replayedFromId?: string | null;
+}
+
+export async function listNativeBotWebhookDeliveries(
+  accountScope: string,
+  webhookId?: string | null,
+): Promise<NativeBotWebhookDeliveryRecord[]> {
+  const res = await invoke<NativeBotWebhookDeliveryRecord[] | null>(
+    'butler_bot_webhook_deliveries_list',
+    { accountScope, webhookId: webhookId ?? null },
+  );
+  return Array.isArray(res) ? res : [];
+}
+
+export async function replayNativeBotWebhookDelivery(
+  accountScope: string,
+  deliveryId: string,
+): Promise<NativeBotWebhookDeliveryRecord> {
+  return invoke<NativeBotWebhookDeliveryRecord>('butler_bot_webhook_delivery_replay', {
+    accountScope,
+    deliveryId,
+  });
+}
+
+export async function addNativeWorkComment(
+  input: AddNativeWorkCommentInput,
+): Promise<NativeWorkCommentRecord> {
+  return invoke<NativeWorkCommentRecord>('butler_work_comment_add', { input });
+}
+
+export async function answerNativeWorkComment(
+  input: AnswerNativeWorkCommentInput,
+): Promise<NativeWorkCommentRecord> {
+  return invoke<NativeWorkCommentRecord>('butler_work_comment_answer', { input });
 }
 
 export async function updateNativeWorkCard(
@@ -575,6 +1201,7 @@ export async function prepareNativeWorktree(input: {
   branchName: string;
   baseRef?: string | null;
   slug?: string | null;
+  isolatedGitMetadata?: boolean | null;
 }): Promise<NativeManagedWorktreeInfo> {
   return invoke<NativeManagedWorktreeInfo>('butler_worktree_prepare', { input });
 }

@@ -261,15 +261,23 @@ test('a microphone permission grant or synthesis arriving after a switch is disc
   expect(requests.filter((call: any) => call.command === 'local_voice_cancel').map((call: any) => call.args.requestId)).toEqual([synthesis.args.requestId]);
 });
 
-test('browser-only use advertises unavailable without microphone or native calls', async ({ page }) => {
-  await bootAuthenticated(page); await mountVoice(page);
-  await page.evaluate(async () => {
-    delete (window as any).__TAURI_INTERNALS__;
-    (window as any).__selectVoice('browser-target');
+for (const kind of ['butler', 'acp'] as const) {
+  test(`browser-only ${kind} shows desktop guidance without microphone or native calls`, async ({ page }) => {
+    await bootAuthenticated(page); await mountVoice(page, kind);
+    await page.evaluate(() => {
+      delete (window as any).__TAURI_INTERNALS__;
+      (window as any).__selectVoice('voice-b');
+    });
+    const host = page.locator('#voice-under-test');
+    if (kind === 'butler') {
+      await expect(host.getByRole('heading', { name: '在桌面端向管家交代事情' })).toBeVisible();
+      await expect(host.locator('.work-first-composer-voice')).toBeHidden();
+    } else {
+      await expect(host.getByText('本地语音仅支持桌面客户端', { exact: true })).toBeVisible();
+    }
+    expect(await page.evaluate(() => ({ calls: (window as any).__voiceCalls, microphones: (window as any).__voiceMicrophones }))).toEqual({ calls: [], microphones: 0 });
   });
-  await expect(page.getByText('本地语音仅支持桌面客户端', { exact: true })).toBeVisible();
-  expect(await page.evaluate(() => ({ calls: (window as any).__voiceCalls, microphones: (window as any).__voiceMicrophones }))).toEqual({ calls: [], microphones: 0 });
-});
+}
 
 test('missing local language components leaves text work available and can be checked again', async ({ page }) => {
   await bootAuthenticated(page); await mountVoice(page);

@@ -10,6 +10,7 @@ import {
 } from '../agent/ketchupActions';
 import { useAllFollowupRecords } from '../agent/messageFollowupRecords';
 import { buildChangesSinceAwayDigest, extractDecisionQuickOptions } from '../agent/workDelegationContinuity';
+import rocketFlight from '../assets/rocket-flight.svg';
 import { useT, type MessageKey, type TranslateFn } from '../i18n';
 import PartnerChooser from './PartnerChooser';
 import PartnerAvatar from './PartnerAvatar';
@@ -896,7 +897,9 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
     : lastLookAt !== undefined && nextSlot !== undefined ? t('agent.ketchup.statusLastNext', { last: formatClockTime(lastLookAt, snapshotNow, t), next: formatClockTime(nextSlot, snapshotNow, t) })
     : lastLookAt !== undefined ? t('agent.ketchup.statusLastOnly', { last: formatClockTime(lastLookAt, snapshotNow, t) })
     : '';
-  const heroHeadline = feed.decisions.length === 0 && lastCheckFailed && !isLooking
+  const showCheckFailure = lastCheckFailed && !isLooking;
+  const incomplete = feed.decisions.length === 0 && showCheckFailure;
+  const heroHeadline = incomplete
     ? t('agent.ketchup.incomplete')
     : feed.decisions.length === 0
     ? (feed.running.length > 0 ? t('agent.ketchup.heroClearWithRunning', { running: feed.running.length }) : t('agent.ketchup.heroClear'))
@@ -912,17 +915,17 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
 
   return (
     <section data-testid="ketchup-home-surface" aria-label={t('agent.ketchup.regionAria')} className={`launch-home @container/brief flex h-full min-h-0 flex-1 flex-col bg-surface-3 text-ink ${empty ? 'overflow-y-auto' : 'overflow-hidden'}`}>
-      <header className="launch-header sticky top-0 z-10 flex h-[46px] shrink-0 items-center justify-between gap-2 px-4 max-lg:pl-14 max-sm:pr-2">
+      <header className="launch-header sticky top-0 z-10 flex h-[46px] shrink-0 items-center justify-between gap-2 border-b border-line bg-surface-4 px-4 max-lg:pl-14 max-sm:pr-2 lg:h-[60px] lg:px-6">
         <div className="flex min-w-0 items-center gap-2.5">
           {sidebarCollapsed ? (
             <button type="button" onClick={toggleSidebar} title={t('butler.sidebar.expandTitle')} aria-label={t('butler.sidebar.expandAria')} className="hidden size-8 shrink-0 items-center justify-center rounded-lg text-ink-2 transition-colors hover:bg-fill-hover hover:text-ink lg:flex">
               <PanelLeft size={16} aria-hidden="true" />
             </button>
           ) : null}
-          <span className="truncate text-sm font-medium">{t(empty ? 'agent.ketchup.launch.new' : 'agent.ketchup.topTitle')}</span>
-          {(!empty || isLooking || lastCheckFailed) && <span role="status" title={status} className="truncate text-xs text-ink-3">{status}</span>}
+          <span className="truncate text-sm font-semibold lg:text-base">{t(empty ? 'agent.ketchup.launch.new' : 'agent.ketchup.topTitle')}</span>
+          {(!empty || isLooking || lastCheckFailed) && <span role="status" title={status} className={`truncate text-xs ${showCheckFailure ? 'text-warning' : 'text-ink-3'}`}>{status}</span>}
         </div>
-        <div className="launch-actions flex shrink-0 items-center gap-1">
+        <div className="launch-actions flex shrink-0 items-center gap-1 lg:gap-2">
           <PartnerChooser scope={normalizedScope} />
           <button type="button" data-testid="ketchup-look-now-btn" title={[t('agent.ketchup.lookNowBtn'), status].filter(Boolean).join(' · ')} aria-busy={isLooking} disabled={isLooking} onClick={() => void handleLookNow()} className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-ink-2 transition-colors hover:bg-fill-hover hover:text-ink disabled:opacity-60">
             <RefreshCw size={16} className={isLooking ? 'animate-spin motion-reduce:animate-none' : undefined} aria-hidden="true" />
@@ -942,11 +945,14 @@ export function KetchupHomeSurface({ accountScope }: KetchupHomeSurfaceProps) {
       <div className={`px-4 @min-[680px]/brief:px-7 ${empty ? 'launch-heading mt-auto shrink-0 text-center' : 'min-h-0 flex-1 overflow-y-auto py-7'}`}>
         <div className="mx-auto flex w-full max-w-[760px] flex-col gap-5">
           {empty ? (
-            <h1>{t('agent.ketchup.launch.title')}</h1>
+            <h1>
+              {!showCheckFailure && <img src={rocketFlight} alt="" width={192} height={120} className="mx-auto mb-4 [@media(max-height:640px)]:hidden" />}
+              {t('agent.ketchup.launch.title')}
+            </h1>
           ) : (
             <div>
-              <h1 className="text-xl font-semibold tracking-tight text-balance @min-[480px]/brief:text-2xl">{heroHeadline}</h1>
-              {status && <p role="status" className="mt-1 text-xs text-ink-2 @min-[420px]/brief:hidden">{status}</p>}
+              <h1 className={`text-xl font-semibold tracking-tight text-balance @min-[480px]/brief:text-2xl ${incomplete ? 'text-warning' : ''}`}>{heroHeadline}</h1>
+              {status && <p role="status" className={`mt-1 text-xs @min-[420px]/brief:hidden ${showCheckFailure ? 'text-warning' : 'text-ink-2'}`}>{status}</p>}
             </div>
           )}
 

@@ -42,6 +42,7 @@ import HarnessWebhookSection from './HarnessWebhookSection';
 
 export interface HarnessSurfaceProps {
   accountScope?: string;
+  embedded?: boolean;
 }
 
 const DEFAULT_LOCAL_SCOPE = 'local-user@local';
@@ -81,7 +82,7 @@ function tierBadgeTone(code: BotTrustBadgeCode): string {
   }
 }
 
-export function HarnessSurface({ accountScope }: HarnessSurfaceProps) {
+export function HarnessSurface({ accountScope, embedded = false }: HarnessSurfaceProps) {
   const t = useT();
   const fallbackScope = useAuth(() => resolveButlerAccountScope());
   const normalizedScope = (accountScope ?? fallbackScope).trim() || DEFAULT_LOCAL_SCOPE;
@@ -329,6 +330,7 @@ export function HarnessSurface({ accountScope }: HarnessSurfaceProps) {
       aria-label={t('agent.harness.regionAria')}
       className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-surface-2"
     >
+      {!embedded && (
       <header className="flex h-[52px] min-h-[52px] shrink-0 items-center justify-between gap-3 border-b border-line bg-surface-3/80 px-4 sm:px-6">
         <div className="flex min-w-0 items-center gap-2.5">
           {butlerSidebarCollapsed ? (
@@ -367,10 +369,33 @@ export function HarnessSurface({ accountScope }: HarnessSurfaceProps) {
           <span>{daemonEnabled ? t('agent.harness.daemonOn') : t('agent.harness.daemonOff')}</span>
         </button>
       </header>
+      )}
 
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-7 sm:py-6">
         <div className="mx-auto flex w-full max-w-4xl flex-col gap-5">
-          <p className="text-xs leading-5 text-ink-3">{t('agent.harness.subline')}</p>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-xs leading-5 text-ink-3">{t('agent.harness.subline')}</p>
+            {embedded && (
+              <button
+                type="button"
+                disabled={togglingDaemon}
+                aria-pressed={daemonEnabled}
+                onClick={() => void handleToggleDaemon()}
+                className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition disabled:opacity-50 ${
+                  daemonEnabled
+                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300'
+                    : 'border-line bg-surface-4 text-ink-2 hover:bg-fill-hover hover:text-ink'
+                }`}
+              >
+                {togglingDaemon ? (
+                  <Loader2 size={12} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                ) : (
+                  <Power size={12} aria-hidden="true" />
+                )}
+                <span>{daemonEnabled ? t('agent.harness.daemonOn') : t('agent.harness.daemonOff')}</span>
+              </button>
+            )}
+          </div>
 
           {/* 5-Layer Inverse Trust Pyramid */}
           <div className="rounded-xl border border-line bg-surface-3 p-4 sm:p-5">
@@ -594,11 +619,13 @@ export function HarnessSurface({ accountScope }: HarnessSurfaceProps) {
             botName={effectiveBotDisplayName}
           />
 
-          <HarnessWebhookSection
-            accountScope={normalizedScope}
-            botId={effectiveBotId}
-            botName={effectiveBotDisplayName}
-          />
+          {!embedded && (
+            <HarnessWebhookSection
+              accountScope={normalizedScope}
+              botId={effectiveBotId}
+              botName={effectiveBotDisplayName}
+            />
+          )}
 
           {/* Team Trust Ladder (L1-L4) Grid */}
           <div className="rounded-xl border border-line bg-surface-3 p-4 sm:p-5">

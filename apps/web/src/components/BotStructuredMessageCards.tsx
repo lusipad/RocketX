@@ -57,9 +57,12 @@ import {
   type VetoReasonTag,
 } from '../lib/ketchupFeed';
 import { setButlerBotSecret, type BotSecretMetadata } from '../platform/desktopCommands';
+import { extractIntelligentUiFromMessage } from '../lib/intelligentUi';
 import { useBotTrust } from '../stores/botTrust';
 import { resolveButlerAccountScope } from '../stores/butlerMemory';
 import { toast } from '../stores/toast';
+import IntelligentUiView from './IntelligentUiView';
+import IntelligentWidgetFrame from './IntelligentWidgetFrame';
 
 export type BotCardSendReplyFn = (replyText: string) => boolean | void;
 
@@ -1513,6 +1516,9 @@ export function BotAssistantMessageBody({
   onSendReply,
   onDraftReply,
 }: BotAssistantMessageBodyProps) {
+  const ctx = useContext(BotCardReplyContext);
+  const resolvedSendReply = onSendReply ?? ctx.onSendReply;
+
   const extracted = useMemo(
     () =>
       preExtracted !== undefined
@@ -1523,22 +1529,54 @@ export function BotAssistantMessageBody({
     [preExtracted, streaming, text],
   );
 
-  const hasStructuredCards = Boolean(
-    extracted && (extracted.cards.length > 0 || extracted.rejectedSecretCount > 0),
+  const rawProseAfterCards = extracted ? extracted.proseText : text;
+
+  const intelligent = useMemo(
+    () =>
+      streaming || !rawProseAfterCards.includes('```')
+        ? null
+        : extractIntelligentUiFromMessage(rawProseAfterCards, { allowWidgets: true }),
+    [streaming, rawProseAfterCards],
   );
-  const proseText = hasStructuredCards
-    ? extracted!.proseText
-    : extracted && extracted.proseText.trim()
-      ? extracted.proseText
-      : text;
+
+  const totalRejectedSecrets =
+    (extracted?.rejectedSecretCount ?? 0) + (intelligent?.rejectedSecretCount ?? 0);
+  const hasStructuredCards = Boolean(
+    (extracted && extracted.cards.length > 0) || totalRejectedSecrets > 0,
+  );
+  const hasIntelligentUi = Boolean(
+    intelligent && (intelligent.uiSpecs.length > 0 || intelligent.widgets.length > 0),
+  );
+  const proseText = intelligent
+    ? intelligent.proseText
+    : hasStructuredCards
+      ? extracted!.proseText
+      : extracted && extracted.proseText.trim()
+        ? extracted.proseText
+        : text;
 
   return (
     <>
-      {!hasStructuredCards || proseText.trim() ? renderProse(proseText) : null}
+      {(!hasStructuredCards && !hasIntelligentUi) || proseText.trim() ? renderProse(proseText) : null}
+      {intelligent?.uiSpecs.map((spec, idx) => (
+        <IntelligentUiView
+          key={`iui:${spec.id}:${idx}`}
+          spec={spec}
+          surface="butler"
+          onSendReply={resolvedSendReply}
+        />
+      ))}
+      {intelligent?.widgets.map((widget, idx) => (
+        <IntelligentWidgetFrame
+          key={`iwidget:${widget.id}:${idx}`}
+          widget={widget}
+          onSendReply={resolvedSendReply}
+        />
+      ))}
       {hasStructuredCards ? (
         <BotStructuredMessageCards
-          cards={extracted!.cards}
-          rejectedSecretCount={extracted!.rejectedSecretCount}
+          cards={extracted?.cards ?? []}
+          rejectedSecretCount={totalRejectedSecrets}
           accountScope={accountScope}
           botId={botId}
           onSendReply={onSendReply}

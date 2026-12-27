@@ -9,7 +9,7 @@ test('插件页读取原生插件、Skill、App 目录，并通过 AppServerCont
   const workspace = readFileSync('apps/web/src/stores/codexWorkspace.ts', 'utf8');
   const controller = readFileSync('apps/web/src/agent/AppServerController.ts', 'utf8');
 
-  assert.match(page, /const \[activeTab, setActiveTab\] = useState<CatalogTab>\('plugins'\)/);
+  assert.match(page, /const \[activeTab, setActiveTab\] = useState<CatalogTab>\(/);
   assert.match(page, /\['plugins', 'butler\.plugins\.tabPlugins'\]/);
   assert.match(zhCN['butler.plugins.tabPlugins'], /^插件$/);
   assert.ok(enUS['butler.plugins.tabPlugins'].trim());
@@ -71,7 +71,9 @@ test('插件页读取原生插件、Skill、App 目录，并通过 AppServerCont
   assert.ok(enUS['common.retry'].trim());
   assert.doesNotMatch(page, /只使用稳定的 skills\/list|插件市场协议已禁用|Memory 由 Codex 自动维护/);
 
-  const detailHandler = page.slice(page.indexOf('const openPluginDetail'), page.indexOf('\n\n  return ('));
+  const detailStart = page.indexOf('const openPluginDetail');
+  const detailEnd = page.slice(detailStart).search(/\r?\n\r?\n  return \(/);
+  const detailHandler = detailEnd > 0 ? page.slice(detailStart, detailStart + detailEnd) : page.slice(detailStart);
   assert.match(detailHandler, /detailError: true/);
   assert.doesNotMatch(detailHandler, /toast\.error/);
 

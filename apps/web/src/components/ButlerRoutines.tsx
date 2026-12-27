@@ -14,7 +14,10 @@ import {
   Pencil,
   Play,
   Plus,
+  RotateCcw,
   Search,
+  SkipForward,
+  Square,
   Trash2,
   X,
 } from 'lucide-react';
@@ -109,12 +112,15 @@ export default function ButlerRoutines() {
   const syncNative = useRoutines((state) => state.syncNative);
   const deleteNative = useRoutines((state) => state.deleteNative);
   const runScheduledRoutine = useRoutines((state) => state.runNow);
+  const abortRoutineRun = useRoutines((state) => state.abortRun);
+  const rollbackContract = useRoutines((state) => state.rollbackContract);
   const dryRunRoutine = useRoutines((state) => state.dryRunRoutine);
   const markRunRead = useRoutines((state) => state.markRunRead);
   const archiveRuns = useRoutines((state) => state.archiveRuns);
   const removeRoutine = useRoutines((state) => state.removeRoutine);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detailMode, setDetailMode] = useState<DetailMode>('details');
+  const [showSkippedRuns, setShowSkippedRuns] = useState(false);
   const [draft, setDraft] = useState<Partial<Routine> | undefined>();
   const [createMenuOpen, setCreateMenuOpen] = useState(false);
   const [actionMenuOpen, setActionMenuOpen] = useState(false);
@@ -404,6 +410,19 @@ export default function ButlerRoutines() {
                   >
                     <Bell size={16} aria-hidden="true" />
                   </button>
+                  {runningIds.includes(selected.id) ? (
+                    <button
+                      type="button"
+                      aria-label={`停止 ${selected.name}`}
+                      title="停止本次运行"
+                      onClick={() => {
+                        abortRoutineRun(selected.id);
+                        toast.info(`已发送停止指令：${selected.name}`);
+                      }}
+                    >
+                      <Square size={15} className="text-danger" />
+                    </button>
+                  ) : null}
                   <button type="button" aria-label={t('butler.routines.runNowAria', { name: selected.name })} disabled={runningIds.includes(selected.id)} onClick={() => void runNow(selected)}>
                     {runningIds.includes(selected.id) ? <Loader2 size={18} className="animate-spin" /> : <CirclePlay size={18} />}
                   </button>
@@ -411,30 +430,58 @@ export default function ButlerRoutines() {
                 </div>
               </header>
               <h2>{selected.name}</h2>
+              {selected.pausedByFailures ? (
+                <div className="mx-4 mb-2 flex items-center justify-between gap-2 rounded-lg border border-warning/35 bg-warning/10 px-3 py-2 text-xs text-warning">
+                  <span className="truncate">
+                    连续失败 {selected.consecutiveFailures ?? 3} 次已自动熔断暂停
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEnabled(selected.id, true);
+                      toast.info(`已重置失败计数并恢复启用：${selected.name}`);
+                    }}
+                    className="shrink-0 rounded bg-warning/20 px-2 py-0.5 font-medium text-ink hover:bg-warning/30"
+                  >
+                    恢复启用
+                  </button>
+                </div>
+              ) : null}
               <nav aria-label={t('butler.routines.detailTabsAria')}>
                 <button type="button" aria-current={detailMode === 'details' ? 'page' : undefined} onClick={() => setDetailMode('details')}>{t('butler.routines.tabDetails')}</button>
                 <button type="button" aria-current={detailMode === 'history' ? 'page' : undefined} onClick={() => setDetailMode('history')}>{t('butler.routines.tabHistory')}</button>
               </nav>
 
-              {detailMode === 'history' ? (
+              {detailMode === 'history' ? (() => {
+                const unarchived = selected.runs.filter((run) => !run.archived);
+                const skippedCount = unarchived.filter((run) => run.status === 'skipped').length;
+                const displayedRuns = showSkippedRuns || skippedCount === unarchived.length
+                  ? unarchived
+                  : unarchived.filter((run) => run.status !== 'skipped');
+                return (
                 <section aria-label={t('butler.routines.runHistoryAria')} className="butler-scheduled-run-history">
                   <header>
-                    <span>{tp(selected.runs.filter((run) => !run.archived).length, 'butler.routines.runCountOne', 'butler.routines.runCountOther')}</span>
+                    <span>{tp(unarchived.length, 'butler.routines.runCountOne', 'butler.routines.runCountOther')}</span>
                     <div>
+                      {skippedCount > 0 && skippedCount < unarchived.length && (
+                        <button type="button" onClick={() => setShowSkippedRuns((v) => !v)}>
+                          {showSkippedRuns ? '折叠跳过' : `显示跳过 (${skippedCount})`}
+                        </button>
+                      )}
                       <button type="button" disabled={!unreadRuns.some((run) => run.routineId === selected.id)} onClick={() => selected.runs.forEach((run) => markRunRead(selected.id, run.id, true))}>
                         <Check size={14} />{t('butler.routines.markAllRead')}
                       </button>
                       <button type="button" onClick={() => archiveRuns(selected.id)}>{t('butler.history.archive')}</button>
                     </div>
                   </header>
-                  {selected.runs.filter((run) => !run.archived).length === 0 ? (
+                  {displayedRuns.length === 0 ? (
                     <div className="butler-scheduled-history-empty"><History size={22} /><span>{t('butler.routines.emptyHistory')}</span></div>
-                  ) : selected.runs.filter((run) => !run.archived).map((run) => (
+                  ) : displayedRuns.map((run) => (
                     <details key={run.id} onToggle={(event) => { if (event.currentTarget.open) markRunRead(selected.id, run.id, true); }}>
                       <summary>
-                        {run.status === 'ok' ? <CheckCircle2 size={14} /> : <AlertCircle size={14} />}
+                        {run.status === 'skipped' ? <SkipForward size={14} className="text-ink-3" /> : run.status === 'ok' ? <CheckCircle2 size={14} /> : <AlertCircle size={14} />}
                         <strong>{selected.name}</strong>
-                        <small>{projectName(selected.workspaceRoot, t)}</small>
+                        <small>{run.status === 'skipped' ? '已跳过 · 0 Token' : projectName(selected.workspaceRoot, t)}</small>
                         {run.triggerReason ? (
                           <span className="rounded-full bg-fill-1 px-2 py-0.5 text-2xs text-ink-2">
                             {t(`butler.routines.triggerReason.${run.triggerReason}` as MessageKey)}
@@ -447,7 +494,8 @@ export default function ButlerRoutines() {
                     </details>
                   ))}
                 </section>
-              ) : (
+                );
+              })() : (
                 <div className="butler-scheduled-detail-content">
                   <section className="butler-scheduled-prompt"><p>{selected.prompt || (selected.skillName ? t('butler.routines.skillPromptFallback', { skillName: selected.skillName }) : t('butler.routines.noPromptFallback'))}</p></section>
                   <h3>{t('butler.routines.tabDetails')}</h3>
@@ -459,6 +507,39 @@ export default function ButlerRoutines() {
                   </dl>
                   <h3>{t('butler.routines.frequencyHeading')}</h3>
                   <dl><div><dt>{t('butler.routines.fieldRepeat')}</dt><dd>{scheduleLabel(selected, t)}</dd></div><div><dt>{t('butler.routines.fieldNotification')}</dt><dd>{selected.notificationPolicy === 'failed_runs_only' ? t('butler.routines.notifyFailedOnly') : selected.notificationPolicy === 'important_updates' ? t('butler.routines.notifyImportant') : selected.notificationPolicy === 'silent' ? t('butler.routines.notifySilent') : selected.notificationPolicy === 'digest_only' ? t('butler.routines.notifyDigestOnly') : t('butler.routines.notifyAllRuns')}{selected.quietHours ? ` (${selected.quietHours.start}–${selected.quietHours.end})` : ''}</dd></div></dl>
+                  {selected.versions && selected.versions.length > 0 ? (
+                    <section className="mt-4 space-y-1.5 border-t border-line-soft pt-3">
+                      <h3 className="text-xs font-semibold text-ink">版本历史（当前 v{selected.contractVersion ?? selected.versions.at(-1)?.version ?? 1}）</h3>
+                      <div className="space-y-1">
+                        {[...selected.versions].reverse().slice(0, 6).map((ver) => {
+                          const isCurrent = ver.version === (selected.contractVersion ?? selected.versions?.at(-1)?.version);
+                          return (
+                            <div key={ver.version} className="flex items-center justify-between gap-2 rounded-md px-2 py-1 text-xs hover:bg-fill-hover">
+                              <div className="min-w-0 truncate text-ink-2">
+                                <span className="font-mono font-medium text-ink">v{ver.version}</span>
+                                <span className="mx-1.5 text-ink-3">{ver.reason}</span>
+                                <span className="text-ink-4">{runTime(ver.at, locale)}</span>
+                              </div>
+                              {isCurrent ? (
+                                <span className="shrink-0 text-ink-4">当前</span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    rollbackContract(selected.id, ver.version);
+                                    toast.info(`已回滚至版本 v${ver.version}`);
+                                  }}
+                                  className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-primary hover:bg-primary/10"
+                                >
+                                  <RotateCcw size={11} />回滚
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </section>
+                  ) : null}
                   <p className="butler-scheduled-file-note">{t('butler.routines.nativeFileNote')}</p>
                 </div>
               )}

@@ -1767,8 +1767,8 @@ test('butlerWorkspace and useUI default to ketchup and expose explicit view open
     assert.equal(useUI.getState().selectedHostedSessionKey, 'hosted-sess-9');
 
     useUI.getState().openButlerHarness();
-    assert.equal(useUI.getState().module, 'butler-view');
-    assert.equal(useUI.getState().butlerView, 'harness');
+    assert.equal(useUI.getState().module, 'autopilots');
+    assert.equal(useUI.getState().autopilotsTab, 'guardrails');
     assert.equal(useUI.getState().selectedHostedSessionKey, null);
 
     useUI.getState().openButlerKetchup();

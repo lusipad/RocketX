@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { bootAuthenticated } from './support/rocket-chat-mock';
+import { bootAuthenticated, openButlerKanbanFromNav } from './support/rocket-chat-mock';
 
 test('一级「工作」入口一键直达：默认紧凑列表、简短一两句概括、行内直接改状态与主动巡检一键处理', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 820 });
@@ -107,11 +107,8 @@ test('一级「工作」入口一键直达：默认紧凑列表、简短一两�
     });
   });
 
-  // 1. 验证左侧主导航一级「工作」入口与角标，只需点 1 下直达工作面板！
-  const nav = page.getByRole('navigation', { name: 'RocketX 主导航' });
-  const workNavBtn = nav.getByRole('button', { name: /^工作(\s|$)/ });
-  await expect(workNavBtn).toBeVisible();
-  await workNavBtn.click();
+  // 1. 验证工作面板进入经典工作看板列表视图
+  await openButlerKanbanFromNav(page);
 
   const boardRegion = page.getByRole('region', { name: '工作看板' });
   await expect(boardRegion).toBeVisible();

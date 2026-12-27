@@ -26,7 +26,8 @@ async function mountPi(page: Page, status: 'connecting' | 'unavailable', configu
     } });
     useUI.setState({ aiRuntimeProvider: 'pi', butlerSidebarCollapsed: true });
     useCodexWorkspace.setState({
-      scope: 'pi-recovery-test', workspaceRoot: 'D:/pi-recovery-test', workspaceRoots: ['D:/pi-recovery-test'],
+      scope: 'pi-recovery-test', defaultWorkspaceRoot: 'D:/pi-recovery-test',
+      workspaceRoot: 'D:/pi-recovery-test', workspaceRoots: ['D:/pi-recovery-test'],
       activeThreadId: undefined, status, error: 'Pi 模型目录加载失败：本地进程已退出',
       threads: [], messages: [], events: [], models: [], pendingRequests: [], queuedMessages: [], streamingText: '',
       hydrate: () => {},

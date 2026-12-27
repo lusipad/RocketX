@@ -83,12 +83,13 @@ export interface RcMessageAttachment {
   fields?: RcMessageAttachmentField[];
   collapsed?: boolean;
   /**
-   * RocketX 原生功能的扩展载荷：投票（poll）/ 看板·值班表事件（ev）。
+   * RocketX 原生功能的扩展载荷：投票（poll）/ 看板·值班表事件（ev）/ Intelligent UI（ui）。
    * `sendMessageRaw` 能完整写入并读回；**`chat.update` 会整条拒收**（服务端
    * 对附件做严格 schema 校验），修改这类状态请用表情回应或追加事件消息。
    */
   poll?: unknown;
   ev?: unknown;
+  ui?: unknown;
 }
 
 export interface RcMessageMention {

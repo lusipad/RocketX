@@ -12,6 +12,22 @@ import type { ServerRequestContext } from './protocol';
 import type { Turn } from './protocol/generated/v2/Turn';
 import { runExistingThreadAutomation, useCodexWorkspace } from '../stores/codexWorkspace';
 
+export interface CodexAutomationUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+}
+
+export interface CodexAutomationStreamEvent {
+  eventType: 'status' | 'thinking' | 'tool_call' | 'tool_result' | 'assistant_delta' | 'usage' | 'error';
+  toolName?: string;
+  title?: string;
+  inputJson?: string;
+  outputText?: string;
+  usage?: CodexAutomationUsage;
+}
+
 export interface CodexAutomationOptions {
   workspaceRoot: string;
   text: string;
@@ -23,6 +39,11 @@ export interface CodexAutomationOptions {
   allowedDynamicTools?: readonly string[];
   skillName?: string;
   targetThreadId?: string;
+  /** Self-contained prompt sent when resuming `targetThreadId` fails and a fresh thread is started. */
+  freshFallbackText?: string;
+  /** Idle watchdog window (ms). Defaults to 5 minutes; pass 0 to disable. */
+  idleTimeoutMs?: number;
+  onEvent?: (event: CodexAutomationStreamEvent) => void;
   signal?: AbortSignal;
   onAdmitted?: () => void;
 }
@@ -42,6 +63,75 @@ let sharedController: AppServerController | undefined;
 let sharedConnectPromise: Promise<CodexCatalog> | undefined;
 let sharedTransportFactory: AppServerControllerOptions['transportFactory'] | undefined;
 const sharedSubscribers = new Map<string, SharedTurnSubscriber>();
+const sharedActiveTurns = new Map<string, { controller: AppServerController; turnId: string }>();
+
+/**
+ * Injects a live Steer instruction directly into an active automation turn running
+ * on `sharedController`. Returns `true` if delivered, `false` if no active turn exists.
+ */
+export async function steerAutomationTurn(threadId: string, text: string): Promise<boolean> {
+  const active = sharedActiveTurns.get(threadId);
+  if (!active || !text.trim()) return false;
+  await active.controller.steerTurn(threadId, active.turnId, [{ type: 'text', text, text_elements: [] }]);
+  return true;
+}
+
+function parseUsageFromNotification(params: Record<string, unknown>): CodexAutomationUsage | null {
+  const tokenUsage = record(params.tokenUsage);
+  const raw = Object.keys(tokenUsage).length > 0 ? tokenUsage : record(params.usage);
+  const last = record(raw.last);
+  const src = Object.keys(last).length > 0 ? last : Object.keys(record(raw.total)).length > 0 ? record(raw.total) : raw;
+  const num = (k1: string, k2?: string): number => {
+    const v = src[k1] ?? (k2 ? src[k2] : undefined);
+    return typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.round(v)) : 0;
+  };
+  const inputTokens = num('inputTokens', 'input_tokens');
+  const outputTokens = num('outputTokens', 'output_tokens');
+  const cacheReadTokens = num('cachedInputTokens', 'cache_read_input_tokens') || num('cacheReadTokens', 'cache_read_tokens');
+  const cacheWriteTokens = num('cacheCreationInputTokens', 'cache_creation_input_tokens') || num('cacheWriteTokens', 'cache_write_tokens');
+  if (inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens === 0) return null;
+  return { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens };
+}
+
+function mapNotificationToStreamEvent(
+  method: string,
+  params: Record<string, unknown>,
+): CodexAutomationStreamEvent | null {
+  if (method === 'thread/tokenUsage/updated' || method === 'turn/usage/updated') {
+    const usage = parseUsageFromNotification(params);
+    if (!usage) return null;
+    return { eventType: 'usage', title: 'Token 用量更新', usage };
+  }
+  if (method === 'item/started' || method === 'item/completed') {
+    const item = record(params.item);
+    const itemType = String(item.type ?? '');
+    if (itemType === 'commandExecution' || itemType === 'mcpToolCall' || itemType === 'dynamicToolCall' || itemType === 'fileChange') {
+      const toolName = String(item.tool ?? item.command ?? itemType);
+      const title = method === 'item/started'
+        ? `调用 ${toolName}`
+        : `完成 ${toolName}`;
+      const outputText = typeof item.aggregatedOutput === 'string'
+        ? item.aggregatedOutput.slice(0, 600)
+        : typeof item.output === 'string'
+          ? item.output.slice(0, 600)
+          : undefined;
+      return {
+        eventType: method === 'item/started' ? 'tool_call' : 'tool_result',
+        toolName: toolName.slice(0, 80),
+        title: title.slice(0, 140),
+        ...(outputText ? { outputText } : {}),
+      };
+    }
+    if (itemType === 'reasoning') {
+      const summary = Array.isArray(item.summary) ? item.summary.map(String).join(' ') : '';
+      return {
+        eventType: 'thinking',
+        title: summary ? summary.slice(0, 140) : '模型推理中',
+      };
+    }
+  }
+  return null;
+}
 
 export function setSharedCodexAutomationTransportFactoryForTests(
   factory: AppServerControllerOptions['transportFactory'] | undefined,
@@ -196,7 +286,9 @@ function buildUnattendedServerRequestHandler(permissionPreset?: CodexPermissionP
 }
 
 /** 已安排任务与手动任务共享同一 App Server 协议；无人值守时不代答用户输入。 */
-export async function runCodexAutomation(options: CodexAutomationOptions): Promise<{ text: string; threadId: string }> {
+export async function runCodexAutomation(
+  options: CodexAutomationOptions,
+): Promise<{ text: string; threadId: string; usage?: CodexAutomationUsage; sessionReset?: boolean }> {
   const workspaceRoot = options.workspaceRoot.trim();
   const text = options.text.trim();
   if (!workspaceRoot) throw new Error(t('agent.codexAutomation.noWorkspace'));
@@ -226,12 +318,46 @@ export async function runCodexAutomation(options: CodexAutomationOptions): Promi
 
   let threadId = '';
   let turnId = '';
+  let latestUsage: CodexAutomationUsage | undefined;
+  let sessionReset = false;
   let complete: ((turn: Record<string, unknown>) => void) | undefined;
   let fail: ((error: Error) => void) | undefined;
   const completed = new Promise<Record<string, unknown>>((resolve, reject) => {
     complete = resolve;
     fail = reject;
   });
+
+  const idleTimeoutMs = options.idleTimeoutMs ?? 5 * 60_000;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearIdleWatchdog = () => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+  };
+  const armIdleWatchdog = (onTimeout: () => void) => {
+    clearIdleWatchdog();
+    if (idleTimeoutMs <= 0) return;
+    idleTimer = setTimeout(() => {
+      onTimeout();
+      fail?.(new Error(`执行空闲超时（>${Math.round(idleTimeoutMs / 1000)}s 无进展），已自动中止`));
+    }, idleTimeoutMs);
+  };
+
+  const forwardNotification = (method: string, params: Record<string, unknown>, onTimeout: () => void) => {
+    armIdleWatchdog(onTimeout);
+    const ev = mapNotificationToStreamEvent(method, params);
+    if (ev) {
+      if (ev.usage) latestUsage = ev.usage;
+      options.onEvent?.(ev);
+    }
+    if (method === 'turn/completed') {
+      const turn = record(params.turn);
+      const usage = parseUsageFromNotification(turn) ?? parseUsageFromNotification(params);
+      if (usage) latestUsage = usage;
+      complete?.(turn);
+    }
+  };
 
   const handleServerRequest = buildUnattendedServerRequestHandler(options.permissionPreset);
   const useIsolatedController =
@@ -248,13 +374,16 @@ export async function runCodexAutomation(options: CodexAutomationOptions): Promi
       onNotification: (method, value) => {
         const params = record(value);
         if (threadId && params.threadId !== threadId) return;
-        if (method === 'turn/completed') complete?.(record(params.turn));
+        forwardNotification(method, params, () => {
+          if (threadId && turnId) void controller.interruptTurn(threadId, turnId).catch(() => undefined);
+        });
       },
       onServerRequest: handleServerRequest,
       onInterrupted: (error) => fail?.(error),
     });
 
     const interrupt = (): void => {
+      clearIdleWatchdog();
       if (threadId && turnId) void controller.interruptTurn(threadId, turnId).catch(() => undefined);
       fail?.(options.signal?.reason instanceof Error ? options.signal.reason : new Error(t('agent.codexAutomation.canceled')));
     };
@@ -273,18 +402,32 @@ export async function runCodexAutomation(options: CodexAutomationOptions): Promi
         options.effort,
         options.permissionPreset,
       );
-      const thread = options.targetThreadId
-        ? await controller.resumeThread(options.targetThreadId, runtimeSelection, workspaceRoot)
-        : await controller.startThread(runtimeSelection, options.name, workspaceRoot);
+      let effectiveText = text;
+      let thread;
+      if (options.targetThreadId) {
+        try {
+          thread = await controller.resumeThread(options.targetThreadId, runtimeSelection, workspaceRoot);
+        } catch {
+          sessionReset = true;
+          effectiveText = options.freshFallbackText?.trim() || text;
+          thread = await controller.startThread(runtimeSelection, options.name, workspaceRoot);
+        }
+      } else {
+        thread = await controller.startThread(runtimeSelection, options.name, workspaceRoot);
+      }
       threadId = thread.id;
       options.onAdmitted?.();
+      armIdleWatchdog(() => {
+        if (threadId && turnId) void controller.interruptTurn(threadId, turnId).catch(() => undefined);
+      });
       turnId = await controller.startTurn(
         threadId,
-        [{ type: 'text', text, text_elements: [] }],
+        [{ type: 'text', text: effectiveText, text_elements: [] }],
         runtimeSelection,
         { workspaceRoot },
       );
       const result = await completed;
+      clearIdleWatchdog();
       const status = result.status;
       if (status === 'failed') {
         throw new Error(typeof record(result.error).message === 'string'
@@ -295,8 +438,9 @@ export async function runCodexAutomation(options: CodexAutomationOptions): Promi
       const loaded = await controller.readThread(threadId);
       const output = finalText(loaded.turns);
       if (!output) throw new Error(t('agent.codexAutomation.noOutput'));
-      return { text: output, threadId };
+      return { text: output, threadId, ...(latestUsage ? { usage: latestUsage } : {}), ...(sessionReset ? { sessionReset: true } : {}) };
     } finally {
+      clearIdleWatchdog();
       options.signal?.removeEventListener('abort', interrupt);
       await controller.stop();
     }
@@ -304,6 +448,7 @@ export async function runCodexAutomation(options: CodexAutomationOptions): Promi
 
   let activeController: AppServerController | undefined;
   const interrupt = (): void => {
+    clearIdleWatchdog();
     if (activeController && threadId && turnId) {
       void activeController.interruptTurn(threadId, turnId).catch(() => undefined);
     }
@@ -328,10 +473,21 @@ export async function runCodexAutomation(options: CodexAutomationOptions): Promi
         options.effort,
         options.permissionPreset,
       );
-      const thread = options.targetThreadId
-        ? await connected.controller.resumeThread(options.targetThreadId, runtimeSelection, workspaceRoot)
-        : await connected.controller.startThread(runtimeSelection, options.name, workspaceRoot);
-      return { controller: connected.controller, runtimeSelection, thread };
+      let effectiveText = text;
+      let thread;
+      if (options.targetThreadId) {
+        try {
+          thread = await connected.controller.resumeThread(options.targetThreadId, runtimeSelection, workspaceRoot);
+        } catch (resumeErr) {
+          if (isRecoverableControllerError(resumeErr)) throw resumeErr;
+          sessionReset = true;
+          effectiveText = options.freshFallbackText?.trim() || text;
+          thread = await connected.controller.startThread(runtimeSelection, options.name, workspaceRoot);
+        }
+      } else {
+        thread = await connected.controller.startThread(runtimeSelection, options.name, workspaceRoot);
+      }
+      return { controller: connected.controller, runtimeSelection, thread, effectiveText };
     };
 
     let prepared: Awaited<ReturnType<typeof prepareSession>>;
@@ -350,24 +506,32 @@ export async function runCodexAutomation(options: CodexAutomationOptions): Promi
 
     activeController = prepared.controller;
     threadId = prepared.thread.id;
+    const onSharedTimeout = () => {
+      if (activeController && threadId && turnId) {
+        void activeController.interruptTurn(threadId, turnId).catch(() => undefined);
+      }
+    };
     sharedSubscribers.set(threadId, {
       onNotification: (method, value) => {
         const params = record(value);
         if (params.threadId !== threadId) return;
-        if (method === 'turn/completed') complete?.(record(params.turn));
+        forwardNotification(method, params, onSharedTimeout);
       },
       onServerRequest: handleServerRequest,
       onInterrupted: (error) => fail?.(error),
     });
 
     options.onAdmitted?.();
+    armIdleWatchdog(onSharedTimeout);
     turnId = await activeController.startTurn(
       threadId,
-      [{ type: 'text', text, text_elements: [] }],
+      [{ type: 'text', text: prepared.effectiveText, text_elements: [] }],
       prepared.runtimeSelection,
       { workspaceRoot },
     );
+    sharedActiveTurns.set(threadId, { controller: activeController, turnId });
     const result = await completed;
+    clearIdleWatchdog();
     const status = result.status;
     if (status === 'failed') {
       throw new Error(typeof record(result.error).message === 'string'
@@ -378,10 +542,14 @@ export async function runCodexAutomation(options: CodexAutomationOptions): Promi
     const loaded = await activeController.readThread(threadId);
     const output = finalText(loaded.turns);
     if (!output) throw new Error(t('agent.codexAutomation.noOutput'));
-    return { text: output, threadId };
+    return { text: output, threadId, ...(latestUsage ? { usage: latestUsage } : {}), ...(sessionReset ? { sessionReset: true } : {}) };
   } finally {
+    clearIdleWatchdog();
     options.signal?.removeEventListener('abort', interrupt);
-    if (threadId) sharedSubscribers.delete(threadId);
+    if (threadId) {
+      sharedActiveTurns.delete(threadId);
+      sharedSubscribers.delete(threadId);
+    }
   }
 }
 

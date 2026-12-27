@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { bootAuthenticated } from './support/rocket-chat-mock';
+import { bootAuthenticated, openButlerFromNav, openNavModule } from './support/rocket-chat-mock';
 
 // Captured model output from synthetic cases. Replay through the real tools and stores without contacting a provider.
 const notice = {
@@ -41,8 +41,7 @@ test('模型给出的选择和待办说明在实际页面中完整显示', async
   await page.setViewportSize({ width: 1320, height: 880 });
   await page.addInitScript(() => localStorage.setItem('rocketx.butler.task-provider', 'pi'));
   const state = await bootAuthenticated(page);
-  const nav = page.getByRole('navigation', { name: 'RocketX 主导航' });
-  await nav.getByRole('button', { name: /^管家$/ }).click();
+  await openButlerFromNav(page);
   await expect(page.getByTestId('ketchup-home-surface')).toBeVisible();
   await page.evaluate(async ({ notice, draft, source }) => {
     const load = (path: string) => new Function(`return import(${JSON.stringify(path)})`)();
@@ -67,7 +66,7 @@ test('模型给出的选择和待办说明在实际页面中完整显示', async
   await expect(card).not.toContainText('task-77');
   await page.screenshot({ path: testInfo.outputPath('notice.png') });
 
-  await nav.getByRole('button', { name: /^待办/ }).click();
+  await openNavModule(page, 'todos');
   const task = page.getByText(draft.title, { exact: false }).first();
   await expect(task).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath('todo.png') });

@@ -8,6 +8,7 @@ import AppCloseSurvivalBridge from '../components/AppCloseSurvivalBridge';
 import BotWakeupBridge from '../components/BotWakeupBridge';
 import ButlerAssistantCenter from '../components/ButlerAssistantCenter';
 import ButlerConversation from '../components/ButlerConversation';
+import ChiefQuickActionBar from '../components/ChiefQuickActionBar';
 import ButlerConversationBrief, { type ConversationWorkTarget } from '../components/ButlerConversationBrief';
 import ButlerConversationHistory from '../components/ButlerConversationHistory';
 import { beginButlerNavigation } from '../components/threadNavigation';
@@ -269,8 +270,11 @@ export default function ButlerPage() {
           </ManagedSurface>
         ) : (
           <section aria-label={t('butler.page.tasksAria')} className="butler-task-surface">
-            <div className="butler-task-content">
-              <ButlerConversation embedded workBrief={workBrief} />
+            <div className="butler-task-content flex min-h-0 flex-col">
+              <ChiefQuickActionBar onTrigger={(prompt) => void useCodexWorkspace.getState().send(prompt)} />
+              <div className="min-h-0 flex-1 overflow-hidden">
+                <ButlerConversation embedded workBrief={workBrief} />
+              </div>
             </div>
           </section>
         )}

@@ -1,11 +1,13 @@
 import { expect, test } from '@playwright/test';
-import { bootAuthenticated } from './support/rocket-chat-mock';
+import { bootAuthenticated, openButlerFromNav } from './support/rocket-chat-mock';
 
 test('搭档头像、画风与名字跟随总管家，普通助手和实际配置保持独立', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1360, height: 880 });
   await page.addInitScript(() => localStorage.setItem('rocketx.butler.task-provider', 'pi'));
   const state = await bootAuthenticated(page);
-  await page.getByRole('navigation', { name: 'RocketX 主导航' }).getByRole('button', { name: /^管家$/ }).click();
+  await openButlerFromNav(page);
+  const tools = page.locator('summary').filter({ hasText: '常用工具' });
+  await tools.click();
   const roster = page.getByRole('region', { name: '我的助手列表' });
   const chief = roster.getByRole('listitem').filter({ has: page.locator('[data-portrait]') });
   await expect(chief.locator('[data-portrait="robot"]')).toBeVisible();
@@ -31,6 +33,7 @@ test('搭档头像、画风与名字跟随总管家，普通助手和实际配�
   await chooser.getByTestId('partner-option').filter({ hasText: '麦问' }).click();
   await chooser.getByRole('button', { name: '选为搭档' }).click();
   const portrait = '[data-portrait="matt"][data-portrait-style="pixel"]';
+  await tools.click();
   await expect(chief.locator(portrait)).toBeVisible();
   await expect(card.locator(portrait)).toBeVisible();
   await expect(card).toContainText('麦问');
@@ -64,21 +67,22 @@ test('搭档头像、画风与名字跟随总管家，普通助手和实际配�
     return { name, avatarEmoji, permissionMode };
   });
   expect(saved).toEqual(original);
-  const header = page.locator('.butler-conversation-header');
-  await expect(header.locator(portrait)).toBeVisible();
-  await expect(header).toContainText('麦问');
+  const welcomePortrait = page.locator('.conversation-canvas[data-web] .codex-native-landing').locator(portrait);
+  await expect(welcomePortrait).toBeVisible();
+  await expect(page.locator('#butler-composer-target')).toContainText('麦问');
   await page.screenshot({ path: testInfo.outputPath('conversation.png') });
+  await tools.click();
   await other.getByRole('button', { name: /^资料助手/ }).click();
-  await expect(header.locator(portrait)).toHaveCount(0);
+  await expect(welcomePortrait).toHaveCount(0);
   await page.evaluate(async () => {
     const { useCodexWorkspace } = await new Function('return import("/src/stores/codexWorkspace.ts")')();
     useCodexWorkspace.setState({ activeThreadId: 'pinned', threadStates: { pinned: { ownerBotId: 'bot:butler' } } });
   });
-  await expect(header.locator(portrait)).toBeVisible();
+  await expect(welcomePortrait).toBeVisible();
   await page.evaluate(async () => {
     const { useCodexWorkspace } = await new Function('return import("/src/stores/codexWorkspace.ts")')();
     useCodexWorkspace.setState({ threadStates: { pinned: { ownerBotId: 'bot:butler', backgroundWorker: true } } });
   });
-  await expect(header.locator(portrait)).toHaveCount(0);
+  await expect(welcomePortrait).toHaveCount(0);
   expect(state.pageErrors).toEqual([]);
 });

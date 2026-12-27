@@ -423,7 +423,7 @@ function formatModelLabel(id: string, t: TranslateFn, defaultName?: string): str
   return stripped;
 }
 
-export default function ButlerConversation({ embedded = false, workBrief }: { embedded?: boolean; workBrief?: React.ReactNode }) {
+export default function ButlerConversation({ embedded = false, floating = false, workBrief }: { embedded?: boolean; floating?: boolean; workBrief?: React.ReactNode }) {
   const { t, tp } = useI18n();
   const workspaceRoot = useCodexWorkspace((state) => state.workspaceRoot);
   const scope = useCodexWorkspace((state) => state.scope);
@@ -1102,9 +1102,9 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
   const handleCardReply = (replyText: string): boolean => { if (canCompose) { void submit(replyText); return true; } handleCardDraft(replyText); return false; };
 
   return (
-    <div className={`butler-conversation-layout codex-native-workspace${butlerSidebarCollapsed ? ' sidebar-collapsed' : ''}${portalOpen && (!diffOpen || splitDiffDocked) ? ' has-portal' : ''} ${embedded ? 'bg-transparent' : 'bg-surface'}`}>
-      {!butlerSidebarCollapsed ? <ButlerConversationHistory /> : null}
-      {historyOpen ? (
+    <div className={`butler-conversation-layout codex-native-workspace${floating || butlerSidebarCollapsed ? ' sidebar-collapsed' : ''}${!floating && portalOpen && (!diffOpen || splitDiffDocked) ? ' has-portal' : ''} ${embedded ? 'bg-transparent' : 'bg-surface'}`}>
+      {!floating && !butlerSidebarCollapsed ? <ButlerConversationHistory /> : null}
+      {!floating && historyOpen ? (
         <div className="butler-conversation-mobile-drawer">
           <button type="button" tabIndex={-1} aria-label={t('butler.page.closeTaskListAria')} className="butler-conversation-mobile-backdrop" onClick={closeHistory} />
           <div ref={historyPanelRef} role="dialog" aria-modal="true" aria-label={t('butler.page.taskList')} className="butler-conversation-mobile-panel">
@@ -1120,7 +1120,7 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
 
       <ButlerSplitStage
         workspaceKey={splitWorkspaceKey}
-        dockMode={splitStageActive ? 'split' : 'overlay'}
+        dockMode={!floating && splitStageActive ? 'split' : 'overlay'}
         onUndock={(activeTab) => toggleSplitDock(activeTab?.kind === 'diff' ? 'diff' : 'terminal', 'overlay')}
         onCloseSecondary={() => {
           if (splitDiffDocked) closeDiffPane();
@@ -1134,7 +1134,7 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
         }}
         primary={
       <section className="butler-conversation-pane flex-1 min-h-0" aria-label={t('butler.conversation.paneAria')}>
-        <header className="butler-conversation-header work-first-conversation-header rcx-glass-header" style={splitStageActive ? { height: 'max-content', minHeight: 52, flexWrap: 'wrap', rowGap: 6, columnGap: 8, paddingInline: 12, paddingBlock: 6 } : undefined}>
+        {!floating && <header className="butler-conversation-header work-first-conversation-header rcx-glass-header" style={splitStageActive ? { height: 'max-content', minHeight: 52, flexWrap: 'wrap', rowGap: 6, columnGap: 8, paddingInline: 12, paddingBlock: 6 } : undefined}>
           <div className="flex items-center gap-2 min-w-0">
             <button
               ref={historyButtonRef}
@@ -1306,7 +1306,7 @@ export default function ButlerConversation({ embedded = false, workBrief }: { em
               <span>{t('butler.conversation.detailsAndResults')}</span>
             </button>
           </div>
-        </header>
+        </header>}
 
         <div className="conversation-inbox">
           {workBrief}

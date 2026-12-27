@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { bootAuthenticated } from './support/rocket-chat-mock';
+import { bootAuthenticated, openButlerKanbanFromNav } from './support/rocket-chat-mock';
 
 test('工作台双视图防火墙、实体归并、只读方案草稿交付与结果待看人工确认全链路', async ({ page }) => {
   await page.setViewportSize({ width: 1360, height: 860 });
@@ -269,8 +269,8 @@ test('工作台双视图防火墙、实体归并、只读方案草稿交付与�
     await runWorkIntelligencePipeline({ force: true, accountScope: scope });
   });
 
-  // 1) 进入一级「工作」面板：默认处于纯净的「我的工作」，绝无外部未接纳单据或顶部噪音条
-  await page.getByRole('button', { name: /^工作/ }).first().click();
+  // 1) 进入工作面板：默认处于纯净的「我的工作」，绝无外部未接纳单据或顶部噪音条
+  await openButlerKanbanFromNav(page);
 
   await expect(page.getByRole('tab', { name: /我的工作/ })).toHaveAttribute('aria-selected', 'true');
   await expect(page.getByText('支持跨域令牌静默续期')).toHaveCount(0);
@@ -440,7 +440,7 @@ test('日常协作 UI 体验闭环：多选卡片引用芯片、面板原位拍�
     });
   });
 
-  await page.getByRole('button', { name: /^工作/ }).first().click();
+  await openButlerKanbanFromNav(page);
 
   // 1) 多选两张卡片 -> 底部浮出两张可移除引用芯片 -> 移除一张后点「带入对话」
   await page.getByRole('checkbox', { name: '选择工作卡：升级后通知回归核验' }).check();
@@ -464,7 +464,7 @@ test('日常协作 UI 体验闭环：多选卡片引用芯片、面板原位拍�
   await expect(ketchupHome).toContainText('本次先验桌面端还是移动端？');
 
   // 2) 回到「工作」面板打开「升级后通知回归核验」：在面板内一键点选「桌面端」消费待决问题，随后确认完成并一键存为「下次试用」！
-  await page.getByRole('button', { name: /^工作/ }).first().click();
+  await openButlerKanbanFromNav(page);
   await page.getByRole('button', { name: '升级后通知回归核验', exact: true }).click();
 
   const roomStrip = page.getByTestId('portal-room-delegation-strip');

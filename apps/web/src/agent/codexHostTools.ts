@@ -9,6 +9,7 @@ import { resolveButlerAccountScope, useButlerMemory } from '../stores/butlerMemo
 import { useButlerSkills } from '../stores/butlerSkills';
 import { useBotLookAround } from '../stores/botLookAround';
 import { useBotProfiles } from '../stores/botProfiles';
+import { useBotTrust } from '../stores/botTrust';
 import { useCodexWorkspace } from '../stores/codexWorkspace';
 import {
   containsAnySecret,
@@ -62,6 +63,9 @@ import { eventsForDate, isEventDone, useCalendar } from '../stores/calendar';
 import { permalinkOf, useChat } from '../stores/chat';
 import { useTodos } from '../stores/todos';
 import { captureWorkLedgerAccount, useWorkLedger } from '../stores/workLedger';
+import { useWorkProjects } from '../stores/workProjects';
+import { useWorkWakeups } from '../stores/workWakeups';
+import { requireWorkRunDispatchAdapter } from './workRunDispatchBridge';
 import { observeWorkArtifacts } from './workArtifacts';
 import type {
   ButlerMemoryCategory,
@@ -262,8 +266,25 @@ export const ROCKETX_DYNAMIC_TOOLS: DynamicToolSpec[] = [
       type: 'object',
       properties: {
         stage: { type: 'string', enum: ['triage', 'ready', 'in_progress', 'verifying', 'done'] },
+        projectKey: { type: 'string' },
         includeDone: { type: 'boolean' },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    type: 'function',
+    name: 'dispatch_work_card',
+    description: 'Assign a work card to an AI employee (or the chief butler) and immediately trigger a live WorkRun in the unified work timeline. Use when the user asks you to take over, delegate, or kick off a work card.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        todoId: { type: 'string', description: 'Target work card ID.' },
+        agentId: { type: 'string', description: 'Optional bot/employee ID or slug; defaults to card assignee or chief butler.' },
+        instruction: { type: 'string', description: 'Optional focused instruction for this run.' },
+        promoteToInProgress: { type: 'boolean', description: 'Move triage/ready card to in_progress before starting (default true).' },
+      },
+      required: ['todoId'],
       additionalProperties: false,
     },
   },
@@ -280,6 +301,7 @@ export const ROCKETX_DYNAMIC_TOOLS: DynamicToolSpec[] = [
         waitReason: { type: 'string' },
         nextStep: { type: 'string' },
         goal: { type: 'string' },
+        assigneeId: { type: 'string' },
         acceptance: { type: 'array', items: { type: 'string' } },
         boundaries: { type: 'array', items: { type: 'string' } },
         rework: { type: 'boolean', get description() { return t('agent.hostTools.tool.update_work_card.rework'); } },
@@ -1351,31 +1373,181 @@ export async function executeRocketxDynamicTool(params: unknown): Promise<Dynami
       const ledger = useWorkLedger.getState();
       ledger.syncWithTodos();
       const stageFilter = optionalString(args, 'stage');
+      const projectFilter = optionalString(args, 'projectKey')?.toLowerCase();
       const includeDone = optionalBoolean(args, 'includeDone') ?? false;
-      const cards = useWorkLedger.getState().cards
-        .filter((c) => (stageFilter ? c.state.stage === stageFilter : includeDone || c.state.stage !== 'done'))
-        .slice(0, LIMIT)
-        .map((c) => ({
-          todoId: c.id,
-          title: c.title,
-          goal: c.state.goal,
-          stage: c.state.stage,
-          waitState: c.state.waitState,
-          waitReason: c.state.waitReason,
-          nextStep: c.state.nextStep,
-          autonomyMode: c.state.autonomyMode,
-          requirementsVersion: c.state.requirementsVersion ?? 0,
-          contentVersion: c.state.contentVersion ?? 0,
-          acceptance: c.state.acceptance,
-          visibility: c.state.visibility,
-          adoWorkItemId: c.adoWorkItemId,
-          sessions: ledger.sessions
-            .filter((s) => s.todoId === c.id)
-            .map((s) => ({ id: s.id, runtime: s.runtime, controlMode: s.controlMode, workspaceRoot: s.workspaceRoot })),
-          validEvidences: ledger.evidences.filter((e) => e.todoId === c.id && e.passed && !e.stale).length,
-          completionGate: evaluateCardCompletionGate(c, ledger.evidences),
+      const scope = resolveButlerAccountScope();
+      const bots = useBotProfiles.getState().bots;
+      const botNameById = new Map(bots.map((b) => [b.id, b.name]));
+      const allWakeups = useWorkWakeups.getState().wakeups;
+      const allProjects = useWorkProjects.getState().projects;
+      const lookState = useBotLookAround.getState();
+      const openProactiveSuggestions = (lookState.accountScope === scope ? lookState.suggestions : [])
+        .filter((s) => s.status === 'open')
+        .slice(0, 8)
+        .map((s) => ({
+          id: s.id,
+          botId: s.botId,
+          botName: botNameById.get(s.botId) ?? s.botId,
+          kind: s.kind,
+          severity: s.severity,
+          title: s.title,
+          why: s.why,
+          ask: s.ask,
+          repo: s.ref?.repo ?? null,
         }));
-      return response({ items: cards, returned: cards.length });
+      const pendingVetos = useBotTrust.getState().vetoActions
+        .filter((v) => v.status === 'pending' || v.status === 'ready_to_execute')
+        .slice(0, 8)
+        .map((v) => ({
+          id: v.id,
+          title: v.title,
+          summary: v.summary,
+          status: v.status,
+          countdown: formatVetoCountdown(v.expiresAt, Date.now()).label,
+        }));
+
+      const latestState = useWorkLedger.getState();
+      const filteredCards = latestState.cards
+        .filter((c) => (stageFilter ? c.state.stage === stageFilter : includeDone || c.state.stage !== 'done'))
+        .filter((c) => (!projectFilter || (c.state.projectKey || c.adoProject || '').toLowerCase() === projectFilter));
+
+      const cards = filteredCards
+        .slice(0, LIMIT)
+        .map((c) => {
+          const cardRuns = latestState.runs
+            .filter((r) => r.todoId === c.id)
+            .sort((a, b) => (b.startedAt || b.updatedAt) - (a.startedAt || a.updatedAt));
+          const latestRun = cardRuns[0] ?? null;
+          const cardComments = latestState.comments
+            .filter((cm) => cm.todoId === c.id)
+            .sort((a, b) => b.createdAt - a.createdAt);
+          const unansweredQuestions = cardComments
+            .filter((cm) => cm.kind === 'question' && !cm.answeredAt)
+            .map((cm) => ({ id: cm.id, authorName: cm.authorName, body: cm.body.slice(0, 240) }));
+          const latestComment = cardComments[0]
+            ? { authorName: cardComments[0].authorName, kind: cardComments[0].kind, body: cardComments[0].body.slice(0, 240), createdAt: cardComments[0].createdAt }
+            : null;
+          const pendingWakeups = allWakeups
+            .filter((w) => w.todoId === c.id && w.enabled)
+            .map((w) => ({ id: w.id, kind: w.kind, conditionJson: w.conditionJson, fireAt: w.fireAt ?? w.nextFireAt, instruction: w.instruction.slice(0, 120) }));
+
+          return {
+            todoId: c.id,
+            title: c.title,
+            goal: c.state.goal,
+            stage: c.state.stage,
+            priority: c.priority,
+            projectKey: c.state.projectKey ?? c.adoProject ?? null,
+            labels: c.state.labels ?? [],
+            assigneeType: c.state.assigneeType ?? null,
+            assigneeId: c.state.assigneeId ?? null,
+            assigneeName: c.state.assigneeId ? (botNameById.get(c.state.assigneeId) ?? c.state.assigneeId) : null,
+            parentTodoId: c.state.parentTodoId ?? null,
+            dependsOn: c.state.dependsOn ?? [],
+            waitState: c.state.waitState,
+            waitReason: c.state.waitReason,
+            nextStep: c.state.nextStep,
+            autonomyMode: c.state.autonomyMode,
+            requirementsVersion: c.state.requirementsVersion ?? 0,
+            contentVersion: c.state.contentVersion ?? 0,
+            acceptance: c.state.acceptance,
+            visibility: c.state.visibility,
+            adoWorkItemId: c.adoWorkItemId,
+            latestRun: latestRun
+              ? {
+                  id: latestRun.id,
+                  status: latestRun.status,
+                  agentName: latestRun.agentName,
+                  triggerSource: latestRun.triggerSource,
+                  summary: latestRun.summary ?? null,
+                  errorCode: latestRun.errorCode ?? null,
+                  startedAt: latestRun.startedAt ?? null,
+                  endedAt: latestRun.endedAt ?? null,
+                  tokenCount: latestRun.tokenCount ?? null,
+                }
+              : null,
+            unansweredQuestions,
+            latestComment,
+            pendingWakeups,
+            sessions: latestState.sessions
+              .filter((s) => s.todoId === c.id)
+              .map((s) => ({ id: s.id, runtime: s.runtime, controlMode: s.controlMode, workspaceRoot: s.workspaceRoot })),
+            validEvidences: latestState.evidences.filter((e) => e.todoId === c.id && e.passed && !e.stale).length,
+            completionGate: evaluateCardCompletionGate(c, latestState.evidences),
+          };
+        });
+
+      const activeRunsCount = latestState.runs.filter((r) => r.status === 'running' || r.status === 'queued' || r.status === 'verifying').length;
+      const unansweredQuestionsCount = latestState.comments.filter((cm) => cm.kind === 'question' && !cm.answeredAt).length;
+      const blockedOrWaitingCount = filteredCards.filter((c) => c.state.waitState !== 'none').length;
+      const unassignedBacklogCount = filteredCards.filter((c) => !c.state.assigneeId && (c.state.stage === 'triage' || c.state.stage === 'ready')).length;
+
+      return response({
+        items: cards,
+        returned: cards.length,
+        totalMatching: filteredCards.length,
+        summary: {
+          activeRunsCount,
+          unansweredQuestionsCount,
+          blockedOrWaitingCount,
+          unassignedBacklogCount,
+          openProactiveSuggestionsCount: openProactiveSuggestions.length,
+          pendingVetosCount: pendingVetos.length,
+        },
+        openProactiveSuggestions,
+        pendingVetos,
+        projects: allProjects.slice(0, 12).map((p) => ({
+          projectKey: p.projectKey,
+          title: p.title,
+          status: p.status,
+          localDir: p.localDir ?? null,
+        })),
+      });
+    }
+    if (tool === 'dispatch_work_card') {
+      const todoId = requiredString(args, 'todoId');
+      const ledger = useWorkLedger.getState();
+      const card = ledger.cards.find((item) => item.id === todoId);
+      if (!card) throw new Error(t('agent.hostTools.workMissing'));
+      const bots = useBotProfiles.getState().bots;
+      const requestedAgent = optionalString(args, 'agentId');
+      const resolvedBot = requestedAgent
+        ? resolveBotProfileByRef(bots, requestedAgent)
+        : (card.state.assigneeId ? resolveBotProfileByRef(bots, card.state.assigneeId) : null)
+          ?? bots.find((b) => b.id === BUILTIN_BUTLER_BOT_ID)
+          ?? bots[0];
+      const targetBotId = resolvedBot?.id ?? requestedAgent ?? BUILTIN_BUTLER_BOT_ID;
+      const targetBotName = resolvedBot?.name ?? '总管家';
+      const promoteToInProgress = optionalBoolean(args, 'promoteToInProgress') ?? true;
+      const nextStage: WorkCardStage =
+        promoteToInProgress && (card.state.stage === 'triage' || card.state.stage === 'ready')
+          ? 'in_progress'
+          : card.state.stage;
+      const updated = await ledger.updateCard(todoId, {
+        stage: nextStage,
+        ownerKind: 'ai_dispatched',
+        assigneeType: 'agent',
+        assigneeId: targetBotId,
+        waitState: 'none',
+        waitReason: null,
+      });
+      const dispatched = await requireWorkRunDispatchAdapter().dispatch({
+        card: updated,
+        agentId: targetBotId,
+        agentName: targetBotName,
+        instruction: optionalString(args, 'instruction'),
+        reason: '管家在对话中接手并派单执行',
+        initiatorName: useAuth.getState().user?.name || '总管家',
+      });
+      return response({
+        todoId: updated.id,
+        title: updated.title,
+        stage: updated.state.stage,
+        agentId: targetBotId,
+        agentName: targetBotName,
+        runId: dispatched.run.id,
+        runStatus: dispatched.status,
+      });
     }
     if (tool === 'create_work_card') {
       const assertAccount = captureWorkLedgerAccount();
@@ -1414,6 +1586,7 @@ export async function executeRocketxDynamicTool(params: unknown): Promise<Dynami
         ...(optionalString(args, 'waitReason') ? { waitReason: optionalString(args, 'waitReason')! } : {}),
         ...(optionalString(args, 'nextStep') ? { nextStep: optionalString(args, 'nextStep')! } : {}),
         ...(optionalString(args, 'goal') ? { goal: optionalString(args, 'goal')! } : {}),
+        ...(optionalString(args, 'assigneeId') ? { assigneeType: 'agent' as const, assigneeId: optionalString(args, 'assigneeId')! } : {}),
         ...(Array.isArray(args.acceptance) ? { acceptance: args.acceptance.filter((item): item is string => typeof item === 'string' && !!item.trim()) } : {}),
         ...(Array.isArray(args.boundaries) ? { boundaries: args.boundaries.filter((item): item is string => typeof item === 'string' && !!item.trim()) } : {}),
         ...(optionalBoolean(args, 'rework') ? { rework: true } : {}),

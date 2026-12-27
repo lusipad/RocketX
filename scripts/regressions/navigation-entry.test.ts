@@ -29,12 +29,12 @@ test('全局左栏保留，管家内部工作面改由 ButlerPage/History 承载
   assert.doesNotMatch(runtime, /\['codex',/);
   assert.doesNotMatch(runtime, /CodexPage/);
 
-  assert.match(navRail, /const PRIMARY_MODULE_IDS = new Set\(\['messages', 'todos', 'calendar', 'downloads'\]\);/);
+  assert.match(navRail, /const primaryOrder = \['work-panel', 'messages', 'team', 'autopilots'\];/);
   assert.doesNotMatch(navRail, /contributions: \{ label:/);
   assert.doesNotMatch(navRail, /['"]contributions['"]\s*:/);
-  assert.match(navRail, /const WORK_MODULE_IDS = new Set\(\['workbench', 'contacts'\]\);/);
-  assert.match(navRail, /const BUTLER_MODULE_IDS = new Set\(\['butler-view', 'work-panel'\]\);/);
-  assert.match(navRail, /id: 'butler',[\s\S]*ariaLabel: t\('nav\.section\.butler'\)/);
+  assert.match(navRail, /PRIMARY_SPACE_IDS/);
+  assert.match(navRail, /SECONDARY_TOOL_IDS/);
+  assert.match(navRail, /id: 'primary',[\s\S]*ariaLabel: t\('nav\.section\.primary'\)/);
   assert.equal(zhCN['nav.section.butler'], '管家');
   assert.ok(enUS['nav.section.butler'].length > 0);
   assert.doesNotMatch(navRail, /管家执行引擎|taskProvider|setButlerTaskProvider/);
@@ -78,10 +78,12 @@ test('全局左栏保留，管家内部工作面改由 ButlerPage/History 承载
   assert.doesNotMatch(conversation, /setModule\('codex'\)/);
 
   assert.deepEqual(MODULE_ORDER, [
-    'messages',
-    'workbench',
-    'butler-view',
     'work-panel',
+    'messages',
+    'team',
+    'autopilots',
+    'butler-view',
+    'workbench',
     'todos',
     'calendar',
     'downloads',

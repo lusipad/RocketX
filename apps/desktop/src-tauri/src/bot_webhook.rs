@@ -28,6 +28,8 @@ use crate::{
 };
 
 pub const BOT_WEBHOOKS_FILENAME: &str = "bot_webhooks.json";
+pub const BOT_WEBHOOK_DELIVERIES_FILENAME: &str = "bot_webhook_deliveries.json";
+const MAX_DELIVERIES_PER_WEBHOOK: usize = 30;
 const WEBHOOK_STORE_SCHEMA_VERSION: u32 = 1;
 const WEBHOOK_ROUTE_PREFIX: &str = "/automations/webhook/";
 const WEBHOOK_KEY_PREFIX: &str = "rkx_wh_";
@@ -173,6 +175,147 @@ pub struct BotWebhookProbeResult {
     pub ok: bool,
     pub probed_at: i64,
     pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BotWebhookDeliveryRecord {
+    pub id: String,
+    pub webhook_id: String,
+    pub account_scope: String,
+    pub received_at: i64,
+    pub status_code: u16,
+    pub reject_reason: Option<String>,
+    pub matched_fields: Vec<String>,
+    pub payload_preview: String,
+    pub enqueued_task_id: Option<String>,
+    #[serde(default)]
+    pub replayed_from_id: Option<String>,
+    #[serde(skip_serializing)]
+    #[serde(default)]
+    pub replay_envelope_json: Option<String>,
+}
+
+fn deliveries_file_path(base_dir: &Path) -> PathBuf {
+    base_dir.join(BOT_WEBHOOK_DELIVERIES_FILENAME)
+}
+
+fn read_deliveries_locked(base_dir: &Path) -> Vec<BotWebhookDeliveryRecord> {
+    let path = deliveries_file_path(base_dir);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<BotWebhookDeliveryRecord>>(&raw).unwrap_or_default()
+}
+
+fn write_deliveries_locked(base_dir: &Path, items: &[BotWebhookDeliveryRecord]) {
+    let path = deliveries_file_path(base_dir);
+    if let Ok(json) = serde_json::to_string_pretty(items) {
+        let _ = fs::write(&path, json);
+    }
+}
+
+pub fn record_webhook_delivery_in_root(base_dir: &Path, entry: BotWebhookDeliveryRecord) {
+    let Ok(_guard) = store_lock().lock() else {
+        return;
+    };
+    let mut all = read_deliveries_locked(base_dir);
+    all.insert(0, entry.clone());
+    // Ring buffer: keep at most MAX_DELIVERIES_PER_WEBHOOK per webhook_id.
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    all.retain(|item| {
+        let c = counts.entry(item.webhook_id.clone()).or_insert(0);
+        if *c < MAX_DELIVERIES_PER_WEBHOOK {
+            *c += 1;
+            true
+        } else {
+            false
+        }
+    });
+    write_deliveries_locked(base_dir, &all);
+}
+
+pub fn list_webhook_deliveries_in_root(
+    base_dir: &Path,
+    account_scope: &str,
+    webhook_id: Option<&str>,
+) -> Vec<BotWebhookDeliveryRecord> {
+    let Ok(_guard) = store_lock().lock() else {
+        return Vec::new();
+    };
+    read_deliveries_locked(base_dir)
+        .into_iter()
+        .filter(|d| d.account_scope == account_scope)
+        .filter(|d| webhook_id.map_or(true, |wid| d.webhook_id == wid))
+        .take(60)
+        .collect()
+}
+
+pub fn replay_webhook_delivery_in_root(
+    base_dir: &Path,
+    account_scope: &str,
+    delivery_id: &str,
+    now_ms: i64,
+) -> Result<BotWebhookDeliveryRecord, String> {
+    let target = {
+        let _guard = store_lock()
+            .lock()
+            .map_err(|_| "lock poisoned".to_string())?;
+        read_deliveries_locked(base_dir)
+            .into_iter()
+            .find(|d| d.account_scope == account_scope && d.id == delivery_id)
+            .ok_or_else(|| "未找到目标 Webhook 投递记录".to_string())?
+    };
+    let envelope = target
+        .replay_envelope_json
+        .clone()
+        .ok_or_else(|| "该条投递缺少可重放的载荷快照".to_string())?;
+    let stored = {
+        let _guard = store_lock()
+            .lock()
+            .map_err(|_| "lock poisoned".to_string())?;
+        let file = read_store_locked(base_dir)?;
+        file.webhooks
+            .into_iter()
+            .find(|w| w.id == target.webhook_id && w.account_scope == account_scope)
+            .ok_or_else(|| "关联的 Webhook 已不存在".to_string())?
+    };
+    let db_path = mailbox_db_path(base_dir);
+    let task_id = format!("webhook:replay:{}", stored.slug);
+    let send_input = MailboxSendInput {
+        id: None,
+        thread_id: None,
+        task_id: task_id.clone(),
+        dispatch_id: format!(
+            "webhook:replay:{}:{}",
+            stored.id,
+            uuid::Uuid::new_v4().simple()
+        ),
+        kind: "ask".to_string(),
+        sender_id: format!("webhook:{}", stored.id),
+        recipient_id: stored.bot_id.clone(),
+        incarnation: None,
+        session_id: None,
+        pane_key: None,
+        body_json: envelope.clone(),
+        reply_to_id: None,
+    };
+    let msg = send_mailbox_message_at(&db_path, send_input, now_ms)?;
+    let replayed = BotWebhookDeliveryRecord {
+        id: format!("whd-{}", uuid::Uuid::new_v4().simple()),
+        webhook_id: stored.id,
+        account_scope: account_scope.to_string(),
+        received_at: now_ms,
+        status_code: 200,
+        reject_reason: None,
+        matched_fields: target.matched_fields,
+        payload_preview: target.payload_preview,
+        enqueued_task_id: Some(msg.id),
+        replayed_from_id: Some(target.id),
+        replay_envelope_json: Some(envelope),
+    };
+    record_webhook_delivery_in_root(base_dir, replayed.clone());
+    Ok(replayed)
 }
 
 /// Persisted webhook record on disk (`bot_webhooks.json`).
@@ -2077,6 +2220,15 @@ fn handle_webhook_connection<F>(
 
     let body_digest = compute_body_digest_hex(&body);
     let (filtered_body, ignored_field_count) = filter_body_fields(map, &stored.allowed_fields);
+    let matched_fields: Vec<String> = filtered_body
+        .as_object()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    let payload_preview = serde_json::to_string(&filtered_body)
+        .unwrap_or_default()
+        .chars()
+        .take(240)
+        .collect::<String>();
     let envelope_json = match build_mailbox_envelope_json(
         &stored,
         &safe_headers,
@@ -2088,6 +2240,22 @@ fn handle_webhook_connection<F>(
     ) {
         Ok(json) => json,
         Err(_) => {
+            record_webhook_delivery_in_root(
+                base_dir,
+                BotWebhookDeliveryRecord {
+                    id: format!("whd-{}", uuid::Uuid::new_v4().simple()),
+                    webhook_id: stored.id.clone(),
+                    account_scope: stored.account_scope.clone(),
+                    received_at: now_ms,
+                    status_code: 413,
+                    reject_reason: Some("payload_too_large".to_string()),
+                    matched_fields: matched_fields.clone(),
+                    payload_preview: payload_preview.clone(),
+                    enqueued_task_id: None,
+                    replayed_from_id: None,
+                    replay_envelope_json: None,
+                },
+            );
             write_http_error(
                 &mut stream,
                 &HttpError::new(413, "Payload Too Large", "payload_too_large"),
@@ -2108,13 +2276,29 @@ fn handle_webhook_connection<F>(
         incarnation: None,
         session_id: None,
         pane_key: None,
-        body_json: envelope_json,
+        body_json: envelope_json.clone(),
         reply_to_id: None,
     };
 
     let msg_record = match send_mailbox_message_at(&db_path, send_input, now_ms) {
         Ok(record) => record,
         Err(_) => {
+            record_webhook_delivery_in_root(
+                base_dir,
+                BotWebhookDeliveryRecord {
+                    id: format!("whd-{}", uuid::Uuid::new_v4().simple()),
+                    webhook_id: stored.id.clone(),
+                    account_scope: stored.account_scope.clone(),
+                    received_at: now_ms,
+                    status_code: 500,
+                    reject_reason: Some("enqueue_failed".to_string()),
+                    matched_fields,
+                    payload_preview,
+                    enqueued_task_id: None,
+                    replayed_from_id: None,
+                    replay_envelope_json: Some(envelope_json),
+                },
+            );
             write_http_error(
                 &mut stream,
                 &HttpError::new(500, "Internal Server Error", "enqueue_failed"),
@@ -2122,6 +2306,23 @@ fn handle_webhook_connection<F>(
             return;
         }
     };
+
+    record_webhook_delivery_in_root(
+        base_dir,
+        BotWebhookDeliveryRecord {
+            id: format!("whd-{}", uuid::Uuid::new_v4().simple()),
+            webhook_id: stored.id.clone(),
+            account_scope: stored.account_scope.clone(),
+            received_at: now_ms,
+            status_code: 200,
+            reject_reason: None,
+            matched_fields,
+            payload_preview,
+            enqueued_task_id: Some(msg_record.id.clone()),
+            replayed_from_id: None,
+            replay_envelope_json: Some(envelope_json),
+        },
+    );
 
     let _ = record_trigger_timestamp(base_dir, &stored.id, now_ms);
 
@@ -2456,6 +2657,34 @@ pub async fn butler_bot_webhook_probe(
     })
     .await
     .map_err(|error| format!("bot webhook probe task failed: {error}"))?
+}
+
+#[tauri::command]
+pub async fn butler_bot_webhook_deliveries_list(
+    app: tauri::AppHandle,
+    account_scope: String,
+    webhook_id: Option<String>,
+) -> Result<Vec<BotWebhookDeliveryRecord>, String> {
+    let base_dir = app_base_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        list_webhook_deliveries_in_root(&base_dir, &account_scope, webhook_id.as_deref())
+    })
+    .await
+    .map_err(|error| format!("bot webhook deliveries list task failed: {error}"))
+}
+
+#[tauri::command]
+pub async fn butler_bot_webhook_delivery_replay(
+    app: tauri::AppHandle,
+    account_scope: String,
+    delivery_id: String,
+) -> Result<BotWebhookDeliveryRecord, String> {
+    let base_dir = app_base_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        replay_webhook_delivery_in_root(&base_dir, &account_scope, &delivery_id, now_epoch_ms())
+    })
+    .await
+    .map_err(|error| format!("bot webhook delivery replay task failed: {error}"))?
 }
 
 #[cfg(test)]

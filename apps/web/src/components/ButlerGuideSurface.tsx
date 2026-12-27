@@ -216,9 +216,9 @@ export function ButlerGuideSurface({ accountScope }: ButlerGuideSurfaceProps) {
     <section
       data-testid="butler-guide-surface"
       aria-label={t('agent.guide.regionAria')}
-      className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-surface-3 text-ink"
+      className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-(image:--rx-welcome) text-ink"
     >
-      <header className="flex h-[52px] min-h-[52px] items-center gap-2 px-5 max-lg:pl-32 max-sm:pr-2">
+      <header className="flex min-h-[52px] items-center gap-2 border-b border-line bg-surface-4 px-5 max-lg:pl-32 max-sm:pr-2 lg:min-h-[60px] lg:px-6">
         {sidebarCollapsed ? (
           <button
             type="button"
@@ -230,7 +230,7 @@ export function ButlerGuideSurface({ accountScope }: ButlerGuideSurfaceProps) {
             <PanelLeft size={16} aria-hidden="true" />
           </button>
         ) : null}
-        <span className="truncate text-sm font-medium max-sm:sr-only">{t('agent.guide.topTitle')}</span>
+        <span className="truncate text-base font-semibold max-sm:sr-only">{t('agent.guide.topTitle')}</span>
         <button
           type="button"
           data-testid="butler-guide-skip-btn"
@@ -284,11 +284,11 @@ export function ButlerGuideSurface({ accountScope }: ButlerGuideSurfaceProps) {
 
           <fieldset className="mt-7 min-w-0">
             <legend className="mb-2 text-sm font-medium">{t('agent.guide.proactiveHeading')}</legend>
-            <div className="divide-y divide-line rounded-2xl border border-line-strong">
+            <div className="divide-y divide-line rounded-2xl border border-(--rx-field-border) bg-surface-4 shadow-card">
               {modes.map(({ value, title, description }) => (
                 <label
                   key={value}
-                  className="flex cursor-pointer items-start gap-3 px-4 py-3.5 transition-colors first:rounded-t-2xl last:rounded-b-2xl hover:bg-fill-hover has-checked:bg-surface-2 has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-primary"
+                  className="flex cursor-pointer items-start gap-3 px-4 py-3.5 transition-colors first:rounded-t-2xl last:rounded-b-2xl hover:bg-fill-hover has-checked:bg-primary-light has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-primary"
                 >
                   <input
                     type="radio"
@@ -298,7 +298,7 @@ export function ButlerGuideSurface({ accountScope }: ButlerGuideSurfaceProps) {
                     aria-checked={mode === value}
                     data-testid={`butler-guide-mode-${value}`}
                     onChange={() => setMode(value)}
-                    className="mt-1 size-4 shrink-0 cursor-pointer accent-ink focus-visible:outline-none"
+                    className="mt-1 size-4 shrink-0 cursor-pointer accent-primary focus-visible:outline-none"
                   />
                   <span className="min-w-0">
                     <span className="flex flex-wrap items-center gap-x-2 text-sm font-medium">
@@ -368,7 +368,7 @@ export function ButlerGuideSurface({ accountScope }: ButlerGuideSurfaceProps) {
                   <label className="inline-flex min-h-7 cursor-pointer items-center gap-2 text-ink-2">
                     <input
                       type="checkbox"
-                      className="size-4 cursor-pointer accent-ink"
+                      className="size-4 cursor-pointer accent-primary"
                       checked={weekdaysOnly}
                       onChange={(e) => setWeekdaysOnly(e.target.checked)}
                     />
@@ -391,7 +391,7 @@ export function ButlerGuideSurface({ accountScope }: ButlerGuideSurfaceProps) {
               type="button"
               data-testid="butler-guide-chat-btn"
               onClick={() => finishAndGo('conversation')}
-              className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-line-strong px-4 text-sm font-medium transition-colors hover:bg-fill-hover active:bg-fill-active"
+              className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-line-strong bg-surface-4 px-4 text-sm font-medium transition-colors hover:bg-surface-hover active:bg-fill-active"
             >
               <MessageSquare size={16} aria-hidden="true" />
               {t('agent.guide.startChatBtn')}

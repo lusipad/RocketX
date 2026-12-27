@@ -169,6 +169,42 @@ export async function bootAuthenticated(
   return state;
 }
 
+export async function openNavModule(page: Page, moduleId: string) {
+  const nav = page.getByRole('navigation', { name: /^(?:RocketX 主导航|RocketX Primary Navigation)$/ });
+  const direct = nav.locator(`[data-module="${moduleId}"]`).first();
+  const moreBtn = nav.locator('[data-rail-more-tools]').first();
+  if (!(await direct.isVisible()) && !(await moreBtn.isVisible())) {
+    const mobileLaunch = nav.locator('.workspace-chrome button.mobile-launch, .workspace-chrome button.workspace-switch').first();
+    if (await mobileLaunch.isVisible()) {
+      await mobileLaunch.click();
+    } else {
+      const expand = nav.getByRole('button', { name: /^(?:展开主导航|Expand navigation)$/ });
+      if (await expand.isVisible()) await expand.click();
+    }
+  }
+  if (await direct.isVisible()) {
+    await direct.click();
+    return;
+  }
+  await moreBtn.click();
+  await nav.locator(`[data-module="${moduleId}"]`).first().click();
+}
+
+export async function openButlerFromNav(page: Page) {
+  await openNavModule(page, 'butler-view');
+}
+
+export async function openButlerKanbanFromNav(page: Page) {
+  await openButlerFromNav(page);
+  await page.evaluate(async () => {
+    const load = new Function('return import("/src/stores/ui.ts")') as () => Promise<{
+      useUI: { getState: () => { setButlerView: (view: string) => void } };
+    }>;
+    const { useUI } = await load();
+    useUI.getState().setButlerView('kanban');
+  });
+}
+
 /** 组件级桌面场景在 Web 测试壳启动后显式选择本轮执行引擎。 */
 export async function activateAiRuntimeForTest(
   page: Page,

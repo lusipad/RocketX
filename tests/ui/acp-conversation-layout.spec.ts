@@ -101,7 +101,14 @@ test('已有会话默认让出阅读空间，任务标题完整且输入框可�
   expect(transcript!.width / stage!.width).toBeGreaterThan(0.75);
   await expect(host.locator('textarea')).toBeInViewport();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-  await host.getByRole('button', { name: '收起主导航', exact: true }).click();
+  const collapseBtn = host.getByRole('button', { name: '收起主导航', exact: true });
+  const expandBtn = host.getByRole('button', { name: '展开主导航', exact: true });
+  if (await collapseBtn.isVisible()) {
+    await collapseBtn.click();
+  } else {
+    await expandBtn.click();
+    await collapseBtn.click();
+  }
   await page.screenshot({ path: `${screenshots}/default-user-navigation-current.png`, fullPage: true, animations: 'disabled' });
 });
 

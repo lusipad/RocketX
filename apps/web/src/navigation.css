@@ -1,4 +1,16 @@
 @layer components {
+  /* Multica-inspired quiet paper-in-shell frame */
+  .rx-space-shell {
+    background: var(--color-surface-1);
+  }
+  .rx-space-sidebar {
+    background: transparent;
+  }
+  .rx-paper-frame {
+    background: var(--color-surface-4);
+    border: 1px solid var(--color-line);
+    border-radius: 12px;
+  }
   .rx-rail, .rx-rail-modules {
     scrollbar-width: none;
   }

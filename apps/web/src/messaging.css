@@ -60,6 +60,12 @@
   margin-bottom: 2px;
 }
 
+.chat-entry[data-preview="true"] { margin: 0 4px 5px; }
+.chat-entry[data-preview="true"] [data-chat-entry] {
+  gap: 12px;
+  padding: 12px 11px;
+  border-radius: 12px;
+}
 .chat-entry-actions {
   position: absolute;
   right: .375rem;
@@ -122,6 +128,12 @@
   container: chat-header / inline-size;
 }
 
+@container chat-header (min-width: 630px) {
+  .chat-room-heading { gap: .5625rem; }
+  .chat-header-actions { gap: .375rem; }
+  .chat-header-actions .chat-icon-btn { width: 2rem; height: 2rem; }
+}
+
 @container chat-header (max-width: 850px) {
   .chat-host-environment,
   .chat-ai-participant > span:last-child {
@@ -168,29 +180,58 @@
 .chat-room {
   --chat-column: 820px;
   --chat-space: clamp(12px, 2vw, 28px);
+  background: linear-gradient(168deg, color-mix(in srgb, var(--color-surface-3), var(--color-surface-4)), var(--color-surface-3));
 }
 
-.chat-log, .chat-composer {
-  width: min(var(--chat-column), calc(100% - 2 * var(--chat-space)));
+.chat-log {
+  padding: .25rem var(--chat-space) 0;
+}
+
+/* 只为表格所在行释放横向空间，避免其他消息在插入表格时移位。 */
+.chat-log > :not(:has(.markdown-table-wrap)), .chat-composer {
+  max-width: var(--chat-column);
   margin-inline: auto;
 }
 
+.chat-bubble {
+  padding: .625rem .9375rem;
+  border: 1px solid var(--color-line);
+  border-radius: .25rem 1rem 1rem;
+  background: var(--color-bubble-other);
+  box-shadow: 0 2px 5px rgb(20 40 80 / 4%);
+}
+
+.chat-bubble-mine {
+  border-radius: 1rem .25rem 1rem 1rem;
+  background: var(--color-bubble-mine);
+}
+
+/* 链接、提及、代码和内联卡片各有前景色，只给普通文本使用实色底。 */
+.chat-bubble-mine:not(:has(a, button, span, code, pre, img, svg)) {
+  --color-ink: var(--action-fg);
+  background: var(--action-bg);
+  border-color: transparent;
+  box-shadow: 0 4px 9px -3px color-mix(in srgb, var(--action-bg) 24%, transparent);
+}
+
 .chat-composer {
-  margin-block: .5rem 1.25rem;
+  width: calc(100% - 2 * var(--chat-space));
+  margin-block: .5rem clamp(.75rem, 3vh, 1.5625rem);
 }
 
 .chat-input-surface {
   container: chat-input / inline-size;
+  padding: 3px 5px;
   background: var(--color-surface-4);
-  border: 1px solid var(--color-line-strong);
+  border: 1px solid var(--rx-field-border);
   border-radius: 1.25rem;
-  box-shadow: 0 2px 5px rgb(0 0 0 / 4%), 0 5px 16px rgb(0 0 0 / 3%);
+  box-shadow: var(--rx-field-shadow);
   transition: border-color 160ms, box-shadow 160ms;
 }
 
 .chat-input-surface:focus-within {
-  border-color: color-mix(in srgb, var(--color-ink) 30%, transparent);
-  box-shadow: var(--shadow-card);
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 3px var(--color-primary-light), var(--rx-field-shadow);
 }
 
 .chat-composer-footer,
@@ -205,7 +246,7 @@
 }
 
 .chat-tools {
-  gap: .125rem;
+  gap: .375rem;
   margin-right: auto;
   flex-wrap: wrap;
 }
@@ -213,7 +254,7 @@
 .chat-send-hint {
   color: var(--color-ink-3);
   font-size: var(--text-xs);
-  opacity: 0;
+  opacity: .8;
   transition: opacity 140ms;
 }
 
@@ -225,8 +266,8 @@
   flex: none;
   display: grid;
   place-items: center;
-  width: 2rem;
-  height: 2rem;
+  width: 2.125rem;
+  height: 2.125rem;
   border-radius: 50%;
   background: var(--action-bg, var(--color-ink));
   color: var(--action-fg, var(--color-surface-3));
@@ -234,8 +275,7 @@
 }
 
 .chat-send:disabled {
-  background: var(--color-fill-active);
-  color: var(--color-ink-3);
+  background: color-mix(in srgb, var(--action-bg) 54%, var(--color-surface-4));
   cursor: default;
 }
 
@@ -255,6 +295,7 @@
 }
 
 @container chat-input (max-width: 495px) {
+  .chat-tools { gap: .125rem; }
   .chat-send-hint,
   [data-command-hint] > :nth-child(3) {
     display: none;
@@ -312,7 +353,8 @@
   background: var(--rx-sidebar, var(--color-surface-2));
 }
 
-.rx-shell[data-frame="messages"] .chat-directory { padding-block: 44px 50px; }
+.rx-shell[data-frame="messages"] .chat-directory { padding-block: var(--rx-chrome-height) 61px; }
+.rx-shell[data-frame="messages"] .chat-directory + [role="separator"] { background: transparent; }
 
 .chat-directory-head {
   position: relative;
@@ -321,7 +363,7 @@
   align-items: center;
   gap: 2px;
   min-height: 46px;
-  padding-inline: 10px;
+  padding-inline: 16px;
 }
 
 .chat-filter-trigger {
@@ -397,34 +439,52 @@
 .chat-folder-row:is(:focus-within, :hover) .chat-icon-btn { opacity: 1; }
 .chat-folder-row:is(:focus-within, :hover) [data-folder] span:last-child { visibility: hidden; }
 
-.chat-home button {
+.chat-home { background: var(--rx-welcome); }
+.chat-home-search, .chat-home-actions > button {
   display: flex;
   align-items: center;
   width: 100%;
-  gap: 12px;
-  border-radius: 10px;
-  padding: 11px 15px;
+  gap: 13px;
+  padding: 10px 16px;
+  border: 1px solid var(--color-line);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--color-surface-4) 65%, transparent);
   color: var(--color-ink-2);
   font-size: var(--text-sm);
   transition: background-color 140ms, color 140ms;
 }
 .chat-home .chat-home-search {
-  padding: 17px;
-  border: 1px solid var(--color-line-strong);
-  border-radius: 17px;
-  box-shadow: var(--shadow-card);
+  padding: 18px 19px;
+  border-color: var(--rx-field-border);
+  border-radius: 19px;
+  box-shadow: var(--rx-field-shadow);
   color: var(--color-ink-3);
   background: var(--color-surface-4);
 }
-.chat-home button svg { flex-shrink: 0; color: var(--color-ink-3); }
-.chat-home button:is(:hover, :focus-visible) {
-  background: var(--color-fill-hover);
+:is(.chat-home-search, .chat-home-actions > button) > svg { flex-shrink: 0; }
+.chat-home-search > svg { width: 19px; height: 19px; color: var(--color-primary); }
+.chat-home-actions > button > svg:first-child {
+  width: 30px;
+  height: 30px;
+  padding: 6px;
+  border-radius: 9px;
+}
+:is(.chat-home-search, .chat-home-actions > button):is(:hover, :focus-visible) {
+  background: var(--color-surface-4);
+  border-color: var(--color-primary);
   color: var(--color-ink);
 }
-.chat-home button svg:last-child {
+.chat-home-actions > button > svg:last-child {
   margin-left: auto;
-  opacity: 0;
+  opacity: .62;
   transition: opacity 140ms;
 }
-.chat-home button:is(:hover, :focus-visible) svg:last-child { opacity: 1; }
-.chat-home kbd { padding: 1px 6px; border-radius: 6px; border: 1px solid var(--color-line); }
+.chat-home-actions > button:is(:hover, :focus-visible) > svg:last-child { opacity: 1; }
+.chat-home-search kbd {
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--color-line);
+  background: var(--color-primary-light);
+  color: var(--color-ink-2);
+  white-space: nowrap;
+}

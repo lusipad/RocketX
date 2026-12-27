@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { bootAuthenticated } from './support/rocket-chat-mock';
+import { bootAuthenticated, openButlerKanbanFromNav } from './support/rocket-chat-mock';
 
 async function mountWorkList(page: Page, fromNavigation = false) {
   await bootAuthenticated(page);
@@ -66,12 +66,7 @@ async function mountWorkList(page: Page, fromNavigation = false) {
     (ReactDOM.default ?? ReactDOM).createRoot(host).render((React.default ?? React).createElement(Board));
   }, fromNavigation);
   if (fromNavigation) {
-    const nav = page.getByRole('navigation', { name: 'RocketX 主导航' });
-    if ((page.viewportSize()?.width ?? 1360) < 1024) {
-      await nav.getByRole('button', { name: '展开主导航' }).click();
-      await expect(nav.getByRole('button', { name: '收起主导航' })).toBeInViewport();
-    }
-    await nav.getByRole('button', { name: /^工作(?:\s|$)/ }).click();
+    await openButlerKanbanFromNav(page);
     return page.locator('.work-first-board');
   }
   return page.locator('#work-first-under-test');
@@ -101,7 +96,7 @@ for (const width of [1360, 390]) test(`工作首页按真实待办数进入处�
   await expect(board.getByRole('list', { name: '检索结果' }).getByRole('button', { name: '确定报告接收范围', exact: true })).toBeVisible();
   if (width === 390) {
     await page.setViewportSize({ width: 1360, height: 850 });
-    await expect(page.getByRole('navigation', { name: 'RocketX 主导航' }).getByText('工作', { exact: true })).toBeVisible();
+    await expect(page.getByRole('navigation', { name: 'RocketX 主导航' }).getByRole('button', { name: '工作', exact: true })).toBeVisible();
   }
 });
 

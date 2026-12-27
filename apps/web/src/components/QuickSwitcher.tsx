@@ -28,6 +28,10 @@ import {
 import { loadUserSearchRoster, mergeUserSearchResults } from '../lib/userSearch';
 import { commandCenterConversations } from '../lib/conversationView';
 import { searchWork, type WorkSearchResult } from '../lib/workSearch';
+import { searchCommandPalette, type PaletteSearchItem } from '../lib/commandPaletteRegistry';
+import { useBotProfiles } from '../stores/botProfiles';
+import { useRoutines } from '../stores/routines';
+import { useWorkLedger } from '../stores/workLedger';
 import { useTodos } from '../stores/todos';
 import { useCalendar } from '../stores/calendar';
 import { useWorkbench } from '../stores/workbench';
@@ -97,9 +101,20 @@ export default function QuickSwitcher({
   const setModule = useUI((s) => s.setModule);
   const setConvFilter = useUI((s) => s.setConvFilter);
   const retainUnread = useUI((s) => s.retainUnread);
+  const openWorkPanel = useUI((s) => s.openWorkPanel);
+  const setWorkViewMode = useUI((s) => s.setWorkViewMode);
+  const setWorkCreateDialogOpen = useUI((s) => s.setWorkCreateDialogOpen);
+  const openTeamSpace = useUI((s) => s.openTeamSpace);
+  const openAutopilotsSpace = useUI((s) => s.openAutopilotsSpace);
+  const toggleFloatingChat = useUI((s) => s.toggleFloatingChat);
+  const openButlerConversation = useUI((s) => s.openButlerConversation);
   const me = useAuth((s) => s.user?.username);
   const myId = useAuth((s) => s.user?._id);
   const todos = useTodos((s) => s.todos);
+  const workCards = useWorkLedger((s) => s.cards);
+  const workSquads = useWorkLedger((s) => s.squads);
+  const botList = useBotProfiles((s) => s.bots);
+  const routineList = useRoutines((s) => s.routines);
   const events = useCalendar((s) => s.events);
   const workItems = useWorkbench((s) => s.workItems);
   const fileIndex = useFileIndex((s) => s.index);
@@ -683,8 +698,102 @@ export default function QuickSwitcher({
         action: () => pickConv(conversation.rid),
       }));
 
+  const runPaletteItem = (item: PaletteSearchItem) => {
+    if (item.kind === 'work_card' && item.targetId) {
+      openWorkPanel(item.targetId);
+      onClose();
+      return;
+    }
+    if (item.kind === 'agent') {
+      openTeamSpace('agents');
+      onClose();
+      return;
+    }
+    if (item.kind === 'squad') {
+      openTeamSpace('squads');
+      onClose();
+      return;
+    }
+    if (item.kind === 'routine') {
+      openAutopilotsSpace('autopilots');
+      onClose();
+      return;
+    }
+    switch (item.commandAction) {
+      case 'create_work':
+        setModule('work');
+        setWorkCreateDialogOpen(true);
+        break;
+      case 'open_inbox':
+        setModule('work');
+        setWorkViewMode('inbox');
+        break;
+      case 'open_work_list':
+        setModule('work');
+        setWorkViewMode('list');
+        break;
+      case 'open_work_kanban':
+        setModule('work');
+        setWorkViewMode('kanban');
+        break;
+      case 'open_team_agents':
+        openTeamSpace('agents');
+        break;
+      case 'open_team_squads':
+        openTeamSpace('squads');
+        break;
+      case 'open_team_runtimes':
+        openTeamSpace('runtimes');
+        break;
+      case 'open_autopilots':
+        openAutopilotsSpace('autopilots');
+        break;
+      case 'open_guardrails':
+        openAutopilotsSpace('guardrails');
+        break;
+      case 'toggle_floating_chat':
+        toggleFloatingChat();
+        break;
+      case 'open_butler_chat':
+        openButlerConversation();
+        break;
+      case 'open_settings':
+        setModule('settings');
+        break;
+      default:
+        break;
+    }
+    onClose();
+  };
+
+  const paletteMatches = useMemo(
+    () =>
+      searchCommandPalette(
+        keyword,
+        {
+          cards: workCards,
+          agents: botList,
+          squads: workSquads,
+          routines: routineList,
+        },
+        keyword.trim() ? 6 : 4,
+      ),
+    [keyword, workCards, botList, workSquads, routineList],
+  );
+
   // A new local workspace can have no conversations. Give it useful destinations
   // without displacing recent chats or the next unread command.
+  for (const item of paletteMatches) {
+    overviewItems.push({
+      section: 'work',
+      key: `palette:${item.id}`,
+      title: item.title,
+      detail: item.subtitle,
+      icon: item.kind === 'command' ? <Sparkles size={16} /> : <BriefcaseBusiness size={16} />,
+      action: () => runPaletteItem(item),
+    });
+  }
+
   if (!keyword.trim() && !overviewItems.length && !commandCenter) {
     const destinations = [
       { id: 'todos', title: t('nav.module.todos'), Icon: ListTodo },

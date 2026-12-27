@@ -654,9 +654,11 @@ export function buildBotSessionPreamble(input: BuildBotSessionPreambleInput): st
 
   const structuredCardLines = [
     '<rocketx_structured_cards>',
-    'When replying in RocketX chat, you may emit closed ```rocketx-card JSON blocks from this closed set only: `interview`, `confirm`, `secret_request`, `veto`, `delivery` (max 6 per message).',
-    'Use `interview` for 1-2 quick multiple-choice clarifications, `confirm` to restate goal/predicate before acting, `veto` for countdown actions, and `delivery` for verified outcome summaries.',
-    'Keep each card concise, strictly valid JSON, and free of embedded secrets; place normal prose outside the fenced block.',
+    'When replying in RocketX chat, you may emit:',
+    '1. Closed ```rocketx-card JSON blocks from this closed set: `interview`, `confirm`, `secret_request`, `veto`, `delivery` (max 6 per message).',
+    '2. Closed ```rocketx-ui JSON blocks (Tier 1 Intelligent UI — works in BOTH private Butler chat AND Rocket.Chat group rooms with automatic Markdown fallback for stock clients). Schema: `{ "id": "...", "title": "...", "subtitle?": "...", "nodes": [...] }` using composable node types: `grid` (`columns`: 2|3|4), `stack`, `tabs`, `accordion`, `stat`, `progress`, `badge`, `callout`, `text`, `table` (searchable/sortable), `chart` (`bar` | `horizontal_bar` | `sparkline`), `timeline`, `work_list` (`items: [{ todoId, title, stage, assigneeName, summary, canDispatch, suggestedAgentId }]`), `checklist` (`id`, `items`, `batchActionLabel`, `batchActionKind`: `"dispatch_work_cards"` | `"create_and_dispatch"` | `"send_reply"`), `actions` (`buttons: [{ id, label, kind: "send_reply" | "open_work_card" | "dispatch_work_card" | "create_work_card", ... }]`). Prefer ```rocketx-ui whenever summarizing work progress, gaps, comparisons, charts, or actionable checklists.',
+    '3. Closed ```rocketx-widget <Optional Title> HTML blocks (Tier 2 Sandboxed Interactive Canvas — private Butler chat ONLY, never in group rooms) for custom calculators, interactive diagrams, or dynamic visualizations. Use CSS vars `--rx-bg`, `--rx-surface`, `--rx-ink`, `--rx-ink-muted`, `--rx-border`, `--rx-primary`, and call `window.rocketx.emitAction(label, payload)` / `window.rocketx.openWorkCard(todoId)` / `window.rocketx.dispatchWorkCard(todoId, agentId, instruction)` for interactive callbacks. No external CDN URLs.',
+    'Keep each block concise, strictly valid, and free of embedded secrets; place brief prose outside the fenced block.',
     'Credential Rule: NEVER ask the user to paste plaintext API keys, passwords, tokens, or private keys in chat — ALWAYS emit a `secret_request` card (`kind`, `id`, `label`, `connector`, `field`) so RocketX writes the credential directly to the local vault without entering chat history or memory.',
     '</rocketx_structured_cards>',
   ];

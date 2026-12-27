@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { bootAuthenticated } from './support/rocket-chat-mock';
+import { bootAuthenticated, openButlerFromNav } from './support/rocket-chat-mock';
 
 test.describe.configure({ timeout: 60_000 });
 
@@ -55,10 +55,7 @@ async function bootPotetoButler(
   });
 
   if (openButler) {
-    await page
-      .getByRole('navigation', { name: /^(?:RocketX 主导航|RocketX Primary Navigation)$/ })
-      .getByRole('button', { name: /^(?:管家|Butler)/ })
-      .click();
+    await openButlerFromNav(page);
     await expect(page.getByTestId('ketchup-home-surface')).toBeVisible({ timeout: 20_000 });
   }
 
@@ -174,15 +171,14 @@ test('关联 vetoActionId 的待决 veto 与主动建议去重为 1 张卡片，
   // Even before opening Butler (while the linked suggestion is still unseen), NavRail must count 1, not 2.
   const rail = page.getByRole('navigation', { name: 'RocketX 主导航' });
   const workspaceMenu = rail.getByRole('button', { name: 'RocketX', exact: true });
+  const moreBtn = rail.locator('[data-rail-more-tools]').first();
   const navRailBadge = page.getByTestId('nav-butler-proactive-badge');
-  await expect(rail.getByRole('button', { name: /^管家/ })).toHaveAccessibleName(/管家 · 1 项待关注/);
   await workspaceMenu.click();
+  await moreBtn.click();
+  await expect(rail.locator('[data-module="butler-view"]')).toHaveAccessibleName(/管家 · 1 项待关注/);
   await expect(navRailBadge).toHaveText('1');
 
-  await page
-    .getByRole('navigation', { name: 'RocketX 主导航' })
-    .getByRole('button', { name: /^管家/ })
-    .click();
+  await rail.locator('[data-module="butler-view"]').click();
 
   await expect(page.getByTestId('ketchup-home-surface')).toBeVisible({ timeout: 20_000 });
   const cards = page.getByTestId('ketchup-decision-card');
@@ -194,6 +190,7 @@ test('关联 vetoActionId 的待决 veto 与主动建议去重为 1 张卡片，
     .getByRole('button', { name: /^简报/ });
   await expect(ketchupBtn).toHaveText('简报1');
   await workspaceMenu.click();
+  await moreBtn.click();
   await expect(navRailBadge).toHaveText('1');
   await page.keyboard.press('Escape');
   await page.getByTitle('常用工具', { exact: true }).click();
