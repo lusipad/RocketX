@@ -1,5 +1,18 @@
 # 更新日志
 
+## v0.63.0 - 2026-12-31
+
+### 三空间概念收敛、视觉减重与中性石墨配色
+
+- 精简主导航与全局认知模型（`NavRail.tsx`、`stores/ui.ts`、`kernel/runtime.tsx`、`commandPaletteRegistry.ts`、`QuickSwitcher.tsx`）：一级空间收敛为「工作 / 消息 / 员工」三核心空间加「全局总管家」与「设置」，彻底移除左侧「更多（`•••`）」二次折叠菜单，搜索（`Ctrl+K`）、专注、对话总管家、快捷键、设置与连接/退出全部平铺一步直达；员工待关注/待否决计数收敛至「员工」徽标，旧 `autopilots` 持久化路由平滑迁移至 `team`。
+- 统一「工作」空间事实与时间总览（`WorkPanelPage.tsx`、`WorkSpaceBoard.tsx`、`CalendarPage.tsx`、`TodoDialog.tsx`）：保留「收件箱 / 我的工作 / 全部工作 / 看板 / 日历 / 正在运行 / 项目 / 外部数据源 · Azure DevOps」，物理删除文档、表格/泳道/甘特图、工作流配置与唤醒记录等冗余重型界面（删除 `DocsPage.tsx`、`WorkAdvancedViews.tsx`、`WorkflowConfigDialog.tsx`、`WorkWakeupsPanel.tsx`）；日历升级为统一时间总览，在月视图格子与日程栏同步聚合日程、待办、带截止日期的工作卡（自动去重）与 ADO 截止日期；消息右键标记待办复用统一账本并同步刷新工作视图；0 条工作项时自动收起筛选栏呈现简洁引导。
+- 合并「团队」与「自动化」为统一「员工」空间并去堆砌（`TeamPage.tsx`、`ButlerRoutines.tsx`、`SettingsPage.tsx`）：整合为「员工与引擎 / 自动巡逻 / 权限红线 / 技能与插件」四子视图，删除独立 `AutopilotsPage.tsx` 与 `SquadDetailDrawer.tsx`；采用 `max-w-3xl` 居中留白排版、员工卡片与滑动开关，用量统计按需弹窗查看，空定时任务收起空筛选与搜索框；Webhook 配置与投递日志移入「设置 → 高级扩展」按需懒加载（后端能力完整保留）。
+- 全站切换为 Antigravity / Codex 风格中性炭黑石墨深色与锌灰浅色色板（`styles.css`、`workspace.css`、`preferences.css`），去除旧深蓝/藏青渐变色偏。
+
+### 恢复经典 IM 聊天界面体验
+
+- 恢复 `v0.61.0` 经典 IM 布局与质感（`MainPage.tsx`、`GroupFilter.tsx`、`ConversationList.tsx`、`Composer.tsx`、`MessageItem.tsx`、`messaging.css`）：桌面端「消息」页恢复常驻左侧主导航栏与独立可折叠分组栏（全部/未读/@我/收藏/私聊/多人/群组/团队/讨论/自定义拖拽分组），会话列表恢复清爽面板底色并在头部就地收纳「通讯录」与桌面「下载」入口（子页自带返回消息按钮），聊天区恢复全宽消息流、柔和气泡与贴底全宽输入栏（顶部工具栏 + 输入区 + 右下角发送按钮），同时完整保留群聊 `rcx-ui` 交互式卡片、键盘导航与窄窗返回支持。
+
 ## v0.62.0 - 2026-12-27
 
 ### Multica 四空间工作台、统一执行运行时与多视图协作
