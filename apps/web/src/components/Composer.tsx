@@ -927,7 +927,7 @@ export default function Composer() {
       <div className="chat-input-surface">
         {/* 引用回复条 */}
         {replyTo && (
-          <div className="mx-2 mt-2 flex items-center gap-2 rounded-lg bg-fill-2 px-2 py-1.5">
+          <div className="mx-2.5 mt-2 flex items-center gap-2 rounded-lg border border-line-soft border-l-2 border-l-primary bg-fill-1/85 px-2.5 py-1.5">
             <Reply size={14} className="shrink-0 text-primary" />
             <span className="min-w-0 flex-1 truncate text-xs text-ink-2">
               {t('chat.composer.replyPrefix', { name: replyTo.u.name || replyTo.u.username })}
@@ -945,79 +945,9 @@ export default function Composer() {
         <input ref={imageInputRef} type="file" accept="image/*" multiple hidden onChange={onFiles} />
         <input ref={fileInputRef} type="file" multiple hidden onChange={onFiles} />
 
-        {paramHint && (
-          <div
-            data-command-hint
-            className="mx-2.5 mt-2 flex items-baseline gap-2 rounded-xl border border-line-soft bg-fill-1/80 px-3 py-1.5"
-          >
-            <span className="shrink-0 text-xs text-ink-2">
-              {paramHint.params || t('chat.composer.noParams')}
-            </span>
-            <span className="min-w-0 truncate text-xs text-ink-3">{paramHint.desc}</span>
-            {!paramHint.hasArgs && (
-              <span className="ml-auto shrink-0 text-xs text-ink-3">{t('chat.composer.allCommandsShortcut')}</span>
-            )}
-          </div>
-        )}
-        <div className="px-3.5 pt-2.5 pb-1">
-          <textarea
-            ref={textareaRef}
-            data-composer-input
-            value={text}
-            onChange={onChange}
-            onKeyDown={onKeyDown}
-            onPaste={onPaste}
-            onClick={(e) =>
-              refreshMention(text, (e.target as HTMLTextAreaElement).selectionStart ?? 0)
-            }
-            onBlur={() => { setSlashQuery(null); setMentionQuery(null); }}
-            aria-label={t('chat.composer.inputLabel')}
-            aria-description={alternative ? t('chat.composer.placeholderAlt') : t('chat.composer.placeholderNormal')}
-            aria-autocomplete="list"
-            aria-controls={showMention ? 'composer-mention-list' : showSlash ? 'composer-command-list' : undefined}
-            aria-expanded={showMention || showSlash}
-            aria-activedescendant={showMention
-              ? `composer-mention-option-${mentionIndex}`
-              : showSlash ? `composer-command-option-${slashIndex}` : undefined}
-            rows={1}
-            placeholder={t('chat.composer.inputLabel')}
-            className="block max-h-40 min-h-8 w-full resize-none overflow-y-auto bg-transparent py-1 text-sm leading-relaxed text-ink outline-none placeholder:text-ink-3 [field-sizing:content]"
-          />
-        </div>
-        <div className="chat-composer-footer">
+        {/* 经典顶部工具栏 */}
+        <div className="chat-composer-toolbar">
           <div className="chat-tools">
-            <button
-              type="button"
-              className="chat-icon-btn"
-              title={t('chat.composer.tools')}
-              aria-expanded={!!tools}
-              onMouseDown={(event) => { if (tools) event.stopPropagation(); }}
-              onClick={(event) => {
-                const rect = event.currentTarget.getBoundingClientRect();
-                setTools(tools ? null : { x: rect.left, y: rect.top - 4 });
-              }}
-            >
-              <Plus size={18} className={`transition-transform ${tools ? 'rotate-45' : ''}`} />
-            </button>
-            <button
-              title={t('chat.composer.sendFileBtn')}
-              className="chat-icon-btn"
-              onClick={() =>
-                isTauri ? void chooseNativeFiles(false) : fileInputRef.current?.click()
-              }
-            >
-              <Paperclip size={16} />
-            </button>
-            {isTauri && (
-              <button
-                title={t('chat.composer.p2pBtn')}
-                aria-label={t('chat.composer.p2pBtn')}
-                className="chat-icon-btn"
-                onClick={() => void chooseP2pFiles()}
-              >
-                <Network size={16} />
-              </button>
-            )}
             <button
               title={t('chat.composer.emojiBtn')}
               aria-expanded={picker}
@@ -1050,6 +980,25 @@ export default function Composer() {
             >
               <Sticker size={16} />
             </button>
+            <button
+              title={t('chat.composer.sendFileBtn')}
+              className="chat-icon-btn"
+              onClick={() =>
+                isTauri ? void chooseNativeFiles(false) : fileInputRef.current?.click()
+              }
+            >
+              <Paperclip size={16} />
+            </button>
+            {isTauri && (
+              <button
+                title={t('chat.composer.p2pBtn')}
+                aria-label={t('chat.composer.p2pBtn')}
+                className="chat-icon-btn"
+                onClick={() => void chooseP2pFiles()}
+              >
+                <Network size={16} />
+              </button>
+            )}
             {canMention && (
               <button
                 title={t('chat.composer.mentionBtn')}
@@ -1098,16 +1047,70 @@ export default function Composer() {
                 <Slash size={16} />
               </button>
             )}
+            <button
+              type="button"
+              className="chat-icon-btn"
+              title={t('chat.composer.tools')}
+              aria-expanded={!!tools}
+              onMouseDown={(event) => { if (tools) event.stopPropagation(); }}
+              onClick={(event) => {
+                const rect = event.currentTarget.getBoundingClientRect();
+                setTools(tools ? null : { x: rect.left, y: rect.top - 4 });
+              }}
+            >
+              <Plus size={16} className={`transition-transform ${tools ? 'rotate-45' : ''}`} />
+            </button>
           </div>
-          {uploading > 0 ? (
+          {uploading > 0 && (
             <span role="status" className="truncate text-xs text-ink-3">{t('chat.composer.uploadingCount', { count: uploading })}</span>
-          ) : (
-            <span className="chat-send-hint" aria-hidden="true">
-              {alternative
-                ? t('chat.composer.ctrlEnterSend')
-                : t('chat.composer.lineBreak')}
-            </span>
           )}
+        </div>
+
+        {paramHint && (
+          <div
+            data-command-hint
+            className="mx-2.5 mt-2 flex items-baseline gap-2 rounded-lg border border-line-soft bg-fill-1/80 px-3 py-1.5"
+          >
+            <span className="shrink-0 text-xs text-ink-2">
+              {paramHint.params || t('chat.composer.noParams')}
+            </span>
+            <span className="min-w-0 truncate text-xs text-ink-3">{paramHint.desc}</span>
+            {!paramHint.hasArgs && (
+              <span className="ml-auto shrink-0 text-xs text-ink-3">{t('chat.composer.allCommandsShortcut')}</span>
+            )}
+          </div>
+        )}
+        <div className="px-3 pt-2 pb-1">
+          <textarea
+            ref={textareaRef}
+            data-composer-input
+            value={text}
+            onChange={onChange}
+            onKeyDown={onKeyDown}
+            onPaste={onPaste}
+            onClick={(e) =>
+              refreshMention(text, (e.target as HTMLTextAreaElement).selectionStart ?? 0)
+            }
+            onBlur={() => { setSlashQuery(null); setMentionQuery(null); }}
+            aria-label={t('chat.composer.inputLabel')}
+            aria-description={alternative ? t('chat.composer.placeholderAlt') : t('chat.composer.placeholderNormal')}
+            aria-autocomplete="list"
+            aria-controls={showMention ? 'composer-mention-list' : showSlash ? 'composer-command-list' : undefined}
+            aria-expanded={showMention || showSlash}
+            aria-activedescendant={showMention
+              ? `composer-mention-option-${mentionIndex}`
+              : showSlash ? `composer-command-option-${slashIndex}` : undefined}
+            rows={2}
+            placeholder={t('chat.composer.inputLabel')}
+            className="block max-h-40 min-h-[44px] w-full resize-none overflow-y-auto bg-transparent text-sm leading-relaxed text-ink outline-none placeholder:text-ink-3"
+          />
+        </div>
+        <div className="chat-composer-footer">
+          <span className="chat-send-hint ml-auto" aria-hidden="true">
+            {alternative
+              ? t('chat.composer.ctrlEnterSend')
+              : t('chat.composer.lineBreak')}
+          </span>
           <button
             type="button"
             onClick={() => void doSend()}
@@ -1117,7 +1120,8 @@ export default function Composer() {
             aria-keyshortcuts={alternative ? 'Control+Enter Meta+Enter' : 'Enter'}
             className="chat-send"
           >
-            <ArrowUp size={18} strokeWidth={2.25} />
+            <ArrowUp size={15} strokeWidth={2.25} />
+            <span>{t('chat.composer.sendBtn')}</span>
           </button>
         </div>
       </div>

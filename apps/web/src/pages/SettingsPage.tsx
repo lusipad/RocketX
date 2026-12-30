@@ -73,6 +73,9 @@ import { useUiPrefs } from '../stores/uiPrefs';
 import { useWorkbench } from '../stores/workbench';
 import { useOnboarding } from '../stores/onboarding';
 import { useUI } from '../stores/ui';
+import { resolveButlerAccountScope } from '../stores/butlerMemory';
+import { getActivePartner } from '../stores/partners';
+import { BUILTIN_BUTLER_BOT_ID } from '../lib/botProfiles';
 import { useWiTemplates } from '../stores/wiTemplates';
 import { useGlobalShortcut } from '../stores/globalShortcut';
 import { useChat } from '../stores/chat';
@@ -116,6 +119,8 @@ import {
 declare const __APP_VERSION__: string;
 const APP_VERSION = __APP_VERSION__;
 const AiSettings = lazy(() => import('../components/AiSettings'));
+const HarnessWebhookSection = lazy(() => import('../components/HarnessWebhookSection'));
+const WebhookDeliveriesPanel = lazy(() => import('../components/WebhookDeliveriesPanel'));
 
 type Section =
   | 'account'
@@ -129,6 +134,7 @@ type Section =
   | 'workbench'
   | 'ai'
   | 'apps'
+  | 'advanced'
   | 'about';
 
 const SECTIONS: { key: Section; labelKey: MessageKey; icon: typeof Server }[] = [
@@ -143,6 +149,7 @@ const SECTIONS: { key: Section; labelKey: MessageKey; icon: typeof Server }[] = 
   { key: 'workbench', labelKey: 'settings.sections.workbench', icon: LayoutGrid },
   { key: 'ai', labelKey: 'settings.sections.ai', icon: Sparkles },
   { key: 'apps', labelKey: 'settings.sections.apps', icon: Blocks },
+  { key: 'advanced', labelKey: 'settings.sections.advanced', icon: Blocks },
   { key: 'about', labelKey: 'settings.sections.about', icon: Info },
 ];
 
@@ -178,6 +185,7 @@ const SECTION_FIELDS: Record<Section, MessageKey[]> = {
   workbench: ['settings.workbench.adoBaseLabel', 'settings.workbench.patLabel', 'settings.workbench.templatesHeading'],
   ai: ['settings.ai.runtimeHeading', 'settings.ai.modelsLabel', 'settings.ai.apiKeyLabel', 'settings.ai.ocrLabel', 'settings.ai.piSectionHeading'],
   apps: ['settings.apps.installLocalHeading', 'settings.apps.installUrlHeading', 'settings.apps.installedHeading'],
+  advanced: ['settings.advanced.webhooksLabel'],
   about: ['settings.about.updateLabel', 'settings.about.repoLabel', 'settings.about.serverLabel'],
 };
 
@@ -2816,9 +2824,37 @@ function AboutSection() {
   );
 }
 
+function AdvancedExtensionsSection() {
+  const scope = useAuth(() => resolveButlerAccountScope());
+  const partner = getActivePartner(scope);
+  const chiefName = partner?.name || '总管家';
+  return (
+    <Suspense
+      fallback={
+        <div role="status" className="flex items-center gap-2 py-10 text-sm text-ink-2">
+          <Loader2 size={14} className="animate-spin" />
+          <span>加载高级扩展…</span>
+        </div>
+      }
+    >
+      <div className="space-y-6 pt-4">
+        <HarnessWebhookSection
+          accountScope={scope}
+          botId={BUILTIN_BUTLER_BOT_ID}
+          botName={chiefName}
+        />
+        <WebhookDeliveriesPanel accountScope={scope} />
+      </div>
+    </Suspense>
+  );
+}
+
 export default function SettingsPage({ initialSection = 'account' }: { initialSection?: Section }) {
   const t = useT();
   const [section, setSection] = useState<Section>(initialSection);
+  useEffect(() => {
+    setSection(initialSection);
+  }, [initialSection]);
   const [searchTarget, setSearchTarget] = useState<{ label: string } | null>(null);
   const localPreferences = useAuth((s) => s.localMode || s.needsReauth);
   const loaded = usePrefs((s) => s.loaded);
@@ -2908,6 +2944,7 @@ export default function SettingsPage({ initialSection = 'account' }: { initialSe
                 {section === 'shortcuts' && <ShortcutSection />}
                 {section === 'workbench' && <WorkbenchSection />}
                 {section === 'apps' && <AppsSection />}
+                {section === 'advanced' && <AdvancedExtensionsSection />}
                 {section === 'about' && <AboutSection />}
               </div>
             )}

@@ -204,7 +204,7 @@ test('完整日常界面突出工作和下一步，桌面与窄窗均可操作',
   const active = host.getByRole('navigation', { name: 'AI 协作' }).getByRole('button', { name: /^对话$/ });
   await expect(active).toHaveAttribute('aria-current', 'page');
   await expect(active).toHaveCSS('color', 'rgb(255, 255, 255)');
-  await expect(suggestion).toHaveCSS('background-color', 'rgb(26, 41, 66)');
+  await expect(suggestion).toHaveCSS('background-color', 'rgb(22, 22, 26)');
   await page.screenshot({ path: `${output}/assistant-1440.png`, fullPage: true, animations: 'disabled' });
   await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
   await expect(suggestion).toHaveCSS('background-color', 'rgb(255, 255, 255)');

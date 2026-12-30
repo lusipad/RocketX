@@ -27,7 +27,9 @@ export const enSettings = {
   'settings.sections.workbench': 'Workbench',
   'settings.sections.ai': 'AI',
   'settings.sections.apps': 'Apps',
+  'settings.sections.advanced': 'Advanced Extensions',
   'settings.sections.about': 'About',
+  'settings.advanced.webhooksLabel': 'External Webhooks',
 
   'settings.account.status.online': 'Online',
   'settings.account.status.away': 'Away',

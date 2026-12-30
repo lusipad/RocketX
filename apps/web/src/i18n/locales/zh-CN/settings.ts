@@ -25,7 +25,9 @@ export const zhSettings = {
   'settings.sections.workbench': '工作台',
   'settings.sections.ai': 'AI',
   'settings.sections.apps': '应用',
+  'settings.sections.advanced': '高级扩展',
   'settings.sections.about': '关于',
+  'settings.advanced.webhooksLabel': 'Webhook 外部触发器',
 
   'settings.account.status.online': '在线',
   'settings.account.status.away': '离开',

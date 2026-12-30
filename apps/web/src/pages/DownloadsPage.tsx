@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
-import { Download, FileText, FolderOpen, Loader2, Search, Trash2 } from 'lucide-react';
+import { ArrowLeft, Download, FileText, FolderOpen, Loader2, Search, Trash2 } from 'lucide-react';
 import { useDownloadHistory } from '../stores/downloadHistory';
+import { useUI } from '../stores/ui';
 import { toast } from '../stores/toast';
 import ProductivityFilter from '../components/ProductivityFilter';
 import { ConfirmDialog } from '../components/Dialog';
@@ -54,7 +55,17 @@ export default function DownloadsPage() {
   return (
     <main className="organizer-page">
       <header className="organizer-heading">
-        <h1>{t('pages.downloads.title')}</h1>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => useUI.getState().setModule('messages')}
+            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-ink-3 transition hover:bg-fill-hover hover:text-ink"
+          >
+            <ArrowLeft size={14} />
+            <span>{t('nav.module.messages')}</span>
+          </button>
+          <h1>{t('pages.downloads.title')}</h1>
+        </div>
         {records.length > 0 && !term && (
           <button
             onClick={() => setConfirmClear(true)}

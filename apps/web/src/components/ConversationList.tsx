@@ -2,9 +2,11 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import {
   Bell,
   BellOff,
+  BookUser,
   Bot,
   Check,
   ChevronDown,
+  Download,
   Eye,
   EyeOff,
   Folder as FolderIcon,
@@ -30,6 +32,7 @@ import { inFolder, useFolders } from '../stores/folders';
 import { usePrefs } from '../stores/prefs';
 import { useUI, type ConvFilter } from '../stores/ui';
 import { fmtConvTime, useDayTick } from '../lib/format';
+import { isTauri } from '../lib/http';
 import {
   formatAiDiscussionHandoffDraft,
   formatSharePayloadForChat,
@@ -43,7 +46,6 @@ import { useRoomAiParticipants } from '../stores/roomAiParticipants';
 import { toast } from '../stores/toast';
 import { pinyinMatch, usePinyinReady } from '../lib/pinyin';
 import { buildConversationView } from '../lib/conversationView';
-import GroupFilter from './GroupFilter';
 import AliasDialog from './AliasDialog';
 import Avatar from './Avatar';
 import ContextMenu, { type MenuItem } from './ContextMenu';
@@ -481,13 +483,9 @@ const NEW_ACTIONS: Partial<
 
 export default function ConversationList({
   width = 280,
-  groupCollapsed,
-  onToggleGroups,
   avatarOnly = false,
 }: {
   width?: number;
-  groupCollapsed: boolean;
-  onToggleGroups: () => void;
   avatarOnly?: boolean;
 }) {
   // 跨过零点后「昨天 / 周X」这类相对时间要跟着变
@@ -594,28 +592,51 @@ export default function ConversationList({
     <aside
       style={{ width }}
       aria-label={title}
-      className="chat-directory flex min-h-0 shrink-0 flex-col bg-surface-2"
+      className="chat-directory flex min-h-0 shrink-0 flex-col border-r border-line bg-surface-2"
     >
       {!avatarOnly && (
         search === null ? (
-          <GroupFilter collapsed={groupCollapsed} onCollapse={onToggleGroups} title={title}>
-            <button
-              type="button"
-              ref={searchToggle}
-              title={t('chat.conv.search')}
-              className="chat-icon-btn"
-              onClick={() => setSearch('')}
-            >
-              <ListFilter size={16} />
-            </button>
-            {newAction && (
-              <button type="button" onClick={openNew} title={newActionLabel} className="chat-icon-btn">
-                <SquarePen size={16} />
+          <div className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-line-soft px-4">
+            <span className="min-w-0 truncate text-base font-semibold text-ink">{title}</span>
+            <div className="flex shrink-0 items-center gap-0.5">
+              <button
+                type="button"
+                ref={searchToggle}
+                title={t('chat.conv.search')}
+                className="chat-icon-btn"
+                onClick={() => setSearch('')}
+              >
+                <ListFilter size={16} />
               </button>
-            )}
-          </GroupFilter>
+              <button
+                type="button"
+                title={t('nav.module.contacts')}
+                aria-label={t('nav.module.contacts')}
+                className="chat-icon-btn"
+                onClick={() => useUI.getState().setModule('contacts')}
+              >
+                <BookUser size={16} />
+              </button>
+              {isTauri && (
+                <button
+                  type="button"
+                  title={t('nav.module.downloads')}
+                  aria-label={t('nav.module.downloads')}
+                  className="chat-icon-btn"
+                  onClick={() => useUI.getState().setModule('downloads')}
+                >
+                  <Download size={16} />
+                </button>
+              )}
+              {newAction && (
+                <button type="button" onClick={openNew} title={newActionLabel} className="chat-icon-btn">
+                  <SquarePen size={16} />
+                </button>
+              )}
+            </div>
+          </div>
         ) : (
-          <div className="chat-directory-head">
+          <div className="flex h-14 shrink-0 items-center border-b border-line-soft px-3">
             <div className="chat-list-search">
               <Search size={15} aria-hidden="true" />
               <input

@@ -1,37 +1,37 @@
 /* A single navigation column, shared by the current surface and the workspace switcher. */
 :root {
   --rx-width: clamp(248px, 21.5vw, 312px);
-  --rx-sidebar: radial-gradient(ellipse 175% 48% at 0 0, #263f72, #182b50 54%, transparent 100%), linear-gradient(173deg, #172b50, #101c38 80%, #111e39);
-  --rx-active: linear-gradient(109deg, #3669e8, #2156d7);
+  --rx-sidebar: #141417;
+  --rx-active: linear-gradient(180deg, #27272e, #212127);
   --rx-chrome-height: 60px;
 }
 :root[data-theme="dark"] {
-  --rx-sidebar: radial-gradient(ellipse 175% 48% at 0 0, #1a3159, transparent 95%), linear-gradient(173deg, #0f1d39, #0b152a 80%, #0a1427);
+  --rx-sidebar: #111114;
 }
 
-/* 导航固定用深蓝底。只在导航内容内换色，避免影响外层挂载的业务弹窗。 */
+/* 导航采用中性炭黑底（AGY / Codex 风格），只在导航内容内生效，避免影响外层挂载的业务弹窗与聊天列表。 */
 .workspace-chrome, .rx-rail-commands, .butler-conversation-mobile-panel,
-:is(.rx-projects, .chat-directory) > :not(.rx-dialog-scrim, [role="dialog"]) {
-  --color-ink: #deebff;
-  --color-ink-2: #c8d7f4;
-  --color-ink-3: #a3b9df;
-  --color-ink-4: #8ca6ce;
-  --color-primary: #aecaff;
-  --color-primary-light: #304d81;
-  --color-surface-1: #0f203e;
-  --color-surface-2: #172b50;
-  --color-surface-3: #1b3055;
-  --color-surface-4: #223a62;
-  --color-surface-hover: #2d4774;
-  --color-panel: #1a3056;
-  --color-line: rgb(212 227 255 / 16%);
-  --color-line-soft: rgb(212 227 255 / 11%);
-  --color-line-strong: rgb(212 227 255 / 26%);
-  --color-fill-1: #213a61;
-  --color-fill-2: rgb(220 233 255 / 10%);
-  --color-fill-3: #2b4770;
-  --color-fill-hover: rgb(220 233 255 / 9%);
-  --color-fill-active: rgb(220 233 255 / 16%);
+.rx-projects > :not(.rx-dialog-scrim, [role="dialog"]) {
+  --color-ink: #ececef;
+  --color-ink-2: #c4c4ce;
+  --color-ink-3: #8f8f9b;
+  --color-ink-4: #6a6a76;
+  --color-primary: #6ea1ff;
+  --color-primary-light: #1e2d4a;
+  --color-surface-1: #0c0c0e;
+  --color-surface-2: #121215;
+  --color-surface-3: #16161a;
+  --color-surface-4: #1c1c21;
+  --color-surface-hover: #25252c;
+  --color-panel: #1b1b20;
+  --color-line: rgb(255 255 255 / 10%);
+  --color-line-soft: rgb(255 255 255 / 6%);
+  --color-line-strong: rgb(255 255 255 / 18%);
+  --color-fill-1: #1b1b20;
+  --color-fill-2: rgb(255 255 255 / 7%);
+  --color-fill-3: #282830;
+  --color-fill-hover: rgb(255 255 255 / 6%);
+  --color-fill-active: rgb(255 255 255 / 11%);
   --rx-muted: var(--color-ink-3);
   color: var(--color-ink);
   color-scheme: dark;

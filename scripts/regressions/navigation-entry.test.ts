@@ -29,7 +29,7 @@ test('全局左栏保留，管家内部工作面改由 ButlerPage/History 承载
   assert.doesNotMatch(runtime, /\['codex',/);
   assert.doesNotMatch(runtime, /CodexPage/);
 
-  assert.match(navRail, /const primaryOrder = \['work-panel', 'messages', 'team', 'autopilots'\];/);
+  assert.match(navRail, /const primaryOrder = \['work-panel', 'messages', 'team'\];/);
   assert.doesNotMatch(navRail, /contributions: \{ label:/);
   assert.doesNotMatch(navRail, /['"]contributions['"]\s*:/);
   assert.match(navRail, /PRIMARY_SPACE_IDS/);
@@ -81,13 +81,6 @@ test('全局左栏保留，管家内部工作面改由 ButlerPage/History 承载
     'work-panel',
     'messages',
     'team',
-    'autopilots',
-    'butler-view',
-    'workbench',
-    'todos',
-    'calendar',
-    'downloads',
-    'contacts',
     'settings',
   ]);
 });

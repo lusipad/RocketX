@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { tsMs, type RcRoom, type RcUser } from '@rcx/rc-client';
-import { Hash, Lock, MessageCircle, Tag, Users, UsersRound } from 'lucide-react';
+import { ArrowLeft, Hash, Lock, MessageCircle, Tag, Users, UsersRound } from 'lucide-react';
 import { rest } from '../lib/client';
 import { personName, useAliases } from '../stores/aliases';
 import { useChat } from '../stores/chat';
@@ -355,7 +355,17 @@ export default function ContactsPage() {
   return (
     <main className="organizer-page organizer-contacts">
       <header className="organizer-heading">
-        <h1>{t('pages.contacts.title')}</h1>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => useUI.getState().setModule('messages')}
+            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-ink-3 transition hover:bg-fill-hover hover:text-ink"
+          >
+            <ArrowLeft size={14} />
+            <span>{t('nav.module.messages')}</span>
+          </button>
+          <h1>{t('pages.contacts.title')}</h1>
+        </div>
         {!localMode && (
           <div className="organizer-switch ml-auto" role="group" aria-label={t('pages.contacts.title')}>
             {TABS.map(({ key, labelKey, icon: Icon }) => (

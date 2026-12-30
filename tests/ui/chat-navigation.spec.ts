@@ -10,7 +10,7 @@ test('窄窗新建对话跟随系统主题，背景不受深蓝消息栏影响',
   await expect(dialog).toHaveCSS('background-color', 'rgb(255, 255, 255)');
   await expect(dialog.getByRole('textbox')).toBeInViewport({ ratio: 1 });
   await page.emulateMedia({ colorScheme: 'dark' });
-  await expect(dialog).toHaveCSS('background-color', 'rgb(28, 45, 71)');
+  await expect(dialog).toHaveCSS('background-color', 'rgb(27, 27, 32)');
   for (const button of await dialog.locator('footer button').all()) {
     await expect(button).toBeInViewport({ ratio: 1 });
   }

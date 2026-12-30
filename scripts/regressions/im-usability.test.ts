@@ -69,18 +69,11 @@ const baseView = {
   sortBy: 'activity' as const,
 };
 
-test('模块快捷键顺序不再包含独立 Codex 页面，全局入口按四空间顺序排列', () => {
+test('模块快捷键顺序不再包含独立 Codex 页面，全局入口按三空间顺序排列', () => {
   assert.deepEqual(MODULE_ORDER, [
     'work-panel',
     'messages',
     'team',
-    'autopilots',
-    'butler-view',
-    'workbench',
-    'todos',
-    'calendar',
-    'downloads',
-    'contacts',
     'settings',
   ]);
 });

@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { CalendarDays } from 'lucide-react';
 import { useT, type MessageKey } from '../i18n';
 import { todayKey, useTodos, type Todo } from '../stores/todos';
+import { useWorkLedger } from '../stores/workLedger';
 import { toast } from '../stores/toast';
 import { useUI } from '../stores/ui';
 import Dialog from './Dialog';
@@ -70,6 +71,7 @@ export default function TodoDialog({
         committedTo: nextCommittedTo,
         waitingFor: nextWaitingFor,
       });
+      void useWorkLedger.getState().hydrate().catch(() => undefined);
       toast.success(t('pages.todoDialog.updated'));
     } else if (source) {
       add({
@@ -79,7 +81,8 @@ export default function TodoDialog({
         committedTo: nextCommittedTo,
         waitingFor: nextWaitingFor,
       });
-      toast.success(t('pages.todoDialog.added'), { label: t('pages.todoDialog.viewAction'), onClick: () => setModule('todos') });
+      void useWorkLedger.getState().hydrate().catch(() => undefined);
+      toast.success(t('pages.todoDialog.added'), { label: t('pages.todoDialog.viewAction'), onClick: () => setModule('work-panel') });
     } else {
       add({
         note: note.trim(),
@@ -87,6 +90,7 @@ export default function TodoDialog({
         committedTo: nextCommittedTo,
         waitingFor: nextWaitingFor,
       });
+      void useWorkLedger.getState().hydrate().catch(() => undefined);
       toast.success(t('pages.todoDialog.added'));
     }
     onClose();

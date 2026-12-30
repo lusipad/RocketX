@@ -155,7 +155,7 @@ test('Work Inbox shows proactive discovery + Floating Chief Chat shows glance & 
       load('/node_modules/.vite/deps/react-dom_client.js'),
       load('/src/components/work/WorkInboxView.tsx'),
       load('/src/components/FloatingChiefChat.tsx'),
-      load('/src/pages/AutopilotsPage.tsx'),
+      load('/src/pages/TeamPage.tsx'),
       load('/src/stores/ui.ts'),
       load('/src/stores/workLedger.ts'),
       load('/src/stores/botLookAround.ts'),
@@ -204,7 +204,7 @@ test('Work Inbox shows proactive discovery + Floating Chief Chat shows glance & 
       ask: '检查 CI #50540998283 日志并定位 UI 冒烟失败原因',
       ref: { repo: 'lusipad/RocketX' },
     }]);
-    useUI.setState({ module: 'work', floatingChatOpen: true, autopilotsTab: 'autopilots' });
+    useUI.setState({ module: 'work-panel', floatingChatOpen: true, teamTab: 'autopilots' });
 
     const React = react.default ?? react;
     const host = document.getElementById('iui-test-host')!;

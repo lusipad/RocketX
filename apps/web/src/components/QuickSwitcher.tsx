@@ -105,7 +105,6 @@ export default function QuickSwitcher({
   const setWorkViewMode = useUI((s) => s.setWorkViewMode);
   const setWorkCreateDialogOpen = useUI((s) => s.setWorkCreateDialogOpen);
   const openTeamSpace = useUI((s) => s.openTeamSpace);
-  const openAutopilotsSpace = useUI((s) => s.openAutopilotsSpace);
   const toggleFloatingChat = useUI((s) => s.toggleFloatingChat);
   const openButlerConversation = useUI((s) => s.openButlerConversation);
   const me = useAuth((s) => s.user?.username);
@@ -710,46 +709,50 @@ export default function QuickSwitcher({
       return;
     }
     if (item.kind === 'squad') {
-      openTeamSpace('squads');
+      openTeamSpace('agents');
       onClose();
       return;
     }
     if (item.kind === 'routine') {
-      openAutopilotsSpace('autopilots');
+      openTeamSpace('autopilots');
       onClose();
       return;
     }
     switch (item.commandAction) {
       case 'create_work':
-        setModule('work');
+        setModule('work-panel');
         setWorkCreateDialogOpen(true);
         break;
       case 'open_inbox':
-        setModule('work');
+        setModule('work-panel');
         setWorkViewMode('inbox');
         break;
       case 'open_work_list':
-        setModule('work');
+        setModule('work-panel');
         setWorkViewMode('list');
         break;
       case 'open_work_kanban':
-        setModule('work');
+        setModule('work-panel');
         setWorkViewMode('kanban');
         break;
+      case 'open_work_calendar':
+        setModule('work-panel');
+        setWorkViewMode('calendar');
+        break;
+      case 'open_work_ado':
+        setModule('work-panel');
+        setWorkViewMode('ado');
+        break;
       case 'open_team_agents':
+      case 'open_team_squads':
+      case 'open_team_runtimes':
         openTeamSpace('agents');
         break;
-      case 'open_team_squads':
-        openTeamSpace('squads');
-        break;
-      case 'open_team_runtimes':
-        openTeamSpace('runtimes');
-        break;
       case 'open_autopilots':
-        openAutopilotsSpace('autopilots');
+        openTeamSpace('autopilots');
         break;
       case 'open_guardrails':
-        openAutopilotsSpace('guardrails');
+        openTeamSpace('guardrails');
         break;
       case 'toggle_floating_chat':
         toggleFloatingChat();

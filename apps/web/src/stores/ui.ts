@@ -11,23 +11,27 @@ import type { StartupFailure, StartupStage } from '../lib/startup';
 
 export type ModuleKey = string;
 export type ButlerTaskProvider = AiRuntimeProvider;
-export type TeamSpaceTab = 'agents' | 'squads' | 'runtimes' | 'skills' | 'usage';
+export type TeamSpaceTab = 'agents' | 'autopilots' | 'guardrails' | 'skills';
 export type AutopilotsSpaceTab = 'autopilots' | 'guardrails' | 'webhooks';
+export type WorkSpaceViewModeState = 'list' | 'kanban' | 'calendar' | 'inbox' | 'ado';
 
-/** 内置模块顺序；4 个主空间（工作 / 消息 / 团队 / 自动化）优先，其余低频工具收纳进更多。 */
+/** 内置模块顺序：3 个核心主空间（工作 / 消息 / 员工）+ 设置。 */
 export const MODULE_ORDER: ModuleKey[] = [
   'work-panel',
   'messages',
   'team',
-  'autopilots',
+  'settings',
+];
+
+const ROUTABLE_MODULES = new Set<ModuleKey>([
+  ...MODULE_ORDER,
   'butler-view',
   'workbench',
   'todos',
   'calendar',
   'downloads',
   'contacts',
-  'settings',
-];
+]);
 
 export const UI_MODULE_STORAGE_KEY = 'rcx-ui';
 export const NAV_COLLAPSED_STORAGE_KEY = 'rcx-nav-collapsed';
@@ -73,7 +77,8 @@ function readPersistedUIValue(storage: ModuleStorage | undefined = browserStorag
 
 export function migratePersistedModule(value: unknown): ModuleKey {
   if (value === 'contributions') return 'workbench';
-  return typeof value === 'string' && MODULE_ORDER.includes(value) ? value : 'messages';
+  if (value === 'autopilots') return 'team';
+  return typeof value === 'string' && ROUTABLE_MODULES.has(value) ? value : 'messages';
 }
 
 function persistedModuleValue(parsed: unknown): unknown {
@@ -164,7 +169,7 @@ function persistUIState(patch: { module?: ModuleKey; workItemStateFilter?: strin
   }
 }
 
-let moduleValidator = (module: ModuleKey) => MODULE_ORDER.includes(module);
+let moduleValidator = (module: ModuleKey) => ROUTABLE_MODULES.has(module);
 
 export function installModuleValidator(validator: (module: ModuleKey) => boolean): void {
   moduleValidator = validator;
@@ -186,7 +191,7 @@ export type ConvFilter =
 
 interface UIState {
   module: ModuleKey;
-  initialSettingsSection?: 'ai' | 'desktop';
+  initialSettingsSection?: 'ai' | 'desktop' | 'workbench' | 'advanced';
   convFilter: ConvFilter;
   /** 选中的自定义分组 id（非空时覆盖 convFilter） */
   activeFolder: string | null;
@@ -208,8 +213,8 @@ interface UIState {
   selectedAcpAgentId: string | null;
   /** 跳转到一级工作面板时待聚焦的工作卡片 ID。 */
   pendingWorkTargetId: string | null;
-  /** 一级工作空间当前视图（列表 / 看板 / 表格 / 泳道 / 甘特 / 收件箱） */
-  workViewMode: 'list' | 'kanban' | 'table' | 'swimlane' | 'gantt' | 'inbox';
+  /** 一级工作空间当前视图（列表 / 看板 / 日历 / 收件箱 / ADO 外部源） */
+  workViewMode: WorkSpaceViewModeState;
   /** 一级工作空间当前打开的工作卡 ID */
   workSelectedId: string | null;
   /** 一级工作空间当前项目筛选 */
@@ -240,7 +245,7 @@ interface UIState {
   startupStage: StartupStage;
   startupError: StartupFailure | null;
   retryStartup: () => Promise<void>;
-  setModule: (m: ModuleKey, initialSettingsSection?: 'ai' | 'desktop') => void;
+  setModule: (m: ModuleKey, initialSettingsSection?: 'ai' | 'desktop' | 'workbench' | 'advanced') => void;
   setConvFilter: (f: ConvFilter) => void;
   setActiveFolder: (id: string | null) => void;
   retainUnread: (rid: string | null) => void;
@@ -254,7 +259,7 @@ interface UIState {
   openButlerAssistant: (tab?: 'briefing' | 'cognition' | 'skills' | 'memories' | 'archive') => void;
   openWorkPanel: (targetWorkId?: string | null) => void;
   consumePendingWorkTarget: () => string | null;
-  setWorkViewMode: (mode: 'list' | 'kanban' | 'table' | 'swimlane' | 'gantt' | 'inbox') => void;
+  setWorkViewMode: (mode: WorkSpaceViewModeState) => void;
   setWorkSelectedId: (id: string | null) => void;
   setWorkProjectFilter: (project: string) => void;
   setWorkCreateDialogOpen: (open: boolean) => void;
@@ -357,9 +362,10 @@ export const useUI = create<UIState>((set) => ({
   },
   openButlerHarness: () => {
     if (!runtimeFeatures().butler) return;
-    persistUIState({ module: 'autopilots' });
+    persistUIState({ module: 'team' });
     set({
-      module: 'autopilots',
+      module: 'team',
+      teamTab: 'guardrails',
       autopilotsTab: 'guardrails',
       selectedHostedSessionKey: null,
     });
@@ -405,7 +411,7 @@ export const useUI = create<UIState>((set) => ({
     persistUIState({ module: 'team' });
     set((state) => ({
       module: 'team',
-      teamTab: 'runtimes',
+      teamTab: 'agents',
       butlerView: 'acp-hub',
       selectedHostedSessionKey: null,
       selectedAcpAgentId: agentId === undefined ? state.selectedAcpAgentId : agentId,
@@ -420,8 +426,18 @@ export const useUI = create<UIState>((set) => ({
   setAutopilotsTab: (autopilotsTab) => set({ autopilotsTab }),
   openAutopilotsSpace: (tab) => {
     if (!runtimeFeatures().butler) return;
-    persistUIState({ module: 'autopilots' });
-    set((state) => ({ module: 'autopilots', autopilotsTab: tab ?? state.autopilotsTab }));
+    if (tab === 'webhooks') {
+      persistUIState({ module: 'settings' });
+      set({ module: 'settings', initialSettingsSection: 'advanced' });
+      return;
+    }
+    const nextTeamTab: TeamSpaceTab = tab === 'guardrails' ? 'guardrails' : 'autopilots';
+    persistUIState({ module: 'team' });
+    set((state) => ({
+      module: 'team',
+      teamTab: nextTeamTab,
+      autopilotsTab: tab ?? state.autopilotsTab,
+    }));
   },
   setFloatingChatOpen: (floatingChatOpen) => set({ floatingChatOpen }),
   toggleFloatingChat: () => set((state) => ({ floatingChatOpen: !state.floatingChatOpen })),

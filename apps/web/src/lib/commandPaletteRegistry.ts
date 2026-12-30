@@ -23,6 +23,8 @@ export interface PaletteSearchItem {
     | 'open_inbox'
     | 'open_work_list'
     | 'open_work_kanban'
+    | 'open_work_calendar'
+    | 'open_work_ado'
     | 'open_team_agents'
     | 'open_team_squads'
     | 'open_team_runtimes'
@@ -66,6 +68,22 @@ export const BUILTIN_SPACE_COMMANDS: readonly PaletteSearchItem[] = [
     commandAction: 'open_work_kanban',
   },
   {
+    id: 'cmd:calendar',
+    kind: 'command',
+    title: '前往工作日历总览',
+    subtitle: '工作空间 · 日程、工作卡与 ADO 到期总览',
+    keywords: ['calendar', 'rili', '日历', '日程'],
+    commandAction: 'open_work_calendar',
+  },
+  {
+    id: 'cmd:ado',
+    kind: 'command',
+    title: '前往工作 · Azure DevOps',
+    subtitle: '工作空间 · 我的工作项、待审 PR 与构建',
+    keywords: ['ado', 'devops', 'pr', 'workbench', '工作台'],
+    commandAction: 'open_work_ado',
+  },
+  {
     id: 'cmd:floating-chat',
     kind: 'command',
     title: '展开 / 收起悬浮总管家',
@@ -76,41 +94,25 @@ export const BUILTIN_SPACE_COMMANDS: readonly PaletteSearchItem[] = [
   {
     id: 'cmd:team-agents',
     kind: 'command',
-    title: '前往团队 · 数字员工',
-    subtitle: '团队空间 · 管理 Agent 与能力配置',
-    keywords: ['team', 'agent', 'bot', 'tuandui', '团队', '员工'],
+    title: '前往员工 · 员工与引擎',
+    subtitle: '员工空间 · 管理 AI 员工与本机 CLI 引擎',
+    keywords: ['team', 'agent', 'bot', 'runtime', 'acp', 'cli', 'codex', 'claude', '员工', '引擎'],
     commandAction: 'open_team_agents',
-  },
-  {
-    id: 'cmd:team-squads',
-    kind: 'command',
-    title: '前往团队 · 协作小队',
-    subtitle: '团队空间 · 管理 Squads 与交棒记录',
-    keywords: ['squad', 'xiaodui', '小队', '协作'],
-    commandAction: 'open_team_squads',
-  },
-  {
-    id: 'cmd:team-runtimes',
-    kind: 'command',
-    title: '前往团队 · 本地运行时',
-    subtitle: '团队空间 · 扫描 CLI 与管理 ACP 运行时',
-    keywords: ['runtime', 'acp', 'cli', 'codex', 'claude', '运行时'],
-    commandAction: 'open_team_runtimes',
   },
   {
     id: 'cmd:autopilots',
     kind: 'command',
-    title: '前往自动化 · Autopilots',
-    subtitle: '自动化空间 · 巡检雷达与定时例程',
-    keywords: ['autopilot', 'routine', 'cron', '自动化', '定时'],
+    title: '前往员工 · 自动巡逻',
+    subtitle: '员工空间 · 零 Token 雷达、主动巡检与定时任务',
+    keywords: ['autopilot', 'routine', 'cron', 'radar', '自动化', '巡逻', '定时'],
     commandAction: 'open_autopilots',
   },
   {
     id: 'cmd:guardrails',
     kind: 'command',
-    title: '前往自动化 · 护栏与否决',
-    subtitle: '自动化空间 · 反向信任护栏与待否决队列',
-    keywords: ['guardrail', 'veto', 'harness', '护栏', '否决'],
+    title: '前往员工 · 权限红线',
+    subtitle: '员工空间 · 自主权限边界与待否决队列',
+    keywords: ['guardrail', 'veto', 'harness', '护栏', '红线', '否决'],
     commandAction: 'open_guardrails',
   },
   {

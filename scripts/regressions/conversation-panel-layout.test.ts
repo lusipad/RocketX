@@ -33,7 +33,8 @@ test('房间任务面板仍作为覆盖层，不收窄分组与会话列表', as
     mainPage,
     /const layoutPanelOpen = rightPanel !== null && rightPanel\.kind !== 'butler';/,
   );
-  assert.match(mainPage, /<ConversationList width=\{conversationWidth\} groupCollapsed=\{groupCollapsed\} onToggleGroups=\{toggleGroupFilter\} \/>/);
+  assert.match(mainPage, /<GroupFilter collapsed=\{groupCollapsed\} onCollapse=\{toggleGroupFilter\} \/>/);
+  assert.match(mainPage, /<ConversationList width=\{conversationWidth\} \/>/);
   assert.doesNotMatch(mainPage, /avatarOnly=\{/);
   assert.doesNotMatch(layout, /AVATAR_ONLY_CONVERSATION_WIDTH|avatarOnly/);
 });

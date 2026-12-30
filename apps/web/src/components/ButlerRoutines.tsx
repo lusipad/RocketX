@@ -93,7 +93,7 @@ function templateDraft(template: ButlerAbilityTemplate, workspaceRoot: string, t
   };
 }
 
-export default function ButlerRoutines() {
+export default function ButlerRoutines({ embedded = false }: { embedded?: boolean } = {}) {
   const { t, tp, locale } = useI18n();
   const setButlerView = useUI((state) => state.setButlerView);
   const workspaceRoot = useCodexWorkspace((state) => state.workspaceRoot);
@@ -270,22 +270,29 @@ export default function ButlerRoutines() {
     .filter((run) => !run.archived && !run.readAt)
     .map((run) => ({ routineId: routine.id, runId: run.id })));
 
+  const showToolbarFilters = !embedded || routines.length > 0;
+  const showSearch = !embedded || routines.length > 3;
+
   return (
-    <section aria-label={t('butler.routines.sectionAria')} className={`butler-scheduled-workbench${panelOpen ? ' has-detail' : ''}`}>
+    <section aria-label={t('butler.routines.sectionAria')} className={`butler-scheduled-workbench${panelOpen ? ' has-detail' : ''}${embedded ? ' is-embedded' : ''}`}>
       <h1 className="sr-only">{t('butler.routines.pageHeading')}</h1>
       <div className="butler-scheduled-master">
         <header className="butler-scheduled-master-toolbar">
-          <div role="tablist" aria-label={t('butler.routines.filterAria')}>
-            {([
-              ['all', 'butler.routines.filterAll'],
-              ['active', 'butler.routines.filterActive'],
-              ['paused', 'butler.routines.filterPaused'],
-            ] as const).map(([value, labelKey]) => (
-              <button key={value} type="button" role="tab" aria-selected={filter === value} onClick={() => setFilter(value)}>
-                {t(labelKey)}
-              </button>
-            ))}
-          </div>
+          {showToolbarFilters ? (
+            <div role="tablist" aria-label={t('butler.routines.filterAria')}>
+              {([
+                ['all', 'butler.routines.filterAll'],
+                ['active', 'butler.routines.filterActive'],
+                ['paused', 'butler.routines.filterPaused'],
+              ] as const).map(([value, labelKey]) => (
+                <button key={value} type="button" role="tab" aria-selected={filter === value} onClick={() => setFilter(value)}>
+                  {t(labelKey)}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <span className="text-xs text-ink-3">还没有已开启的定时任务，可直接新建或从模板一键开启</span>
+          )}
           <div ref={createMenuRef} className="butler-create-split">
             <button type="button" aria-label={t('butler.routines.createWithCodexAria')} onClick={() => void createWithCodex()}>
               {t('butler.routines.createSubmit')}
@@ -306,10 +313,12 @@ export default function ButlerRoutines() {
           </div>
         </header>
 
-        <label className="butler-scheduled-search">
-          <Search size={18} aria-hidden="true" />
-          <input type="search" value={query} onChange={(event) => setQuery(event.target.value)} aria-label={t('butler.routines.searchAria')} placeholder={t('butler.routines.searchAria')} />
-        </label>
+        {showSearch && (
+          <label className="butler-scheduled-search">
+            <Search size={18} aria-hidden="true" />
+            <input type="search" value={query} onChange={(event) => setQuery(event.target.value)} aria-label={t('butler.routines.searchAria')} placeholder={t('butler.routines.searchAria')} />
+          </label>
+        )}
 
         {nativeStatus === 'loading' ? (
           <p className="butler-scheduled-native-status"><Loader2 size={13} className="animate-spin motion-reduce:animate-none" />{t('butler.routines.loadingNative')}</p>
@@ -318,6 +327,7 @@ export default function ButlerRoutines() {
           <p role="alert" className="butler-scheduled-native-error"><AlertCircle size={14} />{t('butler.routines.nativeError', { error: nativeError })}</p>
         ) : null}
 
+        {!(embedded && routines.length === 0) && (
         <div className="butler-scheduled-definition-list">
           {visibleRoutines.length === 0 ? (
             <div className="butler-scheduled-empty">
@@ -349,6 +359,7 @@ export default function ButlerRoutines() {
             );
           })}
         </div>
+        )}
 
         {!normalizedQuery && filter === 'all' && suggestedTemplates.length > 0 ? (
           <section aria-label={t('butler.routines.suggestionsTitle')} className="butler-scheduled-suggestions">

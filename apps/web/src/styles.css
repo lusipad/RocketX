@@ -66,89 +66,91 @@
 
   --color-surface: var(--color-surface-4);
 
-  /* Use the base palette for the desktop shell and light mode. */
-  --color-surface-1: #e4ebf9;
-  --color-surface-2: #edf2fd;
-  --color-surface-3: #f6f8ff;
-  --color-surface-4: #fff;
-  --color-panel: #fff;
-  --color-surface-hover: #eef4ff;
-  --color-fill-1: #e8eef9;
-  --color-fill-2: #eff3fc;
-  --color-fill-3: #dbe5f6;
-  --color-fill-hover: rgb(37 81 165 / 6%);
-  --color-fill-active: rgb(38 91 229 / 11%);
-  --color-ink: #15213b;
-  --color-ink-2: #384960;
-  --color-ink-3: #596b85;
-  --color-ink-4: #8090ac;
-  --color-line: rgb(39 73 137 / 12%);
-  --color-line-strong: rgb(39 73 137 / 21%);
-  --color-line-soft: rgb(39 73 137 / 7%);
-  --color-line-hover: rgb(39 73 137 / 35%);
-  --color-primary: #265be5;
-  --color-primary-hover: #1c4ec7;
-  --color-primary-active: #183fa0;
-  --color-primary-light: #e6eeff;
-  --color-bubble-mine: #e0eaff;
-  --color-bubble-other: #fff;
-  --color-code-bg: #162441;
-  --color-code-ink: #eff5ff;
-  --shadow-raise: 0 1px 3px rgb(25 58 110 / 7%), 0 0 0 1px rgb(25 58 110 / 5%);
-  --shadow-card: 0 2px 5px rgb(0 27 85 / 3%), 0 10px 16px -6px rgb(40 73 132 / 5%);
-  --shadow-pop: 0 4px 12px rgb(25 58 110 / 8%), 0 18px 48px -12px rgb(19 48 103 / 22%);
+  /* Neutral zinc/graphite palette inspired by Antigravity & Codex App (light mode). */
+  --color-surface-1: #ededf0;
+  --color-surface-2: #f4f4f6;
+  --color-surface-3: #fafafa;
+  --color-surface-4: #ffffff;
+  --color-panel: #ffffff;
+  --color-surface-hover: #f0f0f3;
+  --color-fill-1: #eeeef1;
+  --color-fill-2: #f4f4f6;
+  --color-fill-3: #e4e4e8;
+  --color-fill-hover: rgb(24 24 27 / 5%);
+  --color-fill-active: rgb(24 24 27 / 9%);
+  --color-ink: #18181b;
+  --color-ink-2: #3f3f46;
+  --color-ink-3: #71717a;
+  --color-ink-4: #9a9aa6;
+  --color-line: rgb(24 24 27 / 10%);
+  --color-line-strong: rgb(24 24 27 / 18%);
+  --color-line-soft: rgb(24 24 27 / 6%);
+  --color-line-hover: rgb(24 24 27 / 28%);
+  --color-primary: #2563eb;
+  --color-primary-hover: #1d4ed8;
+  --color-primary-active: #1e40af;
+  --color-primary-light: #e8f0fe;
+  --color-bubble-mine: #e8f0fe;
+  --color-bubble-other: #ffffff;
+  --color-code-bg: #141417;
+  --color-code-ink: #ececef;
+  --shadow-raise: 0 1px 2px rgb(0 0 0 / 6%), 0 0 0 1px rgb(0 0 0 / 4%);
+  --shadow-card: 0 2px 6px rgb(0 0 0 / 4%), 0 8px 18px -6px rgb(0 0 0 / 6%);
+  --shadow-pop: 0 4px 12px rgb(0 0 0 / 8%), 0 18px 44px -12px rgb(0 0 0 / 18%);
 }
 
 :root {
-  --action-bg: #2b5cdd;
+  --action-bg: #2563eb;
   --action-fg: #fff;
-  --action-hover: #214dc6;
-  --rx-welcome: radial-gradient(ellipse 74% 58% at 50% 0%, #d5e6ff, #eff5ff 48%, transparent 96%), linear-gradient(#f9fbff, #f6f8ff);
-  --rx-field-border: #b6cbfb;
-  --rx-field-shadow: 0 16px 36px -9px rgb(33 72 173 / 14%), 0 2px 8px rgb(33 72 145 / 5%);
+  --action-hover: #1d4ed8;
+  --rx-welcome: radial-gradient(ellipse 70% 50% at 50% 0%, rgb(24 24 27 / 3%), transparent 85%), linear-gradient(#fafafa, #f5f5f7);
+  --rx-field-border: #d4d4dc;
+  --rx-field-shadow: 0 14px 32px -10px rgb(0 0 0 / 10%), 0 2px 8px rgb(0 0 0 / 4%);
   --motion-ease: cubic-bezier(.2, .75, .25, 1);
-  --scrim: rgb(11 28 60 / 34%);
+  --scrim: rgb(0 0 0 / 38%);
   color-scheme: light;
 }
 
 :root[data-theme='dark'] {
-  --color-surface-1: #0b1426;
-  --color-surface-2: #14213a;
-  --color-surface-3: #101a2e;
-  --color-surface-4: #1a2942;
-  --color-panel: #1c2d47;
-  --color-surface-hover: #243858;
-  --color-fill-1: #1a2942;
-  --color-fill-2: #20304c;
-  --color-fill-3: #2e4262;
-  --color-fill-hover: rgb(154 189 255 / 9%);
-  --color-fill-active: rgb(115 165 255 / 18%);
-  --color-ink: #f0f5ff;
-  --color-ink-2: #c6d4ec;
-  --color-ink-3: #a1b4d2;
-  --color-ink-4: #7d92b3;
-  --color-line: rgb(167 197 255 / 15%);
-  --color-line-strong: rgb(167 197 255 / 25%);
-  --color-line-soft: rgb(167 197 255 / 9%);
-  --color-line-hover: rgb(167 197 255 / 40%);
-  --color-primary: #91b6ff;
-  --color-primary-hover: #b2cdff;
-  --color-primary-active: #76a3ff;
-  --color-primary-light: #243e6d;
-  --color-danger: #ff8493;
-  --color-warning: #ffba6f;
-  --color-success: #59deae;
-  --color-bubble-mine: #203e71;
-  --color-bubble-other: #1a2942;
-  --color-code-bg: #091222;
-  --color-code-ink: #e2ebff;
-  --shadow-raise: 0 1px 3px rgb(2 8 22 / 22%), 0 0 0 1px rgb(171 197 255 / 10%);
-  --shadow-card: 0 2px 8px rgb(2 8 22 / 21%), 0 10px 16px -6px rgb(2 8 22 / 14%);
-  --shadow-pop: 0 4px 10px rgb(2 8 22 / 25%), 0 18px 56px -10px rgb(2 8 22 / 56%);
-  --rx-welcome: radial-gradient(ellipse 74% 58% at 50% 0%, #1c3665, #14274a 48%, transparent 96%), linear-gradient(#101c33, #101a2e);
-  --rx-field-border: #36568a;
-  --rx-field-shadow: 0 16px 36px -9px rgb(2 8 22 / 36%), 0 2px 8px rgb(2 8 22 / 15%);
-  --scrim: rgb(2 7 20 / 60%);
+  --action-bg: #3b76f6;
+  --action-hover: #2d66e5;
+  --color-surface-1: #0c0c0e;
+  --color-surface-2: #121215;
+  --color-surface-3: #0f0f12;
+  --color-surface-4: #16161a;
+  --color-panel: #1b1b20;
+  --color-surface-hover: #222228;
+  --color-fill-1: #1a1a1f;
+  --color-fill-2: #222228;
+  --color-fill-3: #2c2c34;
+  --color-fill-hover: rgb(255 255 255 / 6%);
+  --color-fill-active: rgb(255 255 255 / 11%);
+  --color-ink: #ececef;
+  --color-ink-2: #b8b8c2;
+  --color-ink-3: #8c8c98;
+  --color-ink-4: #686874;
+  --color-line: rgb(255 255 255 / 10%);
+  --color-line-strong: rgb(255 255 255 / 18%);
+  --color-line-soft: rgb(255 255 255 / 6%);
+  --color-line-hover: rgb(255 255 255 / 28%);
+  --color-primary: #6ea1ff;
+  --color-primary-hover: #8cb5ff;
+  --color-primary-active: #4c86f7;
+  --color-primary-light: #1e2d4a;
+  --color-danger: #f87171;
+  --color-warning: #fbbf24;
+  --color-success: #34d399;
+  --color-bubble-mine: #1d2b44;
+  --color-bubble-other: #18181c;
+  --color-code-bg: #09090b;
+  --color-code-ink: #e4e4e7;
+  --shadow-raise: 0 1px 2px rgb(0 0 0 / 30%), 0 0 0 1px rgb(255 255 255 / 7%);
+  --shadow-card: 0 2px 8px rgb(0 0 0 / 28%), 0 10px 18px -6px rgb(0 0 0 / 20%);
+  --shadow-pop: 0 6px 16px rgb(0 0 0 / 38%), 0 20px 56px -10px rgb(0 0 0 / 64%);
+  --rx-welcome: radial-gradient(ellipse 72% 52% at 50% 0%, rgb(255 255 255 / 4%), transparent 85%), linear-gradient(#121215, #0e0e11);
+  --rx-field-border: rgb(255 255 255 / 14%);
+  --rx-field-shadow: 0 16px 36px -9px rgb(0 0 0 / 48%), 0 2px 8px rgb(0 0 0 / 22%);
+  --scrim: rgb(0 0 0 / 64%);
   color-scheme: dark;
 }
 
@@ -2526,6 +2528,22 @@
   min-height: 0;
   overflow-y: auto;
   padding: 24px 30px 56px;
+}
+
+.butler-scheduled-workbench.is-embedded {
+  height: auto;
+  overflow: visible;
+  background: transparent;
+}
+
+.butler-scheduled-workbench.is-embedded .butler-scheduled-master {
+  padding: 0;
+  overflow: visible;
+}
+
+.butler-scheduled-workbench.is-embedded .butler-create-split > button {
+  height: 30px;
+  font-size: var(--text-xs);
 }
 
 .butler-scheduled-master-toolbar {

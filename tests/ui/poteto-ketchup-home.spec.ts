@@ -171,14 +171,15 @@ test('关联 vetoActionId 的待决 veto 与主动建议去重为 1 张卡片，
   // Even before opening Butler (while the linked suggestion is still unseen), NavRail must count 1, not 2.
   const rail = page.getByRole('navigation', { name: 'RocketX 主导航' });
   const workspaceMenu = rail.getByRole('button', { name: 'RocketX', exact: true });
-  const moreBtn = rail.locator('[data-rail-more-tools]').first();
+  const expandBtn = rail.getByRole('button', { name: '展开主导航' });
   const navRailBadge = page.getByTestId('nav-butler-proactive-badge');
-  await workspaceMenu.click();
-  await moreBtn.click();
-  await expect(rail.locator('[data-module="butler-view"]')).toHaveAccessibleName(/管家 · 1 项待关注/);
+  if (await expandBtn.isVisible()) {
+    await expandBtn.click();
+  }
+  await expect(rail.locator('[data-module="team"]')).toHaveAccessibleName(/员工 · 1 项待关注/);
   await expect(navRailBadge).toHaveText('1');
 
-  await rail.locator('[data-module="butler-view"]').click();
+  await openButlerFromNav(page);
 
   await expect(page.getByTestId('ketchup-home-surface')).toBeVisible({ timeout: 20_000 });
   const cards = page.getByTestId('ketchup-decision-card');
@@ -190,7 +191,6 @@ test('关联 vetoActionId 的待决 veto 与主动建议去重为 1 张卡片，
     .getByRole('button', { name: /^简报/ });
   await expect(ketchupBtn).toHaveText('简报1');
   await workspaceMenu.click();
-  await moreBtn.click();
   await expect(navRailBadge).toHaveText('1');
   await page.keyboard.press('Escape');
   await page.getByTitle('常用工具', { exact: true }).click();

@@ -9,7 +9,6 @@ import type {
   WorkCardStage,
 } from '../../platform/desktopCommands';
 import type { LegacyPortalTab } from './WorkDetailHeader';
-import WorkWakeupsPanel from './WorkWakeupsPanel';
 
 export const WORK_STAGE_LABELS: Record<WorkCardStage, string> = {
   triage: '待分拣',
@@ -251,11 +250,6 @@ export default function WorkInspectorSidebar({
           </ul>
         </div>
       )}
-
-      <WorkWakeupsPanel
-        todoId={card.id}
-        agents={candidateAgents.map((a) => ({ id: a.id, name: a.name }))}
-      />
 
       {sessions.length > 0 && onOpenSession && (
         <div className="mt-5 space-y-2 border-t border-line-soft pt-4">

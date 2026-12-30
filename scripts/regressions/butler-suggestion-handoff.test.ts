@@ -78,7 +78,7 @@ test('ACP 已在等授权时，修复保留在简报，空闲重试只发送一�
   assert.equal(sent.length, 1);
   assert.ok(sent[0].endsWith(ask));
   assert.equal(useUI.getState().module, 'team');
-  assert.equal(useUI.getState().teamTab, 'runtimes');
+  assert.equal(useUI.getState().teamTab, 'agents');
   assert.equal(useAcpAgents.getState().activeSessionKey, 'assigned');
   assert.equal(decisions().length, 0);
   const [suggestion] = useBotLookAround.getState().suggestions;
@@ -93,7 +93,7 @@ test('ACP 已在等授权时，修复保留在简报，空闲重试只发送一�
   useUI.setState({ module: 'butler-view', butlerView: 'ketchup' });
   await openDecisionOrigin({ accountScope: scope, item: feed.shipped[0] });
   assert.equal(useUI.getState().module, 'team');
-  assert.equal(useUI.getState().teamTab, 'runtimes');
+  assert.equal(useUI.getState().teamTab, 'agents');
   assert.equal(sent.length, 1);
   const checked = { ...suggestion, ref: { ...suggestion.ref, ciPassedAt: nowMs + 100 } };
   const result = buildKetchupFeed({ nowMs: nowMs + 200, suggestions: [checked] });
@@ -115,7 +115,7 @@ test('洞察快捷选项同样不打断现有任务，忙时不写草稿、不�
   useAcpAgents.setState(s => ({ sessions: { assigned: { ...s.sessions.assigned, status: 'ready' } } }));
   assert.ok((await approve()).ok);
   assert.equal(useUI.getState().module, 'team');
-  assert.equal(useUI.getState().teamTab, 'runtimes');
+  assert.equal(useUI.getState().teamTab, 'agents');
   assert.equal(useButlerCognition.getState().insights[0].status, 'acted');
   assert.ok(sent[0].endsWith('请先验证桌面端'));
 });
@@ -153,7 +153,7 @@ test('简报底部的新目标在助手忙时原地待重试，成功后进入�
   assert.equal(sent.length, 1);
   assert.ok(sent[0].includes(ask));
   assert.equal(useUI.getState().module, 'team');
-  assert.equal(useUI.getState().teamTab, 'runtimes');
+  assert.equal(useUI.getState().teamTab, 'agents');
   assert.equal(useAcpAgents.getState().activeSessionKey, 'assigned');
 });
 

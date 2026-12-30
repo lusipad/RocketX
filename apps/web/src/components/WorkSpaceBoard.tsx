@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
 import { dispatchWorkCardRun } from '../agent/workRunExecutor';
-import { evaluateAndDispatchDueWakeups } from '../agent/workWakeupScheduler';
 import {
   cardAssigneeKey,
   DEFAULT_WORK_FILTER_STATE,
@@ -9,7 +8,6 @@ import {
   type WorkFilterState,
 } from '../lib/workFiltering';
 import { evaluateWorkStatusTrigger } from '../lib/workTriggers';
-import { resolveWorkflowStageHandoff } from '../lib/workWorkflows';
 import type {
   NativeWorkCard,
   NativeWorkCommentRecord,
@@ -25,24 +23,17 @@ import { toast } from '../stores/toast';
 import { useUI } from '../stores/ui';
 import { useWorkLabels } from '../stores/workLabels';
 import { useWorkLedger } from '../stores/workLedger';
-import { useWorkWorkflows } from '../stores/workWorkflows';
 import WorkCardPortal from './WorkCardPortal';
-import {
-  WorkGanttView,
-  WorkSwimlaneView,
-  WorkTableView,
-} from './work/WorkAdvancedViews';
 import WorkBatchBar from './work/WorkBatchBar';
 import WorkFilterBar from './work/WorkFilterBar';
 import WorkInboxView from './work/WorkInboxView';
-import WorkflowConfigDialog from './work/WorkflowConfigDialog';
 import {
   InlineAssigneePicker,
   InlinePriorityPicker,
   InlineStagePicker,
 } from './work/WorkPickers';
 
-export type WorkSpaceViewMode = 'list' | 'kanban' | 'table' | 'swimlane' | 'gantt' | 'inbox';
+export type WorkSpaceViewMode = 'list' | 'kanban' | 'calendar' | 'inbox' | 'ado';
 
 export interface WorkSpaceBoardProps {
   viewMode: WorkSpaceViewMode;
@@ -180,8 +171,6 @@ export default function WorkSpaceBoard({
   const [batchUndo, setBatchUndo] = useState<BatchUndoEntry[] | null>(null);
   const [dragCardId, setDragCardId] = useState<string | null>(null);
   const [dropBucket, setDropBucket] = useState<DisplayBucket | null>(null);
-  const [workflowDialogOpen, setWorkflowDialogOpen] = useState(false);
-  const workflowConfig = useWorkWorkflows((s) => s.workflow);
 
   useEffect(() => {
     void hydrateLabels();
@@ -317,39 +306,6 @@ export default function WorkSpaceBoard({
         ...(nextStage === 'in_progress' ? { waitState: 'none', waitReason: null } : {}),
         ...(nextStage === 'done' ? { humanConfirmedDone: true } : {}),
       });
-      if (nextStage === 'done') {
-        void evaluateAndDispatchDueWakeups(Date.now()).catch(() => undefined);
-      }
-      const wfHandoff = resolveWorkflowStageHandoff({
-        workflow: workflowConfig,
-        prevStage,
-        nextStage,
-        cardUpdatedAt: card.updatedAt ?? card.createdAt,
-      });
-      if (wfHandoff.shouldTrigger && wfHandoff.handlerId) {
-        const wfBot =
-          wfHandoff.handlerType === 'squad'
-            ? (() => {
-                const sq = squads.find((s) => s.id === wfHandoff.handlerId);
-                return sq ? bots.find((b) => b.id === sq.leaderBotId) ?? bots[0] : bots[0];
-              })()
-            : bots.find((b) => b.id === wfHandoff.handlerId);
-        if (wfBot && !wfBot.paused) {
-          void dispatchWorkCardRun({
-            card: updatedCard,
-            agentId: wfBot.id,
-            agentName: wfBot.name,
-            runtimeLabel: wfBot.engineKind === 'acp' ? `ACP · ${wfBot.engineAgentId || 'auto'}` : 'Pi 内置',
-            triggerSource: 'workflow',
-            instruction: wfHandoff.instructions || card.state.nextStep?.trim() || card.state.goal?.trim() || card.title,
-            reason: wfHandoff.reason,
-            initiatorName: userName,
-            squadId: wfHandoff.handlerType === 'squad' ? wfHandoff.handlerId : null,
-          }).catch((err) => toast.error(err instanceof Error ? err.message : '工作流交棒失败'));
-          toast.info(`${wfHandoff.reason}：已唤醒 ${wfBot.name}`);
-          return;
-        }
-      }
       const { bot: targetBot, squadId } = resolveTargetBotForCard(updatedCard);
       if (targetBot) {
         const trigger = evaluateWorkStatusTrigger({
@@ -582,9 +538,7 @@ export default function WorkSpaceBoard({
       {([
         ['list', '列表'],
         ['kanban', '看板'],
-        ['table', '表格'],
-        ['swimlane', '泳道'],
-        ['gantt', '甘特'],
+        ['calendar', '日历'],
         ['inbox', '收件箱'],
       ] as const).map(([mode, label]) => (
         <button
@@ -598,92 +552,16 @@ export default function WorkSpaceBoard({
           {label}
         </button>
       ))}
-      <button
-        type="button"
-        onClick={() => setWorkflowDialogOpen(true)}
-        className="ml-1 rounded-md border border-line-soft px-2 py-0.5 text-xs text-ink-3 hover:bg-fill-hover hover:text-ink"
-      >
-        工作流
-      </button>
     </div>
   );
 
   // ---------- TRUE NOTIFICATION STREAM INBOX ----------
   if (viewMode === 'inbox') {
     return (
-      <>
-        <WorkInboxView
-          viewSwitcher={viewSwitcher}
-          onSelectWork={(id) => onSelectWork(id)}
-        />
-        {workflowDialogOpen && <WorkflowConfigDialog onClose={() => setWorkflowDialogOpen(false)} />}
-      </>
-    );
-  }
-
-  // ---------- ADVANCED VIEWS: TABLE / SWIMLANE / GANTT ----------
-  if (viewMode === 'table' || viewMode === 'swimlane' || viewMode === 'gantt') {
-    const viewTitle = viewMode === 'table' ? '表格' : viewMode === 'swimlane' ? '泳道' : '甘特图';
-    return (
-      <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-surface-4">
-        <header className="flex h-11 shrink-0 items-center justify-between border-b border-line-soft px-5 text-xs">
-          <div className="flex items-center gap-2">
-            <span className="font-medium text-ink">
-              {projectFilter === 'all' ? viewTitle : `${projectFilter} · ${viewTitle}`}
-            </span>
-            <span className="tabular-nums text-ink-4">{openCount}</span>
-          </div>
-          <div className="flex items-center gap-3">
-            {viewSwitcher}
-            <button type="button" onClick={onCreateWork} className="text-ink-3 hover:text-ink">
-              + 新建
-            </button>
-          </div>
-        </header>
-        <WorkFilterBar
-          filter={filter}
-          onChange={setFilter}
-          userName={userName}
-          bots={bots}
-          squads={squads}
-          labels={labels}
-          showGroupBy={false}
-        />
-        {viewMode === 'table' && (
-          <WorkTableView
-            cards={filteredOpenCards}
-            userName={userName}
-            bots={bots}
-            squads={squads}
-            onSelectWork={(id) => onSelectWork(id)}
-            onUpdateStage={(c, s) => void transitionCardStageWithTrigger(c, s)}
-            onUpdatePriority={(id, p) => void updateCard(id, { priority: p })}
-            onUpdateAssignee={(id, t, aid) =>
-              void updateCard(id, {
-                ownerKind: t === 'human' ? 'human' : 'ai_dispatched',
-                assigneeType: t,
-                assigneeId: aid,
-              })
-            }
-          />
-        )}
-        {viewMode === 'swimlane' && (
-          <WorkSwimlaneView
-            cards={filteredOpenCards}
-            userName={userName}
-            bots={bots}
-            squads={squads}
-            onSelectWork={(id) => onSelectWork(id)}
-          />
-        )}
-        {viewMode === 'gantt' && (
-          <WorkGanttView
-            cards={filteredOpenCards}
-            onSelectWork={(id) => onSelectWork(id)}
-          />
-        )}
-        {workflowDialogOpen && <WorkflowConfigDialog onClose={() => setWorkflowDialogOpen(false)} />}
-      </div>
+      <WorkInboxView
+        viewSwitcher={viewSwitcher}
+        onSelectWork={(id) => onSelectWork(id)}
+      />
     );
   }
 
@@ -897,25 +775,34 @@ export default function WorkSpaceBoard({
         </div>
       </header>
 
-      <WorkFilterBar
-        filter={filter}
-        onChange={setFilter}
-        userName={userName}
-        bots={bots}
-        squads={squads}
-        labels={labels}
-      />
+      {(cards.length > 0 || filter.search.trim().length > 0) && (
+        <WorkFilterBar
+          filter={filter}
+          onChange={setFilter}
+          userName={userName}
+          bots={bots}
+          squads={squads}
+          labels={labels}
+        />
+      )}
 
       <div className="min-h-0 flex-1 overflow-y-auto pb-14">
         {openCount === 0 && doneCards.length === 0 ? (
-          <div className="flex flex-col items-center justify-center gap-3 py-20 text-xs text-ink-3">
-            <span>没有匹配的工作项</span>
+          <div className="flex flex-col items-center justify-center gap-3 py-24 text-center">
+            <p className="text-sm font-medium text-ink">
+              {cards.length === 0 ? '还没有工作项' : '没有符合筛选条件的工作项'}
+            </p>
+            <p className="max-w-xs text-xs text-ink-3">
+              {cards.length === 0
+                ? '新建一项工作交给员工推进，或在侧栏接入 Azure DevOps 自动同步。'
+                : '可以清空筛选条件，或直接新建一项工作。'}
+            </p>
             <button
               type="button"
               onClick={onCreateWork}
-              className="rounded-md bg-ink px-3 py-1.5 font-medium text-surface-1 hover:opacity-90"
+              className="mt-1 rounded-lg bg-(--action-bg) px-3.5 py-1.5 text-xs font-medium text-(color:--action-fg) transition-colors hover:bg-(--action-hover)"
             >
-              新建一项工作
+              新建工作
             </button>
           </div>
         ) : (
@@ -1076,7 +963,6 @@ export default function WorkSpaceBoard({
         onUndo={() => void handleBatchUndo()}
         onClear={() => setSelectedIds(new Set())}
       />
-      {workflowDialogOpen && <WorkflowConfigDialog onClose={() => setWorkflowDialogOpen(false)} />}
     </div>
   );
 }

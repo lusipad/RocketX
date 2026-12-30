@@ -120,7 +120,7 @@ test('Issue #402: slow pi_runtime_probe never blocks Calendar/To-Dos and restore
   const nav = page.getByRole('navigation', { name: 'RocketX 主导航' });
   const messagesBtn = nav.getByRole('button', { name: /消息/ });
   await expect(messagesBtn).toBeVisible();
-  await expect(nav.locator('[data-rail-more-tools]')).toBeVisible();
+  await expect(nav.locator('[data-rail-search]')).toBeVisible();
 
   // While pi_runtime_probe is still pending, Butler lands on Ketchup and conversation view shows non-blocking probing message
   await openButlerFromNav(page);

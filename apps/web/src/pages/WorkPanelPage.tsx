@@ -1,28 +1,23 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  BookOpen,
-  Bookmark,
+  Calendar,
   FolderKanban,
+  GitPullRequest,
   Inbox,
   List,
   Plus,
   Square,
   SquareKanban,
-  Tag,
-  Trash2,
   UserCheck,
 } from 'lucide-react';
 import '../agent/acpButlerWiring';
 import '../agent/codexHostTools';
 import { cancelWorkCardRun } from '../agent/workRunExecutor';
-import { evaluateAndDispatchDueWakeups } from '../agent/workWakeupScheduler';
 import AppCloseSurvivalBridge from '../components/AppCloseSurvivalBridge';
 import BotWakeupBridge from '../components/BotWakeupBridge';
-import NeedsYouDrawer, { useGlobalAttentionBridge } from '../components/NeedsYouDrawer';
 import SpaceSidebarShell from '../components/SpaceSidebarShell';
 import WorkSpaceBoard, { type WorkSpaceViewMode } from '../components/WorkSpaceBoard';
 import CreateWorkDialog from '../components/work/CreateWorkDialog';
-import LabelManagerDialog from '../components/work/LabelManagerDialog';
 import WorkProjectDetail from '../components/work/WorkProjectDetail';
 import { countWorkAttention } from '../lib/workCardDigest';
 import { subscribeButlerAccountSelection } from '../platform/butlerAccountReady';
@@ -32,12 +27,12 @@ import { useBotTrust } from '../stores/botTrust';
 import { resolveButlerAccountScope } from '../stores/butlerMemory';
 import { toast } from '../stores/toast';
 import { useUI } from '../stores/ui';
+import { useWorkbench } from '../stores/workbench';
 import { classifyNotificationTab, useWorkInbox } from '../stores/workInbox';
 import { useWorkLedger } from '../stores/workLedger';
 import { useWorkProjects } from '../stores/workProjects';
-import { useWorkViews } from '../stores/workViews';
-import { useWorkWakeups } from '../stores/workWakeups';
-import DocsPage from './DocsPage';
+import CalendarPage from './CalendarPage';
+import WorkbenchPage from './WorkbenchPage';
 
 const STUCK_THRESHOLD_MS = 10 * 60 * 1000;
 
@@ -49,17 +44,17 @@ function formatElapsedCompact(startedAt: number, now: number): string {
   return `${Math.floor(min / 60)}h`;
 }
 
-type ActiveCanvasMode = 'board' | 'my_issues' | 'project_detail' | 'docs';
+type ActiveCanvasMode = 'board' | 'my_issues' | 'project_detail' | 'calendar' | 'ado';
 
 /**
- * 一级「工作」空间：统一 SpaceSidebarShell + paper-in-shell 画布。
- * 整合收件箱 / 我的工作 / 全部工作 / 看板 / 知识文档 / 实时运行队列 / 一等项目实体 / 自定义视图 / 标签管理。
+ * 一级「工作」空间：统一所有要办的事。
+ * 收件箱（唯一待拍板入口） + 列表 / 看板 / 日历（时间总览） + 项目 + ADO 外部数据源。
  */
 export default function WorkPanelPage() {
-  useGlobalAttentionBridge();
   const scope = useAuth(() => resolveButlerAccountScope());
   const pendingWorkTargetId = useUI((state) => state.pendingWorkTargetId);
   const consumePendingWorkTarget = useUI((state) => state.consumePendingWorkTarget);
+  const setModule = useUI((state) => state.setModule);
 
   const subView = useUI((s) => s.workViewMode);
   const setSubView = useUI((s) => s.setWorkViewMode);
@@ -70,6 +65,7 @@ export default function WorkPanelPage() {
   const creatingWork = useUI((s) => s.workCreateDialogOpen);
   const setCreatingWork = useUI((s) => s.setWorkCreateDialogOpen);
 
+  const adoConnected = useWorkbench((s) => Boolean(s.config?.adoBase));
   const cards = useWorkLedger((state) => state.cards);
   const runs = useWorkLedger((state) => state.runs);
   const sessions = useWorkLedger((state) => state.sessions);
@@ -86,19 +82,13 @@ export default function WorkPanelPage() {
   const hydrateProjects = useWorkProjects((state) => state.hydrate);
   const ensureProjectsFromCards = useWorkProjects((state) => state.ensureFromCards);
   const upsertProject = useWorkProjects((state) => state.upsertProject);
-  const customViews = useWorkViews((state) => state.views);
-  const hydrateViews = useWorkViews((state) => state.hydrate);
-  const upsertView = useWorkViews((state) => state.upsertView);
-  const deleteView = useWorkViews((state) => state.deleteView);
-  const hydrateWakeups = useWorkWakeups((state) => state.hydrate);
 
-  const [canvasMode, setCanvasMode] = useState<ActiveCanvasMode>('board');
+  const [canvasMode, setCanvasMode] = useState<ActiveCanvasMode>(() =>
+    subView === 'calendar' ? 'calendar' : subView === 'ado' ? 'ado' : 'board',
+  );
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
-  const [labelManagerOpen, setLabelManagerOpen] = useState(false);
   const [addingProject, setAddingProject] = useState(false);
   const [newProjectTitle, setNewProjectTitle] = useState('');
-  const [addingView, setAddingView] = useState(false);
-  const [newViewName, setNewViewName] = useState('');
   const [nowTick, setNowTick] = useState(() => Date.now());
 
   useEffect(() => {
@@ -106,9 +96,7 @@ export default function WorkPanelPage() {
     void hydrateInbox();
     hydrateLookAround(scope);
     void hydrateProjects();
-    void hydrateViews();
-    void hydrateWakeups();
-  }, [hydrate, hydrateInbox, hydrateLookAround, hydrateProjects, hydrateViews, hydrateWakeups, scope]);
+  }, [hydrate, hydrateInbox, hydrateLookAround, hydrateProjects, scope]);
 
   // Auto-migrate historical `projectKey` strings into first-class Project entities
   useEffect(() => {
@@ -116,14 +104,6 @@ export default function WorkPanelPage() {
       void ensureProjectsFromCards(cards);
     }
   }, [cards, ensureProjectsFromCards]);
-
-  // Periodic background Wakeup evaluation (zero-token pure condition checks)
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      void evaluateAndDispatchDueWakeups(Date.now()).catch(() => undefined);
-    }, 30_000);
-    return () => window.clearInterval(timer);
-  }, []);
 
   useEffect(() => subscribeButlerAccountSelection(() => setSelectedWorkId(null)), [setSelectedWorkId]);
 
@@ -151,7 +131,7 @@ export default function WorkPanelPage() {
       ) {
         return;
       }
-      if (e.key.toLowerCase() === 'c' && !creatingWork && canvasMode !== 'docs') {
+      if (e.key.toLowerCase() === 'c' && !creatingWork && canvasMode !== 'calendar' && canvasMode !== 'ado') {
         e.preventDefault();
         setCreatingWork(true);
       }
@@ -252,6 +232,20 @@ export default function WorkPanelPage() {
   );
 
   const selectSubView = (next: WorkSpaceViewMode) => {
+    if (next === 'calendar') {
+      setCanvasMode('calendar');
+      setActiveProjectId(null);
+      setSubView('calendar');
+      setSelectedWorkId(null);
+      return;
+    }
+    if (next === 'ado') {
+      setCanvasMode('ado');
+      setActiveProjectId(null);
+      setSubView('ado');
+      setSelectedWorkId(null);
+      return;
+    }
     setCanvasMode('board');
     setActiveProjectId(null);
     setSubView(next);
@@ -277,24 +271,6 @@ export default function WorkPanelPage() {
     }
   };
 
-  const handleSaveCustomView = async () => {
-    const name = newViewName.trim();
-    if (!name) return;
-    try {
-      await upsertView({
-        name,
-        filtersJson: JSON.stringify({ project: selectedProject }),
-        viewMode: subView,
-        pinned: true,
-      });
-      setNewViewName('');
-      setAddingView(false);
-      toast.info(`已保存视图「${name}」`);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存视图失败');
-    }
-  };
-
   return (
     <div className="rx-space-shell flex h-full min-h-0 min-w-0 flex-1 overflow-hidden">
       <SpaceSidebarShell
@@ -310,7 +286,7 @@ export default function WorkPanelPage() {
           </button>
         }
       >
-        <nav className="flex flex-col gap-0.5">
+        <nav aria-label="工作导航" className="flex flex-col gap-0.5">
           <button
             type="button"
             onClick={() => selectSubView('inbox')}
@@ -386,20 +362,16 @@ export default function WorkPanelPage() {
 
           <button
             type="button"
-            onClick={() => {
-              setCanvasMode('docs');
-              setActiveProjectId(null);
-              setSelectedWorkId(null);
-            }}
+            onClick={() => selectSubView('calendar')}
             className={`flex h-7 w-full items-center justify-between rounded-md px-2 text-xs transition-colors ${
-              canvasMode === 'docs'
+              canvasMode === 'calendar'
                 ? 'bg-fill-active font-medium text-ink'
                 : 'text-ink-3 hover:bg-fill-hover hover:text-ink'
             }`}
           >
             <span className="flex items-center gap-2 truncate">
-              <BookOpen size={14} className="shrink-0 opacity-75" />
-              <span>知识文档</span>
+              <Calendar size={14} className="shrink-0 opacity-75" />
+              <span>日历</span>
             </span>
           </button>
         </nav>
@@ -528,70 +500,26 @@ export default function WorkPanelPage() {
           </div>
         </div>
 
-        {/* Custom Views & Labels Manager */}
+        {/* External Sources (ADO) */}
         <div>
           <div className="mb-1 flex items-center justify-between px-2 text-xs text-ink-4">
-            <span>自定义视图</span>
-            <button
-              type="button"
-              onClick={() => setAddingView((v) => !v)}
-              title="将当前视图保存为自定义视图"
-              className="rounded p-0.5 hover:bg-fill-hover hover:text-ink"
-            >
-              <Plus size={11} />
-            </button>
+            <span>外部数据源</span>
           </div>
-          {addingView && (
-            <div className="mb-1.5 flex items-center gap-1 px-1.5">
-              <input
-                autoFocus
-                type="text"
-                value={newViewName}
-                onChange={(e) => setNewViewName(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') void handleSaveCustomView();
-                  if (e.key === 'Escape') setAddingView(false);
-                }}
-                placeholder="视图名称…"
-                className="min-w-0 flex-1 rounded border border-line bg-surface-4 px-1.5 py-0.5 text-xs text-ink outline-none"
-              />
-            </div>
-          )}
           <div className="flex flex-col gap-0.5">
-            {customViews.map((v) => (
-              <div key={v.id} className="group flex items-center justify-between rounded-md px-2 py-1 text-xs text-ink-3 hover:bg-fill-hover hover:text-ink">
-                <button
-                  type="button"
-                  onClick={() => {
-                    try {
-                      const parsed = JSON.parse(v.filtersJson) as { project?: string };
-                      setSelectedProject(parsed.project || 'all');
-                    } catch {
-                      setSelectedProject('all');
-                    }
-                    selectSubView((v.viewMode as WorkSpaceViewMode) || 'list');
-                  }}
-                  className="flex min-w-0 flex-1 items-center gap-1.5 truncate text-left"
-                >
-                  <Bookmark size={11} className="shrink-0 opacity-70" />
-                  <span className="truncate">{v.name}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void deleteView(v.id)}
-                  className="hidden rounded p-0.5 text-ink-4 hover:text-danger group-hover:block"
-                >
-                  <Trash2 size={10} />
-                </button>
-              </div>
-            ))}
             <button
               type="button"
-              onClick={() => setLabelManagerOpen(true)}
-              className="mt-1 flex h-7 w-full items-center gap-2 rounded-md px-2 text-xs text-ink-3 transition-colors hover:bg-fill-hover hover:text-ink"
+              onClick={() => selectSubView('ado')}
+              className={`flex h-7 w-full items-center justify-between rounded-md px-2 text-xs transition-colors ${
+                canvasMode === 'ado'
+                  ? 'bg-fill-active font-medium text-ink'
+                  : 'text-ink-3 hover:bg-fill-hover hover:text-ink'
+              }`}
             >
-              <Tag size={12} className="shrink-0 opacity-75" />
-              <span>管理标签</span>
+              <span className="flex items-center gap-2 truncate">
+                <GitPullRequest size={13} className="shrink-0 opacity-75" />
+                <span>Azure DevOps</span>
+              </span>
+              <span className={`h-1.5 w-1.5 rounded-full ${adoConnected ? 'bg-success' : 'bg-ink-4/40'}`} />
             </button>
           </div>
         </div>
@@ -600,8 +528,27 @@ export default function WorkPanelPage() {
       {/* Hairline Paper Frame Canvas */}
       <main className="flex min-h-0 min-w-0 flex-1 flex-col py-2 pr-2 pl-2 md:pl-0">
         <div className="rx-paper-frame flex min-h-0 flex-1 flex-col overflow-hidden">
-          {canvasMode === 'docs' ? (
-            <DocsPage embedded />
+          {canvasMode === 'calendar' ? (
+            <CalendarPage />
+          ) : canvasMode === 'ado' ? (
+            adoConnected ? (
+              <WorkbenchPage />
+            ) : (
+              <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+                <GitPullRequest size={28} className="text-ink-3" />
+                <div className="text-sm font-medium text-ink">尚未连接 Azure DevOps</div>
+                <p className="max-w-sm text-xs leading-relaxed text-ink-3">
+                  连接 ADO 后，待审 PR、我的工作项和构建状态会自动汇总到工作空间与日历总览，并可一键转为工作推进。
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setModule('settings', 'workbench')}
+                  className="rounded-lg bg-primary px-4 py-1.5 text-xs font-medium text-white hover:opacity-90"
+                >
+                  前往设置连接 ADO
+                </button>
+              </div>
+            )
           ) : canvasMode === 'project_detail' && activeProject ? (
             <WorkProjectDetail
               project={activeProject}
@@ -645,9 +592,6 @@ export default function WorkPanelPage() {
         />
       )}
 
-      {labelManagerOpen && <LabelManagerDialog onClose={() => setLabelManagerOpen(false)} />}
-
-      <NeedsYouDrawer />
       <AppCloseSurvivalBridge />
       <BotWakeupBridge accountScope={scope} />
     </div>

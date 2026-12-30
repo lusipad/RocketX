@@ -122,10 +122,10 @@
 
 /* Miniature previews remain light and dark regardless of the active theme. */
 .rx-theme-preview {
-  --example-base: #f6f8ff;
-  --example-ink: #15213b;
+  --example-base: #fafafa;
+  --example-ink: #18181b;
   --example-card: #fff;
-  --example-rail: #182b50;
+  --example-rail: #141417;
   position: relative;
   overflow: hidden;
   width: 100%;
@@ -136,15 +136,15 @@
 }
 
 .rx-theme-preview[data-mode='dark'] {
-  --example-base: #101a2e;
-  --example-ink: #dce8ff;
-  --example-card: #1a2942;
-  --example-rail: #0b152a;
+  --example-base: #0f0f12;
+  --example-ink: #ececef;
+  --example-card: #16161a;
+  --example-rail: #0c0c0e;
 }
 
 .rx-theme-preview[data-mode='system'] {
-  --example-base: linear-gradient(115deg, #f6f8ff 50%, #101a2e 50%);
-  --example-card: linear-gradient(115deg, #fff 21%, #1a2942 21%);
+  --example-base: linear-gradient(115deg, #fafafa 50%, #0f0f12 50%);
+  --example-card: linear-gradient(115deg, #fff 21%, #16161a 21%);
 }
 
 .rx-theme-preview::before,

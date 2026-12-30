@@ -30,6 +30,9 @@ import {
   type CalendarView,
 } from '../stores/calendar';
 import { useTodos, todayKey, isOverdue, type Todo } from '../stores/todos';
+import { useWorkLedger } from '../stores/workLedger';
+import { useUI } from '../stores/ui';
+import type { NativeWorkCard } from '../platform/desktopCommands';
 import { adoDateToLocal, isWorkItemDone, useWorkbench, type WorkItem } from '../stores/workbench';
 import { openExternal } from '../lib/client';
 import CalendarEventDialog from '../components/CalendarEventDialog';
@@ -63,9 +66,9 @@ const WEEKDAY_KEYS: readonly MessageKey[] = [
   'nav.date.weekday.6',
 ];
 
-/** 日程+待办+工作台的统一条目 */
+/** 日程+待办+工作卡+工作台的统一条目 */
 interface UnifiedItem {
-  type: 'event' | 'todo' | 'workitem';
+  type: 'event' | 'todo' | 'workitem' | 'workcard';
   id: string;
   title: string;
   time?: string;
@@ -73,14 +76,15 @@ interface UnifiedItem {
   done?: boolean;
   overdue?: boolean;
   repeat?: boolean;
-  source: 'manual' | 'todo' | 'ado';
-  raw: CalendarEvent | Todo | WorkItem;
+  source: 'manual' | 'todo' | 'ado' | 'work';
+  raw: CalendarEvent | Todo | WorkItem | NativeWorkCard;
 }
 
 function unifyForDate(
   events: CalendarEvent[],
   todos: Todo[],
   workItems: WorkItem[],
+  workCards: NativeWorkCard[],
   dateStr: string,
   emptyContent: string,
 ): UnifiedItem[] {
@@ -122,7 +126,9 @@ function unifyForDate(
     });
   }
 
+  const todoIds = new Set<string>();
   for (const todo of todos) {
+    todoIds.add(todo.id);
     if (todo.due !== dateStr) continue;
     items.push({
       type: 'todo',
@@ -133,6 +139,24 @@ function unifyForDate(
       overdue: isOverdue(todo, today),
       source: 'todo',
       raw: todo,
+    });
+  }
+
+  for (const card of workCards) {
+    if (todoIds.has(card.id)) continue;
+    const due = card.due?.slice(0, 10);
+    if (!due || due !== dateStr || card.state.waitState === 'canceled') continue;
+    const isDone = Boolean(card.done || card.state.stage === 'done');
+    const cardOverdue = due < today && !isDone;
+    items.push({
+      type: 'workcard',
+      id: card.id,
+      title: card.title,
+      color: cardOverdue ? '#f54a45' : isDone ? '#8f959e' : '#2563eb',
+      done: isDone,
+      overdue: cardOverdue,
+      source: 'work',
+      raw: card,
     });
   }
 
@@ -161,10 +185,12 @@ function MonthCell({
   events,
   todos,
   workItems,
+  workCards,
   onSelect,
   onDateKey,
   onShowAgenda,
   onPick,
+  onPickWorkCard,
   onCreate,
   onToggleDone,
 }: {
@@ -176,10 +202,12 @@ function MonthCell({
   events: CalendarEvent[];
   todos: Todo[];
   workItems: WorkItem[];
+  workCards: NativeWorkCard[];
   onSelect: () => void;
   onDateKey: (event: KeyboardEvent<HTMLButtonElement>, date: Date) => void;
   onShowAgenda: () => void;
   onPick: (e: CalendarEvent) => void;
+  onPickWorkCard: (cardId: string) => void;
   onCreate: () => void;
   onToggleDone: (id: string, date: string) => void;
 }) {
@@ -212,6 +240,13 @@ function MonthCell({
       label: todo.note || todo.excerpt || todo.title || t('pages.todos.emptyContent'),
       done: todo.done,
       onClick: onShowAgenda,
+    })),
+    ...workCards.map((card) => ({
+      key: `c${card.id}`,
+      color: dayKey < todayKey() ? '#f54a45' : '#0ea5e9',
+      label: card.title,
+      done: Boolean(card.done || card.state.stage === 'done'),
+      onClick: () => onPickWorkCard(card.id),
     })),
     ...workItems.map((w) => ({
       key: `w${w.id}`,
@@ -497,17 +532,34 @@ export default function CalendarPage() {
     return [date];
   }, [view, gridAnchor]);
 
+  const workCards = useWorkLedger((s) => s.cards);
+
   // 一次按日期分组，避免每个格子扫描全部工作项。同月切换选中日期时复用索引。
   const month = useMemo(() => {
     if (view !== 'month') return null;
     const eventMap = eventsInRange(events, gridDates);
     const days = gridDates.map((date) => {
       const key = dateKey(date);
-      return { date, key, events: eventMap.get(key) ?? [], todos: [] as Todo[], workItems: [] as WorkItem[] };
+      return {
+        date,
+        key,
+        events: eventMap.get(key) ?? [],
+        todos: [] as Todo[],
+        workItems: [] as WorkItem[],
+        workCards: [] as NativeWorkCard[],
+      };
     });
     const byDate = new Map(days.map((day) => [day.key, day]));
+    const todoIdSet = new Set<string>();
     for (const todo of todos) {
+      todoIdSet.add(todo.id);
       if (todo.due && !todo.done) byDate.get(todo.due)?.todos.push(todo);
+    }
+    for (const card of workCards) {
+      if (todoIdSet.has(card.id)) continue;
+      if (card.due && !card.done && card.state.stage !== 'done' && card.state.waitState !== 'canceled') {
+        byDate.get(card.due.slice(0, 10))?.workCards.push(card);
+      }
     }
     for (const item of workItems) {
       const due = adoDateToLocal(item.dueDate);
@@ -516,21 +568,22 @@ export default function CalendarPage() {
     // 以每周日程最多的一天计算最小行高，最多三项和一行折叠入口。
     const rows = Array.from({ length: days.length / 7 }, (_, index) => {
       const week = days.slice(index * 7, index * 7 + 7);
-      const items = Math.max(...week.map((day) => day.events.length + day.todos.length + day.workItems.length));
+      const items = Math.max(
+        ...week.map((day) => day.events.length + day.todos.length + day.workCards.length + day.workItems.length),
+      );
       return `minmax(${Math.max(5, 3 + Math.min(items, 4) * 1.5)}rem, 1fr)`;
     }).join(' ');
     return { days, rows };
-  }, [view, gridDates, events, todos, workItems]);
+  }, [view, gridDates, events, todos, workItems, workCards]);
   const emptyTodoContent = t('pages.todos.emptyContent');
-
   const selectedItems = useMemo(
-    () => (selectedDate ? unifyForDate(events, todos, workItems, selectedDate, emptyTodoContent) : []),
-    [events, todos, workItems, selectedDate, today, emptyTodoContent],
+    () => (selectedDate ? unifyForDate(events, todos, workItems, workCards, selectedDate, emptyTodoContent) : []),
+    [events, todos, workItems, workCards, selectedDate, today, emptyTodoContent],
   );
 
   const todayItems = useMemo(
-    () => unifyForDate(events, todos, workItems, today, emptyTodoContent),
-    [events, todos, workItems, today, emptyTodoContent],
+    () => unifyForDate(events, todos, workItems, workCards, today, emptyTodoContent),
+    [events, todos, workItems, workCards, today, emptyTodoContent],
   );
 
   const handleItemClick = (item: UnifiedItem) => {
@@ -538,6 +591,8 @@ export default function CalendarPage() {
       setDialog({ mode: 'edit', event: item.raw as CalendarEvent });
     } else if (item.type === 'todo') {
       toggleTodo(item.id);
+    } else if (item.type === 'workcard') {
+      useUI.getState().openWorkPanel(item.id);
     } else if (item.type === 'workitem') {
       // 走 openExternal：桌面端 webview 的 window.open 打不开系统浏览器，点了没反应
       const w = item.raw as WorkItem;
@@ -663,6 +718,7 @@ export default function CalendarPage() {
                   events={day.events}
                   todos={day.todos}
                   workItems={day.workItems}
+                  workCards={day.workCards}
                   onDateKey={moveDate}
                   onSelect={() => selectDate(day.key)}
                   onShowAgenda={() => {
@@ -670,6 +726,7 @@ export default function CalendarPage() {
                     setAgendaOpen(true);
                   }}
                   onPick={(e) => setDialog({ mode: 'edit', event: e })}
+                  onPickWorkCard={(cardId) => useUI.getState().openWorkPanel(cardId)}
                   onCreate={() => {
                     selectDate(day.key);
                     setDialog({ mode: 'create', defaultDate: day.key });

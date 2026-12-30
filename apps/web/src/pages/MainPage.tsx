@@ -17,6 +17,7 @@ import {
 } from '../lib/tray';
 import { totalUnread } from '../lib/unread';
 import NavRail from '../components/NavRail';
+import GroupFilter from '../components/GroupFilter';
 import ConversationList from '../components/ConversationList';
 import ChatArea from '../components/ChatArea';
 import QuickSwitcher from '../components/QuickSwitcher';
@@ -388,7 +389,6 @@ export default function MainPage() {
 
   const frame = windowWidth < 1024 ? 'mobile'
     : module === 'butler-view' && !sidebarClosed ? 'assistant'
-    : module === 'messages' && !localMode && !needsReauth && conversationWidth >= 228 ? 'messages'
     : undefined;
 
   return (
@@ -399,8 +399,11 @@ export default function MainPage() {
       <div data-module={module} className="rcx-app-stage flex min-h-0 min-w-0 flex-1 overflow-hidden bg-surface-3">
         {module === 'messages' ? (localMode ? <LoginPage embedded /> : needsReauth ? <LoginPage embedded /> : (
           <>
+            {!singlePane && (
+              <GroupFilter collapsed={groupCollapsed} onCollapse={toggleGroupFilter} />
+            )}
             {(!singlePane || !hasActiveRoom) && (
-              <ConversationList width={conversationWidth} groupCollapsed={groupCollapsed} onToggleGroups={toggleGroupFilter} />
+              <ConversationList width={conversationWidth} />
             )}
             {!singlePane && <div
               role="separator"

@@ -16,7 +16,6 @@ import {
   MessageCircle,
   MessageCirclePlus,
   MessagesSquare,
-  MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
@@ -87,13 +86,14 @@ const CORE_MODULE_LABEL_KEYS: Record<string, MessageKey> = {
   contacts: 'nav.module.contacts',
 };
 
-/** 4 个静谧主空间：工作 / 消息 / 团队 / 自动化；其余低频工具收纳至底部「更多」。 */
-const PRIMARY_SPACE_IDS = new Set(['work-panel', 'messages', 'team', 'autopilots']);
-const SECONDARY_TOOL_IDS = new Set(['todos', 'calendar', 'workbench', 'contacts', 'downloads', 'butler-view']);
-const HIDDEN_MODULE_IDS = new Set<string>();
+/** 3 个极简主空间：工作 / 消息 / 员工；总管家作为全局幕僚长随时呼出。 */
+const PRIMARY_SPACE_IDS = new Set(['work-panel', 'messages', 'team']);
+const SECONDARY_TOOL_IDS = new Set<string>();
+const HIDDEN_MODULE_IDS = new Set(['autopilots', 'todos', 'calendar', 'workbench', 'contacts', 'downloads', 'butler-view']);
 const KNOWN_CORE_MODULE_IDS = new Set([
   ...PRIMARY_SPACE_IDS,
   ...SECONDARY_TOOL_IDS,
+  ...HIDDEN_MODULE_IDS,
 ]);
 
 /** One ordering drives both the visible navigation and its keyboard shortcuts. */
@@ -113,7 +113,6 @@ export default function NavRail({ frame, onOpenShortcuts }: { frame?: 'assistant
   const toggleNavRailCollapsed = useUI((s) => s.toggleNavRailCollapsed);
   const floatingChatOpen = useUI((s) => s.floatingChatOpen);
   const toggleFloatingChat = useUI((s) => s.toggleFloatingChat);
-  const [moreToolsOpen, setMoreToolsOpen] = useState(false);
 
   const registeredModules = useKernelContributions('nav.module');
   const resolveModuleLabel = (id: string, owner: string | undefined, fallback: string): string => {
@@ -146,11 +145,10 @@ export default function NavRail({ frame, onOpenShortcuts }: { frame?: 'assistant
     if (needsReauth && module.key === 'contacts') return false;
     return true;
   });
-  const primaryOrder = ['work-panel', 'messages', 'team', 'autopilots'];
+  const primaryOrder = ['work-panel', 'messages', 'team'];
   const primarySpaces = visibleModules
     .filter((module) => PRIMARY_SPACE_IDS.has(module.key))
     .sort((a, b) => primaryOrder.indexOf(a.key) - primaryOrder.indexOf(b.key));
-  const secondaryTools = visibleModules.filter((module) => SECONDARY_TOOL_IDS.has(module.key));
   const moduleSections = [
     {
       id: 'primary',
@@ -212,7 +210,6 @@ export default function NavRail({ frame, onOpenShortcuts }: { frame?: 'assistant
   const [confirmLogout, setConfirmLogout] = useState(false);
   const plusMenuRef = useRef<HTMLDivElement>(null);
   const plusButtonRef = useRef<HTMLButtonElement>(null);
-  const moreToolsButtonRef = useRef<HTMLButtonElement>(null);
 
   const closeCreateDialog = () => {
     setDialog(null);
@@ -367,27 +364,16 @@ export default function NavRail({ frame, onOpenShortcuts }: { frame?: 'assistant
   const panelOpen = useChat(s => s.rightPanel !== null);
   const [narrowRail, setNarrowRail] = useState(false);
   const [expandedHere, setExpandedHere] = useState(false);
+  useEffect(() => {
+    setExpandedHere(false);
+  }, [active]);
   const collapseButton = useRef<HTMLButtonElement>(null);
   const closeRail = () => {
     setExpandedHere(false);
     (launchButton.current ?? collapseButton.current)?.focus();
   };
   useEffect(() => {
-    if (!moreToolsOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.isComposing && !e.defaultPrevented) {
-        e.preventDefault();
-        e.stopPropagation();
-        setMoreToolsOpen(false);
-        moreToolsButtonRef.current?.focus();
-      }
-    };
-    document.addEventListener('keydown', onKey, true);
-    return () => document.removeEventListener('keydown', onKey, true);
-  }, [moreToolsOpen]);
-
-  useEffect(() => {
-    if (!expandedHere || plusMenu || moreToolsOpen) return;
+    if (!expandedHere || plusMenu) return;
     const dismiss = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.isComposing || e.defaultPrevented || document.querySelector('[aria-modal="true"]')) return;
       e.preventDefault();
@@ -557,10 +543,10 @@ export default function NavRail({ frame, onOpenShortcuts }: { frame?: 'assistant
         onClick={event => {
           if (!expandedHere || !(event.target instanceof Element)) return;
           const button = event.target.closest('button');
-          if (button && button !== plusButtonRef.current && button !== collapseButton.current && button !== moreToolsButtonRef.current) setExpandedHere(false);
+          if (button && button !== plusButtonRef.current && button !== collapseButton.current) setExpandedHere(false);
         }}
         onBlur={event => {
-          if (frame && expandedHere && !plusMenu && !moreToolsOpen && event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)
+          if (frame && expandedHere && !plusMenu && event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)
               && event.relatedTarget !== launchButton.current) setExpandedHere(false);
         }}>
       {/* 头像 + 发起会话 */}
@@ -653,12 +639,13 @@ export default function NavRail({ frame, onOpenShortcuts }: { frame?: 'assistant
           >
             {section.modules.map(({ key, label, icon: Icon }) => {
               const isActive = key === active;
+              const isProactiveCarrier = key === 'team' || key === 'butler-view';
               const hasBadge = (key === 'messages' && (unreadTotal > 0 || hasAlert))
                 || (key === 'calendar' && todayEventCount > 0)
                 || (key === 'todos' && todoOpen > 0)
                 || (key === 'work-panel' && workAttentionCount > 0)
-                || (key === 'butler-view' && butlerProactiveCount > 0);
-              const buttonTitle = key === 'butler-view' && butlerProactiveCount > 0
+                || (isProactiveCarrier && butlerProactiveCount > 0);
+              const buttonTitle = isProactiveCarrier && butlerProactiveCount > 0
                 ? `${label} · ${butlerProactiveTitle}`
                 : label;
 
@@ -688,7 +675,7 @@ export default function NavRail({ frame, onOpenShortcuts }: { frame?: 'assistant
                     }
                   }}
                   title={buttonTitle}
-                  aria-label={isCollapsed || (key === 'butler-view' && butlerProactiveCount > 0) ? buttonTitle : undefined}
+                  aria-label={isCollapsed || (isProactiveCarrier && butlerProactiveCount > 0) ? buttonTitle : undefined}
                   className={`rx-rail-module relative flex h-9 items-center rounded-[9px] transition-colors ${
                     isCollapsed ? 'mx-auto w-9 justify-center' : 'w-full gap-2.5 px-2.5 text-sm'
                   }`}
@@ -741,7 +728,7 @@ export default function NavRail({ frame, onOpenShortcuts }: { frame?: 'assistant
                     </span>
                   )}
 
-                  {!isCollapsed && key === 'butler-view' && butlerProactiveCount > 0 && (
+                  {!isCollapsed && isProactiveCarrier && butlerProactiveCount > 0 && (
                     <span
                       data-testid="nav-butler-proactive-badge"
                       className={`ml-auto flex h-4.5 min-w-4.5 items-center justify-center rounded-full px-1.5 text-2xs font-medium tabular-nums ${
@@ -757,7 +744,7 @@ export default function NavRail({ frame, onOpenShortcuts }: { frame?: 'assistant
                   {isCollapsed && hasBadge && (
                     <span
                       className={`absolute top-1.5 right-1.5 flex h-2 w-2 rounded-full ${
-                        key === 'butler-view'
+                        isProactiveCarrier
                           ? butlerPendingVetoCount > 0
                             ? 'bg-warning'
                             : 'bg-primary'
@@ -772,145 +759,47 @@ export default function NavRail({ frame, onOpenShortcuts }: { frame?: 'assistant
         ))}
       </div>
 
-      {/* 底部功能栏 */}
+      {/* 底部功能栏：全部平铺，无需「更多」二次折叠 */}
       <div className="rx-rail-footer relative flex shrink-0 flex-col gap-0.5 border-t border-line-soft pt-2">
-        {secondaryTools.length > 0 && (
-          <div className="relative">
-            <button
-              ref={moreToolsButtonRef}
-              type="button"
-              data-rail-more-tools
-              onClick={() => setMoreToolsOpen((v) => !v)}
-              aria-expanded={moreToolsOpen}
-              aria-label={t('nav.rail.moreToolsAria')}
-              title={t('nav.rail.moreToolsTitle')}
-              className={isCollapsed
-                ? `mx-auto flex h-9 w-9 items-center justify-center rounded-xl transition-colors ${
-                    SECONDARY_TOOL_IDS.has(active) ? 'bg-fill-active text-ink' : 'text-ink-3 hover:bg-fill-hover hover:text-ink'
-                  }`
-                : `flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-xs transition-colors ${
-                    SECONDARY_TOOL_IDS.has(active) ? 'bg-fill-active font-medium text-ink' : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
-                  }`}
-            >
-              <MoreHorizontal size={isCollapsed ? 17 : 15} />
-              {!isCollapsed ? <span>{t('nav.rail.more')}</span> : null}
-            </button>
-            {moreToolsOpen && (
-              <>
-                <div className="fixed inset-0 z-20" onClick={() => setMoreToolsOpen(false)} />
-                <div
-                  role="menu"
-                  aria-label={t('nav.rail.moreToolsAria')}
-                  className="absolute bottom-full left-0 z-30 mb-1.5 w-48 rounded-xl border border-line bg-panel p-1 shadow-pop"
-                >
-                  <button
-                    type="button"
-                    data-rail-search
-                    onClick={() => {
-                      setMoreToolsOpen(false);
-                      setSwitcherOpen(true);
-                    }}
-                    className="flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-left text-xs text-ink-2 transition-colors hover:bg-fill-hover hover:text-ink"
-                  >
-                    <span className="flex items-center gap-2.5"><Search size={14} className="opacity-80" />{t('common.search')}</span>
-                    <kbd className="font-sans text-2xs text-ink-4">Ctrl+K</kbd>
-                  </button>
-                  <button
-                    type="button"
-                    data-rail-focus
-                    onClick={() => {
-                      setMoreToolsOpen(false);
-                      setFocusDialog(true);
-                    }}
-                    className="flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-xs text-ink-2 transition-colors hover:bg-fill-hover hover:text-ink"
-                  >
-                    <Timer size={14} className="opacity-80" />
-                    <span className="truncate">
-                      {focusSession ? t('nav.rail.focusing', { remaining: formatRemaining(focusSession.endsAt, focusNow) }) : t('nav.rail.focus')}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMoreToolsOpen(false);
-                      onOpenShortcuts();
-                    }}
-                    className="flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-xs text-ink-2 transition-colors hover:bg-fill-hover hover:text-ink"
-                  >
-                    <Keyboard size={14} className="opacity-80" />
-                    <span>{t('nav.rail.shortcuts')}</span>
-                  </button>
-                  <div className="my-1 border-t border-line-soft" />
-                  {secondaryTools.map(({ key, label, icon: Icon }) => {
-                    const itemTitle = key === 'butler-view' && butlerProactiveCount > 0
-                      ? `${label} · ${butlerProactiveTitle}`
-                      : label;
-                    return (
-                      <button
-                        key={key}
-                        type="button"
-                        data-module={key}
-                        title={itemTitle}
-                        aria-label={key === 'butler-view' && butlerProactiveCount > 0 ? itemTitle : undefined}
-                        onClick={() => {
-                          setMoreToolsOpen(false);
-                          setExpandedHere(false);
-                          setModule(key);
-                        }}
-                        className={`flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-xs transition-colors ${
-                          active === key ? 'bg-fill-active font-medium text-ink' : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
-                        }`}
-                      >
-                        <Icon size={14} className="shrink-0 opacity-80" />
-                        <span className="truncate">{label}</span>
-                        {key === 'butler-view' && butlerProactiveCount > 0 && (
-                          <span
-                            data-testid="nav-butler-proactive-badge"
-                            className={`ml-auto flex h-4.5 min-w-4.5 items-center justify-center rounded-full px-1.5 text-2xs font-medium tabular-nums ${
-                              butlerPendingVetoCount > 0 ? 'bg-warning text-white' : 'bg-primary text-white'
-                            }`}
-                            title={butlerProactiveTitle}
-                          >
-                            {butlerProactiveCount > 99 ? '99+' : butlerProactiveCount}
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                  <div className="my-1 border-t border-line-soft" />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMoreToolsOpen(false);
-                      if (offlineAuthPrompt) void exitLocalMode();
-                      else setConfirmLogout(true);
-                    }}
-                    className={`flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-xs transition-colors hover:bg-fill-hover ${
-                      offlineAuthPrompt ? 'text-primary' : 'text-ink-2 hover:text-danger'
-                    }`}
-                  >
-                    {offlineAuthPrompt ? <LogIn size={14} /> : <LogOut size={14} />}
-                    <span>{offlineAuthPrompt ? t('nav.rail.connectRocketChat') : t('nav.rail.logout')}</span>
-                  </button>
-                </div>
-              </>
-            )}
-          </div>
-        )}
-        {offlineAuthPrompt && (
-          <button
-            type="button"
-            onClick={() => void exitLocalMode()}
-            title={t('nav.rail.connectRocketChat')}
-            aria-label={t('nav.rail.connectRocketChat')}
-            className={isCollapsed
-              ? 'mx-auto flex h-9 w-9 items-center justify-center rounded-xl text-primary transition-colors hover:bg-fill-hover'
-              : 'flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-xs font-medium text-primary transition-colors hover:bg-fill-hover'}
-          >
-            <LogIn size={isCollapsed ? 17 : 15} />
-            {!isCollapsed || (frame === 'assistant' && localMode) ? <span>{t('nav.rail.connectRocketChat')}</span> : null}
-          </button>
-        )}
+        <button
+          type="button"
+          data-rail-search
+          onClick={() => setSwitcherOpen(true)}
+          title={`${t('common.search')} (Ctrl+K)`}
+          aria-label={isCollapsed ? `${t('common.search')} (Ctrl+K)` : undefined}
+          className={isCollapsed
+            ? 'mx-auto flex h-9 w-9 items-center justify-center rounded-xl text-ink-3 transition-colors hover:bg-fill-hover hover:text-ink'
+            : 'flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-xs text-ink-2 transition-colors hover:bg-fill-hover hover:text-ink'}
+        >
+          <Search size={isCollapsed ? 17 : 15} className="shrink-0" />
+          {!isCollapsed ? (
+            <>
+              <span className="truncate">{t('common.search')}</span>
+              <kbd className="ml-auto font-sans text-2xs text-ink-4">Ctrl+K</kbd>
+            </>
+          ) : null}
+        </button>
+        <button
+          type="button"
+          data-rail-focus
+          onClick={() => setFocusDialog(true)}
+          title={focusSession ? t('nav.rail.focusing', { remaining: formatRemaining(focusSession.endsAt, focusNow) }) : t('nav.rail.focus')}
+          aria-label={isCollapsed ? t('nav.rail.focus') : undefined}
+          className={isCollapsed
+            ? `mx-auto flex h-9 w-9 items-center justify-center rounded-xl transition-colors ${
+                focusSession ? 'bg-fill-active text-primary' : 'text-ink-3 hover:bg-fill-hover hover:text-ink'
+              }`
+            : `flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-xs transition-colors ${
+                focusSession ? 'bg-fill-active font-medium text-primary' : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
+              }`}
+        >
+          <Timer size={isCollapsed ? 17 : 15} className="shrink-0" />
+          {!isCollapsed ? (
+            <span className="truncate">
+              {focusSession ? t('nav.rail.focusing', { remaining: formatRemaining(focusSession.endsAt, focusNow) }) : t('nav.rail.focus')}
+            </span>
+          ) : null}
+        </button>
         <button
           type="button"
           onClick={toggleFloatingChat}
@@ -924,8 +813,20 @@ export default function NavRail({ frame, onOpenShortcuts }: { frame?: 'assistant
                 floatingChatOpen ? 'bg-fill-active font-medium text-ink' : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
               }`}
         >
-          <Sparkles size={isCollapsed ? 17 : 15} />
+          <Sparkles size={isCollapsed ? 17 : 15} className="shrink-0" />
           {!isCollapsed ? <span>{t('nav.rail.floatingChat')}</span> : null}
+        </button>
+        <button
+          type="button"
+          onClick={onOpenShortcuts}
+          title={t('nav.rail.shortcuts')}
+          aria-label={isCollapsed ? t('nav.rail.shortcuts') : undefined}
+          className={isCollapsed
+            ? 'mx-auto flex h-9 w-9 items-center justify-center rounded-xl text-ink-3 transition-colors hover:bg-fill-hover hover:text-ink'
+            : 'flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-xs text-ink-2 transition-colors hover:bg-fill-hover hover:text-ink'}
+        >
+          <Keyboard size={isCollapsed ? 17 : 15} className="shrink-0" />
+          {!isCollapsed ? <span>{t('nav.rail.shortcuts')}</span> : null}
         </button>
         <button
           data-rail-settings
@@ -934,19 +835,48 @@ export default function NavRail({ frame, onOpenShortcuts }: { frame?: 'assistant
           aria-keyshortcuts={shortcut('settings')}
           title={t('nav.rail.settings')}
           className={isCollapsed
-            ? `mx-auto flex h-9 w-9 items-center justify-center rounded-xl transition-colors ${
-                active === 'settings'
-                  ? 'bg-fill-active text-ink'
-                  : 'text-ink-3 hover:bg-fill-hover hover:text-ink'
-              }`
+            ? frame === 'assistant' && localMode
+              ? `flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs transition-colors ${
+                  active === 'settings'
+                    ? 'bg-fill-active font-medium text-ink'
+                    : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
+                }`
+              : `mx-auto flex h-9 w-9 items-center justify-center rounded-xl transition-colors ${
+                  active === 'settings'
+                    ? 'bg-fill-active text-ink'
+                    : 'text-ink-3 hover:bg-fill-hover hover:text-ink'
+                }`
             : `flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-xs transition-colors ${
                 active === 'settings'
                   ? 'bg-fill-active font-medium text-ink'
                   : 'text-ink-2 hover:bg-fill-hover hover:text-ink'
               }`}
         >
-          <Settings size={isCollapsed ? 17 : 15} />
+          <Settings size={isCollapsed ? 17 : 15} className="shrink-0" />
           {!isCollapsed || (frame === 'assistant' && localMode) ? <span>{t('nav.rail.settings')}</span> : null}
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            if (offlineAuthPrompt) void exitLocalMode();
+            else setConfirmLogout(true);
+          }}
+          title={offlineAuthPrompt ? t('nav.rail.connectRocketChat') : t('nav.rail.logout')}
+          aria-label={offlineAuthPrompt ? t('nav.rail.connectRocketChat') : t('nav.rail.logout')}
+          className={isCollapsed
+            ? frame === 'assistant' && localMode && offlineAuthPrompt
+              ? 'flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium text-primary transition-colors hover:bg-fill-hover'
+              : `mx-auto flex h-9 w-9 items-center justify-center rounded-xl transition-colors hover:bg-fill-hover ${
+                  offlineAuthPrompt ? 'text-primary' : 'text-ink-3 hover:text-danger'
+                }`
+            : `flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-xs transition-colors hover:bg-fill-hover ${
+                offlineAuthPrompt ? 'font-medium text-primary' : 'text-ink-2 hover:text-danger'
+              }`}
+        >
+          {offlineAuthPrompt ? <LogIn size={isCollapsed ? 17 : 15} className="shrink-0" /> : <LogOut size={isCollapsed ? 17 : 15} className="shrink-0" />}
+          {!isCollapsed || (frame === 'assistant' && localMode && offlineAuthPrompt) ? (
+            <span>{offlineAuthPrompt ? t('nav.rail.connectRocketChat') : t('nav.rail.logout')}</span>
+          ) : null}
         </button>
 
         {/* 展开/折叠切换按钮 */}

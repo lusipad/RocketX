@@ -1952,6 +1952,9 @@ function MessageItem({ message, mine, grouped, inThread = false }: MessageItemPr
         {pollInfo ? null : <Reactions message={message} />}
       </div>
 
+      {/* 右侧留白，让长消息在全宽聊天区不顶满 */}
+      <div className="w-10 shrink-0" />
+
 
       {picker && (
         <EmojiPicker

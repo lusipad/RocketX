@@ -169,25 +169,49 @@ export async function bootAuthenticated(
   return state;
 }
 
+const PRIMARY_RAIL_MODULES = new Set(['work-panel', 'messages', 'team']);
+
 export async function openNavModule(page: Page, moduleId: string) {
   const nav = page.getByRole('navigation', { name: /^(?:RocketX 主导航|RocketX Primary Navigation)$/ });
-  const direct = nav.locator(`[data-module="${moduleId}"]`).first();
-  const moreBtn = nav.locator('[data-rail-more-tools]').first();
-  if (!(await direct.isVisible()) && !(await moreBtn.isVisible())) {
-    const mobileLaunch = nav.locator('.workspace-chrome button.mobile-launch, .workspace-chrome button.workspace-switch').first();
-    if (await mobileLaunch.isVisible()) {
-      await mobileLaunch.click();
-    } else {
-      const expand = nav.getByRole('button', { name: /^(?:展开主导航|Expand navigation)$/ });
-      if (await expand.isVisible()) await expand.click();
+  if (PRIMARY_RAIL_MODULES.has(moduleId)) {
+    const direct = nav.locator(`[data-module="${moduleId}"]`).first();
+    if (!(await direct.isVisible())) {
+      const mobileLaunch = nav.locator('.workspace-chrome button.mobile-launch, .workspace-chrome button.workspace-switch').first();
+      if (await mobileLaunch.isVisible()) {
+        await mobileLaunch.click();
+      } else {
+        const expand = nav.getByRole('button', { name: /^(?:展开主导航|Expand navigation)$/ });
+        if (await expand.isVisible()) await expand.click();
+      }
+    }
+    if (await direct.isVisible()) {
+      await direct.click();
+      return;
     }
   }
-  if (await direct.isVisible()) {
-    await direct.click();
-    return;
+  // 精简后 NavRail 仅保留 3 个核心空间（工作 / 消息 / 员工），
+  // 二级/内部路由（contacts / downloads / butler-view / todos / calendar / workbench）直接通过消息页入口或 store 路由直达。
+  if (moduleId === 'contacts') {
+    const contactsBtn = page.getByRole('button', { name: /^(?:通讯录|Contacts)$/ }).first();
+    if (await contactsBtn.isVisible()) {
+      await contactsBtn.click();
+      return;
+    }
   }
-  await moreBtn.click();
-  await nav.locator(`[data-module="${moduleId}"]`).first().click();
+  if (moduleId === 'downloads') {
+    const downloadsBtn = page.getByRole('button', { name: /^(?:下载|Downloads)$/ }).first();
+    if (await downloadsBtn.isVisible()) {
+      await downloadsBtn.click();
+      return;
+    }
+  }
+  await page.evaluate(async (target) => {
+    const load = new Function('return import("/src/stores/ui.ts")') as () => Promise<{
+      useUI: { getState: () => { setModule: (module: string) => void } };
+    }>;
+    const { useUI } = await load();
+    useUI.getState().setModule(target);
+  }, moduleId);
 }
 
 export async function openButlerFromNav(page: Page) {
